@@ -1,7 +1,7 @@
 //! Scheduler and shared-time tests: small programs on the whole machine.
 
 use xe_cpu::asm::*;
-use xe_cpu::{Bus, spr, tscr};
+use xe_cpu::{Bus, irq, spr, tscr};
 use xe_machine::{CLOCK_IRQ, Machine, Soc, Stop, phys};
 
 const CODE: u64 = 0x1000;
@@ -69,4 +69,32 @@ fn single_steps_inside_a_reservation() {
     }
     assert_eq!(m.cpus[0].cr_field(0), 2, "the stwcx. still succeeds");
     assert_eq!(m.soc.peek_u32(0x8000), Some(1));
+}
+
+#[test]
+fn a_reservation_does_not_outrun_the_limit() {
+    let mut prog = vec![addi(5, 5, 1); 2047];
+    prog.extend([lwarx(4, 0, 3), addi(4, 4, 1), stwcx_(4, 0, 3), b(0)]);
+    let mut m = machine(&prog);
+    m.cpus[1].running = true;
+    m.cpus[1].pc = CODE + 4 * 2050;
+    m.cpus[0].gpr[3] = 0x8000;
+    m.run(2048, &[]);
+    assert_eq!(m.icount, 2048);
+    m.run(2, &[]);
+    assert_eq!(m.soc.peek_u32(0x8000), Some(1));
+}
+
+#[test]
+fn a_decrementer_that_already_fired_wakes_a_sleeping_machine() {
+    let mut m = machine(&[]);
+    for c in m.cpus.iter_mut() {
+        c.running = false;
+        c.sprs[spr::TSCR as usize] = 0;
+    }
+    m.cpus[0].sprs[spr::TSCR as usize] = tscr::WDEC0;
+    m.soc.write(0x100, &b(0).to_be_bytes()).unwrap();
+    m.cpus[0].sprs[spr::DEC as usize] = 0xFFFF_FFF0;
+    m.cpus[0].irq = irq::DECREMENTER;
+    assert!(matches!(m.run(10, &[]), Stop::Limit));
 }

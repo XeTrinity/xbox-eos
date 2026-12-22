@@ -274,8 +274,7 @@ impl Machine {
                 }
                 continue;
             };
-            let q = QUANTUM.min(end - self.icount);
-            if let Some(stop) = self.run_slice(t, q, breakpoints) {
+            if let Some(stop) = self.run_slice(t, end - self.icount, breakpoints) {
                 return stop;
             }
         }
@@ -304,8 +303,9 @@ impl Machine {
         None
     }
 
-    fn run_slice(&mut self, t: usize, q: u64, breakpoints: &[u64]) -> Option<Stop> {
+    fn run_slice(&mut self, t: usize, left: u64, breakpoints: &[u64]) -> Option<Stop> {
         self.cur = t;
+        let q = QUANTUM.min(left);
         let others = self.running() > 1;
         let start = self.icount;
         let mut n = 0u64;
@@ -316,7 +316,7 @@ impl Machine {
         // A slice cut short by the caller's limit instead resumes with the
         // same thread and its reservation.
         let mut stop = None;
-        while n < q || (q == QUANTUM && others && self.cpus[t].reservation.is_some() && n < q + 64) {
+        while n < q || (others && self.cpus[t].reservation.is_some() && n < left.min(q + 64)) {
             if !self.cpus[t].running {
                 break;
             }
@@ -372,7 +372,7 @@ impl Machine {
                 }
             }
         }
-        if self.cpus[t].reservation.is_some() && (stop.is_some() || q < QUANTUM) {
+        if self.cpus[t].reservation.is_some() && (stop.is_some() || n == left) {
             self.next = t;
         } else if others {
             self.cpus[t].reservation = None;
@@ -573,6 +573,12 @@ impl Machine {
     /// Every thread is suspended: skip time ahead to whatever can wake one.
     /// False if nothing does.
     fn idle(&mut self) -> bool {
+        for t in 0..THREADS {
+            self.check_dec_wake(t);
+        }
+        if self.running() > 0 {
+            return true;
+        }
         // The clock recurs, so if its next interrupt wakes nobody (masked
         // or unrouted) no later one will; after that only decrementers and
         // a parked GPU are worth waiting for.
