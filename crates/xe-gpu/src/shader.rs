@@ -7,6 +7,8 @@
 //! control flow and the lanes that are furthest behind run first, which
 //! brings them back together after a branch.
 
+mod program;
+
 use std::sync::Arc;
 
 use crate::fetch::{Image, TexFetch, VertexFetch};
@@ -110,9 +112,11 @@ enum Instr {
     Texture(TexFetch),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Shader {
     kind: Kind,
+    /// A faster equivalent, when there is one.
+    program: Option<program::Program>,
     cf: Vec<Cf>,
     code: Vec<Instr>,
     /// Interpolators or colour targets written, by export index.
@@ -127,7 +131,7 @@ fn bits(v: u64, at: u32, n: u32) -> u32 {
 
 impl Shader {
     pub fn new(kind: Kind, words: &[u32]) -> Shader {
-        let mut s = Shader { kind, cf: Vec::new(), code: Vec::new(), exports: 0, unsupported: Vec::new() };
+        let mut s = Shader { kind, program: None, cf: Vec::new(), code: Vec::new(), exports: 0, unsupported: Vec::new() };
         s.code = vec![Instr::None; words.len() / 3];
         let mut end = words.len() / 3;
         let mut last_vfetch = None;
@@ -155,6 +159,7 @@ impl Shader {
             }
             group += 1;
         }
+        s.program = program::Program::new(&s);
         s
     }
 
@@ -258,6 +263,11 @@ impl Shader {
         Instr::Alu(alu)
     }
 
+    /// The first float constant of this kind of shader.
+    fn constants(&self, env: &Env) -> u32 {
+        env.regs[if self.kind == Kind::Vertex { sreg::SQ_VS_CONST } else { sreg::SQ_PS_CONST }] & 0x1FF
+    }
+
     /// Fetch constants (texture slots) this shader samples.
     pub fn textures(&self) -> impl Iterator<Item = u8> {
         self.code.iter().filter_map(|i| match i {
@@ -285,7 +295,9 @@ struct Lane {
     ret: [u16; 4],
 }
 
-/// Registers and results of four invocations.
+/// Registers and results of a batch of invocations. The program module
+/// addresses everything up to `consts` as one array.
+#[repr(C)]
 pub struct State {
     pub r: [Reg; 64],
     pub out: [Reg; 16],
@@ -293,6 +305,8 @@ pub struct State {
     pub misc: Reg,
     pub depth: V,
     ps: V,
+    scratch: [V; program::SCRATCH],
+    consts: [V; program::CONSTS],
     pub killed: Mask,
     /// Lanes still running, and their predicate bits.
     live: Mask,
@@ -312,6 +326,8 @@ impl Default for State {
             misc: ZERO,
             depth: [0.0; LANES],
             ps: [0.0; LANES],
+            scratch: [[0.0; LANES]; program::SCRATCH],
+            consts: std::array::from_fn(|n| [if n == 1 { 1.0 } else { 0.0 }; LANES]),
             killed: 0,
             live: 0,
             pred: 0,
@@ -408,7 +424,8 @@ fn flush_inf(v: f32) -> f32 {
 }
 
 impl State {
-    /// Reset everything but the registers and run to the end.
+    /// Reset everything but the registers and run to the end. Needs
+    /// [`State::prepare`] first.
     pub fn run(&mut self, sh: &Shader, env: &Env, live: Mask) {
         self.killed = 0;
         self.live = live;
@@ -417,6 +434,10 @@ impl State {
         self.ps = [0.0; LANES];
         self.lod = [0.0; LANES];
         self.lanes = Default::default();
+        if let Some(p) = &sh.program {
+            self.run_program(p, sh, env);
+            return;
+        }
         for _ in 0..100_000 {
             if self.live == 0 {
                 return;
@@ -476,7 +497,7 @@ impl State {
                 if run != 0 {
                     for n in addr as usize..addr as usize + count as usize {
                         match sh.code.get(n) {
-                            Some(Instr::Alu(a)) => self.alu(a, sh.kind, env, run),
+                            Some(Instr::Alu(a)) => self.alu(a, sh, env, run),
                             Some(Instr::Vertex(v)) => {
                                 let m = v.pred.map_or(run, |p| run & self.predicated(p));
                                 self.vertex_fetch(v, env, m);
@@ -604,13 +625,12 @@ impl State {
         [v(0), v(1), v(2), v(3)]
     }
 
-    fn alu(&mut self, a: &Alu, kind: Kind, env: &Env, mask: Mask) {
+    fn alu(&mut self, a: &Alu, sh: &Shader, env: &Env, mask: Mask) {
         let mask = a.pred.map_or(mask, |p| mask & self.predicated(p));
         if mask == 0 {
             return;
         }
-        let which = if kind == Kind::Vertex { sreg::SQ_VS_CONST } else { sreg::SQ_PS_CONST };
-        let base = (env.regs[which] & 0x1FF) as usize;
+        let base = sh.constants(env) as usize;
         let mut side = Side { pred: None, a0: None, kill: 0 };
         let third = self.src(&a.src[2], base, env);
         let mut v = ZERO;

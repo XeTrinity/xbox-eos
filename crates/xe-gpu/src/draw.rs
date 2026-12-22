@@ -370,6 +370,9 @@ impl Renderer {
             return;
         }
         let band = |state: &mut Box<State>, lo: i32, hi: i32| {
+            if let Some(ps) = s.ps {
+                state.prepare(ps, &s.env);
+            }
             for t in tris {
                 self.triangle(s, t, lo, hi, state);
             }
@@ -1027,6 +1030,7 @@ fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> H
     unique.dedup();
     let mut out = HashMap::with_capacity(unique.len());
     let mut s = Box::new(State::default());
+    s.prepare(vs, env);
     for group in unique.chunks(LANES) {
         s.r = [Default::default(); 64];
         s.out = Default::default();
