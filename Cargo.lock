@@ -97,6 +97,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xe-machine"
+version = "0.1.0"
+dependencies = [
+ "xe-cpu",
+ "xe-crypto",
+ "xe-nand",
+]
+
+[[package]]
 name = "xe-nand"
 version = "0.1.0"
 dependencies = [
@@ -110,5 +119,6 @@ version = "0.1.0"
 dependencies = [
  "xe-cpu",
  "xe-crypto",
+ "xe-machine",
  "xe-nand",
 ]

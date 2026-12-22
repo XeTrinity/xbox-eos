@@ -1,1 +1,287 @@
-fn main() {}
+//! `xeos`: the xbox-eos command line.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use xe_crypto::hex;
+use xe_nand::{Keys, Nand};
+
+const USAGE: &str = "\
+xeos: Xbox 360 low-level emulator tools
+
+USAGE:
+  xeos nand [info]    [--nand FILE] [--keys FILE]   inspect a NAND dump
+  xeos nand extract   [--nand FILE] [--keys FILE] [--out DIR]
+                      write decrypted keyvault and bootloaders
+  xeos disasm FILE    [--offset N] [--count N] [--base ADDR]
+                      disassemble big-endian PowerPC code
+  xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
+                      [--steps N] [--break ADDR] [--trace N] [--lax]
+                      run the NAND boot chain from CB until it stops
+
+Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
+          --fuses user/fuses.txt  --steps 10000000  --trace 48
+Numbers accept 0x hex.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Opts {
+    positional: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+impl Opts {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut positional = Vec::new();
+        let mut flags = Vec::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "--lax" {
+                flags.push(("lax".into(), "1".into()));
+            } else if let Some(name) = a.strip_prefix("--") {
+                let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                flags.push((name.to_string(), v.clone()));
+            } else {
+                positional.push(a.clone());
+            }
+        }
+        Ok(Opts { positional, flags })
+    }
+    fn get(&self, name: &str) -> Option<&str> {
+        self.flags.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+    fn path(&self, name: &str, default: &str) -> PathBuf {
+        PathBuf::from(self.get(name).unwrap_or(default))
+    }
+    fn num(&self, name: &str, default: u64) -> Result<u64, String> {
+        self.get(name).map_or(Ok(default), parse_num)
+    }
+}
+
+fn parse_num(s: &str) -> Result<u64, String> {
+    let r = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(&h.replace('_', ""), 16),
+        None => s.replace('_', "").parse(),
+    };
+    r.map_err(|e| format!("bad number `{s}`: {e}"))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let o = Opts::parse(args)?;
+    let pos: Vec<&str> = o.positional.iter().map(String::as_str).collect();
+    match pos.as_slice() {
+        ["nand"] | ["nand", "info"] => nand_info(&o),
+        ["nand", "extract"] => nand_extract(&o),
+        ["disasm", file] => disasm(&o, file),
+        ["boot"] => boot(&o),
+        [] | ["help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => Err(format!("unknown command\n\n{USAGE}")),
+    }
+}
+
+fn load_keys(o: &Opts) -> Result<Keys, String> {
+    let p = o.path("keys", "user/keys.toml");
+    match std::fs::read_to_string(&p) {
+        Ok(t) => Keys::parse(&t),
+        Err(_) if o.get("keys").is_none() => {
+            eprintln!("note: no {} (continuing without keys)", p.display());
+            Ok(Keys::default())
+        }
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
+fn open_nand(o: &Opts) -> Result<Nand, String> {
+    let p = o.path("nand", "user/nand.bin");
+    let raw = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Nand::open(raw, &load_keys(o)?)
+}
+
+fn nand_info(o: &Opts) -> Result<(), String> {
+    let n = open_nand(o)?;
+    let img = &n.image;
+    let h = &n.header;
+
+    println!("== Image");
+    println!("raw size        {:#x} ({} bytes)", img.raw_len, img.raw_len);
+    println!("logical size    {:#x}", img.data.len());
+    match (&img.spare, img.layout) {
+        (Some(_), layout) => {
+            println!("spare data      yes, layout {}", layout.map_or("unknown".into(), |l| format!("{l:?}")));
+            if let Some(r) = img.check_edc() {
+                println!(
+                    "EDC             {} good, {} erased, {} bad{}",
+                    r.good,
+                    r.erased,
+                    r.bad_pages.len(),
+                    if r.bad_pages.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (first: page {:#x})", r.bad_pages[0])
+                    }
+                );
+            }
+            let bad = img.bad_blocks();
+            if !bad.is_empty() {
+                println!("bad blocks      {bad:x?}");
+            }
+        }
+        (None, _) => println!("spare data      none (already stripped, or an eMMC image)"),
+    }
+
+    println!("\n== Header");
+    println!("magic           {:#06x} ({})", h.magic, if h.is_devkit() { "devkit" } else { "retail" });
+    println!("build           {}.{} flags {:#06x}", h.build, h.qfe, h.flags);
+    println!("copyright       {}", h.copyright);
+    println!("CB offset       {:#x}", h.cb_offset);
+    println!("CF1 offset      {:#x}", h.cf1_offset);
+    println!("sysupdate       {:#x}  patch slots {}  slot size {:#x}", h.sysupdate_offset, h.patch_slots, h.patch_slot_size);
+    println!("keyvault        {:#x} len {:#x} (version {})", h.kv_offset, h.kv_length, h.kv_version);
+    println!("SMC             {:#x} len {:#x}  config {:#x}", h.smc_offset, h.smc_length, h.smc_config_offset);
+
+    println!("\n== Keyvault");
+    match &n.keyvault {
+        None => println!("skipped: no cpu_key in keys.toml"),
+        Some(Err(e)) => println!("error: {e}"),
+        Some(Ok(kv)) => {
+            match kv.dvd_key_at {
+                Some(at) => println!("decrypted OK: your DVD key is at KV+{at:#x}, so the CPU key is right"),
+                None => println!(
+                    "DVD key not found after decrypting; either the CPU key is wrong or no dvd_key was given \
+                     (zero bytes: {:.1}%, real keyvaults are mostly zero)",
+                    kv.zero_fraction() * 100.0
+                ),
+            }
+            if let Some((at, s)) = kv.serial() {
+                println!("console serial  {s} (KV+{at:#x})");
+            }
+        }
+    }
+
+    println!("\n== Boot chain");
+    for l in &n.chain.loaders {
+        let hd = &l.header;
+        print!(
+            "{} {:>5}  at {:#08x}  size {:#07x}  entry {:#06x}  flags {:#06x}  ",
+            hd.name(),
+            hd.build,
+            l.offset,
+            hd.size,
+            hd.entry,
+            hd.flags
+        );
+        match &l.key_source {
+            Some(src) => println!("decrypted via {src} (code score {:.2})", l.score),
+            None => println!("encrypted"),
+        }
+    }
+    for note in &n.chain.notes {
+        println!("note: {note}");
+    }
+    Ok(())
+}
+
+fn nand_extract(o: &Opts) -> Result<(), String> {
+    let n = open_nand(o)?;
+    let out = o.path("out", "user/out");
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let write = |name: &str, data: &[u8]| -> Result<(), String> {
+        let p = out.join(name);
+        std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))?;
+        println!("wrote {} ({:#x} bytes)", p.display(), data.len());
+        Ok(())
+    };
+    write("nand_logical.bin", &n.image.data)?;
+    if let Some(Ok(kv)) = &n.keyvault {
+        write("kv_dec.bin", &kv.data)?;
+    }
+    for (i, l) in n.chain.loaders.iter().enumerate() {
+        let base = format!("{i:02}_{}_{}", l.header.name(), l.header.build);
+        match &l.decrypted {
+            Some(d) => {
+                write(&format!("{base}_dec.bin"), d)?;
+                if let Some(k) = l.key {
+                    println!("  key {}", hex(&k));
+                }
+            }
+            None => write(&format!("{base}_enc.bin"), &l.raw)?,
+        }
+    }
+    Ok(())
+}
+
+fn disasm(o: &Opts, file: &str) -> Result<(), String> {
+    let data = std::fs::read(Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
+    let off = o.num("offset", 0)? as usize;
+    let count = o.num("count", 64)? as usize;
+    let base = o.num("base", 0)?;
+    for i in 0..count {
+        let at = off + 4 * i;
+        let Some(b) = data.get(at..at + 4) else { break };
+        let w = u32::from_be_bytes(b.try_into().unwrap());
+        let pc = base + at as u64;
+        println!("{pc:08x}:  {w:08x}  {}", xe_cpu::disasm::disasm(pc, w));
+    }
+    Ok(())
+}
+
+fn boot(o: &Opts) -> Result<(), String> {
+    use xe_machine::{Machine, Soc, Stop, fuses};
+
+    let n = open_nand(o)?;
+    let fp = o.path("fuses", "user/fuses.txt");
+    let rows = fuses::parse(&std::fs::read_to_string(&fp).map_err(|e| format!("{}: {e}", fp.display()))?)?;
+    if let Some(cpu) = load_keys(o)?.cpu {
+        if fuses::cpu_key(&rows) != cpu {
+            eprintln!("warning: the CPU key in the fuses does not match keys.toml");
+        }
+    }
+    let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
+    let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
+
+    let mut soc = Soc::new(n.image.data.clone(), rows);
+    soc.strict = o.get("lax").is_none();
+    let mut m = Machine::new(soc);
+    m.trace_len = o.num("trace", 48)? as usize;
+    xe_machine::hle_1bl(&mut m, dec, cb.header.entry)?;
+    println!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpu.pc);
+
+    let steps = o.num("steps", 10_000_000)?;
+    let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
+    let t0 = std::time::Instant::now();
+    let stop = m.run(steps, &bps);
+    let dt = t0.elapsed();
+    let ran = m.cpu.icount;
+    println!(
+        "ran {ran} instructions in {:.2?} ({:.1} MIPS)",
+        dt,
+        ran as f64 / dt.as_secs_f64().max(1e-9) / 1e6
+    );
+    match &stop {
+        Stop::Halt(h) => println!("STOPPED: {h}"),
+        Stop::Limit => println!("STOPPED: step limit"),
+        Stop::Breakpoint(a) => println!("STOPPED: breakpoint {a:#x}"),
+    }
+    println!("\n-- registers\n{}", m.cpu.reg_summary());
+    println!("srr0={:016x} srr1={:016x} hrmor={:016x}", m.cpu.sprs[26], m.cpu.sprs[27], m.cpu.sprs[313]);
+    if !m.soc.mmio_log.is_empty() {
+        println!("\n-- last device accesses");
+        for a in m.soc.mmio_log.iter().rev().take(16).rev() {
+            println!("  {} {:#018x} ({} bytes) = {:#x}", if a.write { "W" } else { "R" }, a.addr, a.size, a.value);
+        }
+    }
+    println!("\n-- last instructions\n{}", m.trace_dump());
+    Ok(())
+}

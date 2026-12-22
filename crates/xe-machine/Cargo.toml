@@ -1,0 +1,11 @@
+[package]
+name = "xe-machine"
+description = "The Xbox 360 system: physical memory map, devices, boot harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xe-cpu = { path = "../xe-cpu" }
+xe-nand = { path = "../xe-nand" }
+xe-crypto = { path = "../xe-crypto" }
