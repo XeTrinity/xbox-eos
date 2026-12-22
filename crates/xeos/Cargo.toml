@@ -1,0 +1,11 @@
+[package]
+name = "xeos"
+description = "xbox-eos command line: NAND tools, boot harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xe-crypto = { path = "../xe-crypto" }
+xe-cpu = { path = "../xe-cpu" }
+xe-nand = { path = "../xe-nand" }

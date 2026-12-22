@@ -1,0 +1,594 @@
+//! Instruction-level tests. Each test assembles a few instructions into RAM,
+//! runs them, and checks architectural state.
+
+use xe_cpu::asm::*;
+use xe_cpu::{Bus, FlatRam, Halt, Thread, msr, spr};
+
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x8000;
+
+fn run_prog(t: &mut Thread, prog: &[u32]) -> FlatRam {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, prog);
+    t.pc = CODE;
+    t.run(&mut ram, prog.len() as u64).unwrap();
+    ram
+}
+
+fn thread() -> Thread {
+    let mut t = Thread::new(0);
+    t.msr |= msr::FP;
+    t
+}
+
+/// Run with the given registers preset, return the thread.
+fn exec(regs: &[(usize, u64)], prog: &[u32]) -> Thread {
+    let mut t = thread();
+    for &(r, v) in regs {
+        t.gpr[r] = v;
+    }
+    run_prog(&mut t, prog);
+    t
+}
+
+#[test]
+fn immediates() {
+    let t = exec(&[], &[li(3, -2), lis(4, 0x1234), ori(4, 4, 0x5678), addi(5, 3, 10), addis(6, 4, -1)]);
+    assert_eq!(t.gpr[3], (-2i64) as u64);
+    assert_eq!(t.gpr[4], 0x1234_5678);
+    assert_eq!(t.gpr[5], 8);
+    assert_eq!(t.gpr[6], 0x1233_5678);
+}
+
+#[test]
+fn addi_ra0_means_zero() {
+    let t = exec(&[(0, 100)], &[addi(3, 0, 5)]);
+    assert_eq!(t.gpr[3], 5);
+}
+
+#[test]
+fn carries_64bit() {
+    let t = exec(&[(3, u64::MAX), (4, 1)], &[addc(5, 3, 4), adde(6, 0, 0)]);
+    assert_eq!(t.gpr[5], 0);
+    assert_eq!(t.gpr[6], 1); // 0 + 0 + CA
+    assert!(!t.xer.ca);
+}
+
+#[test]
+fn carries_32bit_mode() {
+    let mut t = thread();
+    t.msr &= !msr::SF;
+    t.gpr[3] = 0xFFFF_FFFF;
+    t.gpr[4] = 1;
+    run_prog(&mut t, &[addc(5, 3, 4)]);
+    assert!(t.xer.ca, "carry out of bit 32 in 32-bit mode");
+    assert_eq!(t.gpr[5] & 0xFFFF_FFFF, 0);
+}
+
+#[test]
+fn subtract_family() {
+    let t = exec(&[(3, 10), (4, 3)], &[subf(5, 4, 3), subfc(6, 3, 4), neg(7, 4), subfic(8, 4, 100)]);
+    assert_eq!(t.gpr[5], 7);
+    assert_eq!(t.gpr[6] as i64, -7);
+    assert_eq!(t.gpr[7] as i64, -3);
+    assert_eq!(t.gpr[8], 97);
+    assert!(t.xer.ca, "subfic 100-3 has no borrow, so CA=1");
+}
+
+#[test]
+fn subfe_borrow_chain() {
+    // 128-bit 0x1_0000000000000000 - 1 = 0x0_FFFFFFFFFFFFFFFF
+    let t = exec(
+        &[(3, 0), (4, 1), (5, 1), (6, 0)],
+        &[subfc(7, 5, 3), subfe(8, 6, 4)],
+    );
+    assert_eq!(t.gpr[7], u64::MAX);
+    assert_eq!(t.gpr[8], 0);
+}
+
+#[test]
+fn overflow_and_record() {
+    let t = exec(&[(3, i64::MAX as u64), (4, 1)], &[addo_(5, 3, 4)]);
+    assert!(t.xer.ov && t.xer.so);
+    // Result is negative: CR0 = LT | SO
+    assert_eq!(t.cr_field(0), 0b1001);
+}
+
+#[test]
+fn nego_overflow() {
+    let t = exec(&[(3, i64::MIN as u64)], &[nego(4, 3)]);
+    assert!(t.xer.ov);
+}
+
+#[test]
+fn multiply() {
+    let t = exec(
+        &[(3, (-3i64) as u64), (4, 7), (5, 0xFFFF_FFFF), (6, u64::MAX)],
+        &[mullw(7, 3, 4), mulhwu(8, 5, 5), mulhw(9, 3, 4), mulld(10, 3, 4), mulhdu(11, 6, 6), mulhd(12, 6, 6), mulli(13, 4, -2)],
+    );
+    assert_eq!(t.gpr[7] as i64, -21);
+    assert_eq!(t.gpr[8], 0xFFFF_FFFE);
+    assert_eq!(t.gpr[9] as i64, -1);
+    assert_eq!(t.gpr[10] as i64, -21);
+    assert_eq!(t.gpr[11], u64::MAX - 1);
+    assert_eq!(t.gpr[12], 0);
+    assert_eq!(t.gpr[13] as i64, -14);
+}
+
+#[test]
+fn mullwo_overflow() {
+    let t = exec(&[(3, 0x10000), (4, 0x10000)], &[mullwo(5, 3, 4)]);
+    assert!(t.xer.ov);
+    assert_eq!(t.gpr[5], 0x1_0000_0000);
+}
+
+#[test]
+fn divide() {
+    let t = exec(
+        &[(3, (-7i64) as u64), (4, 2), (5, 0xFFFF_FFFF)],
+        &[divw(6, 3, 4), divwu(7, 5, 4), divd(8, 3, 4), divdu(9, 3, 4)],
+    );
+    assert_eq!(t.gpr[6] as i64, -3);
+    assert_eq!(t.gpr[7], 0x7FFF_FFFF);
+    assert_eq!(t.gpr[8] as i64, -3);
+    assert_eq!(t.gpr[9], u64::MAX / 2 - 3 + 1 - 1);
+}
+
+#[test]
+fn divide_by_zero_sets_ov() {
+    let t = exec(&[(3, 5), (4, 0)], &[divwo(5, 3, 4)]);
+    assert!(t.xer.ov && t.xer.so);
+}
+
+#[test]
+fn logical() {
+    let t = exec(
+        &[(3, 0xF0F0), (4, 0xFF00)],
+        &[and(5, 3, 4), or(6, 3, 4), xor(7, 3, 4), andc(8, 3, 4), nor(9, 3, 4), nand(10, 3, 4), eqv(11, 3, 4), orc(12, 3, 4)],
+    );
+    assert_eq!(t.gpr[5], 0xF000);
+    assert_eq!(t.gpr[6], 0xFFF0);
+    assert_eq!(t.gpr[7], 0x0FF0);
+    assert_eq!(t.gpr[8], 0x00F0);
+    assert_eq!(t.gpr[9], !0xFFF0);
+    assert_eq!(t.gpr[10], !0xF000);
+    assert_eq!(t.gpr[11], !0x0FF0);
+    assert_eq!(t.gpr[12], 0xF0F0 | !0xFF00);
+}
+
+#[test]
+fn andi_records() {
+    let t = exec(&[(3, 0x10)], &[andi_(4, 3, 0x0F)]);
+    assert_eq!(t.gpr[4], 0);
+    assert_eq!(t.cr_field(0), 0b0010);
+}
+
+#[test]
+fn shifts_32() {
+    let t = exec(
+        &[(3, 0x8000_0001), (4, 4), (5, 40)],
+        &[slw(6, 3, 4), srw(7, 3, 4), slw(8, 3, 5), sraw(9, 3, 4), srawi(10, 3, 1)],
+    );
+    assert_eq!(t.gpr[6], 0x10);
+    assert_eq!(t.gpr[7], 0x0800_0000);
+    assert_eq!(t.gpr[8], 0);
+    assert_eq!(t.gpr[9], 0xFFFF_FFFF_F800_0000);
+    assert_eq!(t.gpr[10], 0xFFFF_FFFF_C000_0000);
+    assert!(t.xer.ca, "srawi lost a 1 bit from a negative value");
+}
+
+#[test]
+fn shifts_64() {
+    let t = exec(
+        &[(3, 0x8000_0000_0000_0001), (4, 4), (5, 64)],
+        &[sld(6, 3, 4), srd(7, 3, 4), srd(8, 3, 5), srad(9, 3, 4), sradi(10, 3, 63), sradi(11, 3, 33)],
+    );
+    assert_eq!(t.gpr[6], 0x10);
+    assert_eq!(t.gpr[7], 0x0800_0000_0000_0000);
+    assert_eq!(t.gpr[8], 0);
+    assert_eq!(t.gpr[9], 0xF800_0000_0000_0000);
+    assert_eq!(t.gpr[10], u64::MAX);
+    assert_eq!(t.gpr[11], 0xFFFF_FFFF_C000_0000);
+}
+
+#[test]
+fn rotates_32() {
+    let t = exec(
+        &[(3, 0x1234_5678), (4, 0xFFFF_FFFF), (5, 8)],
+        &[rlwinm(6, 3, 8, 24, 31), slwi(7, 3, 4), srwi(8, 3, 4), rlwimi(4, 3, 0, 16, 23), rlwnm(9, 3, 5, 0, 31)],
+    );
+    assert_eq!(t.gpr[6], 0x12);
+    assert_eq!(t.gpr[7], 0x2345_6780);
+    assert_eq!(t.gpr[8], 0x0123_4567);
+    assert_eq!(t.gpr[4], 0xFFFF_56FF);
+    assert_eq!(t.gpr[9], 0x3456_7812);
+}
+
+#[test]
+fn rotates_64() {
+    let t = exec(
+        &[(3, 0x0123_4567_89AB_CDEF), (4, 0xFFFF_FFFF_FFFF_FFFF)],
+        &[sldi(5, 3, 32), srdi(6, 3, 32), rldicl(7, 3, 0, 48), rldic(8, 3, 8, 48), rldimi(4, 3, 32, 0)],
+    );
+    assert_eq!(t.gpr[5], 0x89AB_CDEF_0000_0000);
+    assert_eq!(t.gpr[6], 0x0123_4567);
+    assert_eq!(t.gpr[7], 0xCDEF);
+    assert_eq!(t.gpr[8], 0xEF00);
+    assert_eq!(t.gpr[4], 0x89AB_CDEF_FFFF_FFFF);
+}
+
+#[test]
+fn count_and_extend() {
+    let t = exec(
+        &[(3, 0x80), (4, 0x8000), (5, 0x8000_0000)],
+        &[cntlzw(6, 3), cntlzd(7, 3), extsb(8, 3), extsh(9, 4), extsw(10, 5), cntlzw(11, 0)],
+    );
+    assert_eq!(t.gpr[6], 24);
+    assert_eq!(t.gpr[7], 56);
+    assert_eq!(t.gpr[8], 0xFFFF_FFFF_FFFF_FF80);
+    assert_eq!(t.gpr[9], 0xFFFF_FFFF_FFFF_8000);
+    assert_eq!(t.gpr[10], 0xFFFF_FFFF_8000_0000);
+    assert_eq!(t.gpr[11], 32);
+}
+
+#[test]
+fn compares() {
+    let t = exec(
+        &[(3, (-1i64) as u64), (4, 1), (5, 0xFFFF_FFFF)],
+        &[cmpw(0, 3, 4), cmplw(1, 3, 4), cmpwi(2, 4, 1), cmpd(3, 5, 4), cmpw(4, 5, 4), cmpldi(5, 5, 0xFFFF)],
+    );
+    assert_eq!(t.cr_field(0), 0b1000); // -1 < 1
+    assert_eq!(t.cr_field(1), 0b0100); // 0xFFFFFFFF > 1 unsigned
+    assert_eq!(t.cr_field(2), 0b0010);
+    assert_eq!(t.cr_field(3), 0b0100); // 64-bit: 0xFFFFFFFF > 1
+    assert_eq!(t.cr_field(4), 0b1000); // 32-bit: -1 < 1
+    assert_eq!(t.cr_field(5), 0b0100);
+}
+
+#[test]
+fn loads_and_stores() {
+    let mut t = thread();
+    t.gpr[3] = DATA;
+    t.gpr[4] = 0x1122_3344_5566_8788;
+    let ram = run_prog(
+        &mut t,
+        &[
+            std(4, 3, 0),
+            lwz(5, 3, 0),
+            lhz(6, 3, 6),
+            lha(7, 3, 6),
+            lbz(8, 3, 7),
+            lwa(9, 3, 4),
+            ld(10, 3, 0),
+            stw(4, 3, 16),
+            sth(4, 3, 20),
+            stb(4, 3, 22),
+        ],
+    );
+    assert_eq!(t.gpr[5], 0x1122_3344);
+    assert_eq!(t.gpr[6], 0x8788);
+    assert_eq!(t.gpr[7], 0xFFFF_FFFF_FFFF_8788);
+    assert_eq!(t.gpr[8], 0x88);
+    assert_eq!(t.gpr[9], 0x5566_8788);
+    assert_eq!(t.gpr[10], 0x1122_3344_5566_8788);
+    assert_eq!(&ram.mem[DATA as usize + 16..DATA as usize + 23], &[0x55, 0x66, 0x87, 0x88, 0x87, 0x88, 0x88]);
+}
+
+#[test]
+fn update_forms() {
+    let mut t = thread();
+    t.gpr[1] = DATA + 0x100;
+    t.gpr[3] = 0xAABB_CCDD;
+    let ram = run_prog(&mut t, &[stwu(3, 1, -16), lwzu(4, 1, 0), stdu(3, 1, -8)]);
+    assert_eq!(t.gpr[1], DATA + 0x100 - 24);
+    assert_eq!(t.gpr[4], 0xAABB_CCDD);
+    assert_eq!(&ram.mem[(DATA + 0xF0) as usize..(DATA + 0xF4) as usize], &[0xAA, 0xBB, 0xCC, 0xDD]);
+}
+
+#[test]
+fn indexed_and_byte_reversed() {
+    let mut t = thread();
+    t.gpr[3] = DATA;
+    t.gpr[4] = 8;
+    t.gpr[5] = 0x0102_0304;
+    run_prog(&mut t, &[stwx(5, 3, 4), lwzx(6, 3, 4), lwbrx(7, 3, 4), stwbrx(5, 3, 0), lwzx(8, 3, 0)]);
+    assert_eq!(t.gpr[6], 0x0102_0304);
+    assert_eq!(t.gpr[7], 0x0403_0201);
+    assert_eq!(t.gpr[8], 0x0403_0201);
+}
+
+#[test]
+fn load_store_multiple() {
+    let mut t = thread();
+    t.gpr[1] = DATA;
+    for r in 29..32 {
+        t.gpr[r] = r as u64 * 0x1111;
+    }
+    run_prog(&mut t, &[stmw(29, 1, 0), li(29, 0), li(30, 0), li(31, 0), lmw(29, 1, 0)]);
+    assert_eq!(t.gpr[29], 29 * 0x1111);
+    assert_eq!(t.gpr[31], 31 * 0x1111);
+}
+
+#[test]
+fn reservations() {
+    let mut t = thread();
+    t.gpr[3] = DATA;
+    t.gpr[5] = 42;
+    // Success path, then a stwcx. without a reservation fails.
+    run_prog(&mut t, &[lwarx(4, 0, 3), stwcx_(5, 0, 3), mfcr(6), stwcx_(5, 0, 3), mfcr(7)]);
+    assert_eq!((t.gpr[6] >> 28) & 0xF, 0b0010);
+    assert_eq!((t.gpr[7] >> 28) & 0xF, 0b0000);
+}
+
+#[test]
+fn intervening_store_kills_reservation() {
+    let mut t = thread();
+    t.gpr[3] = DATA;
+    t.gpr[5] = 42;
+    run_prog(&mut t, &[ldarx(4, 0, 3), std(5, 3, 8), stdcx_(5, 0, 3), mfcr(6)]);
+    assert_eq!((t.gpr[6] >> 28) & 0xF, 0b0000);
+}
+
+#[test]
+fn dcbz_zeroes() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    for i in 0..256 {
+        ram.mem[DATA as usize + i] = 0xFF;
+    }
+    let mut t = thread();
+    t.gpr[3] = DATA + 0x20 + 4; // misaligned: zeroes the containing block
+    t.gpr[4] = DATA + 0x80;
+    ram.load_words(CODE, &[dcbz(0, 3), dcbz128(0, 4)]);
+    t.pc = CODE;
+    t.run(&mut ram, 2).unwrap();
+    assert!(ram.mem[DATA as usize + 0x20..DATA as usize + 0x40].iter().all(|&b| b == 0));
+    assert_eq!(ram.mem[DATA as usize + 0x40], 0xFF);
+    assert!(ram.mem[DATA as usize + 0x80..DATA as usize + 0x100].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn branch_and_link() {
+    // 0: bl +12 ; 4: li r3,1 ; 8: b +8 ; 12: li r4,2 ; 16: blr (returns to 4)
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[bl(12), li(3, 1), b(12), li(4, 2), blr(), nop()]);
+    let mut t = thread();
+    t.pc = CODE;
+    t.run(&mut ram, 5).unwrap();
+    assert_eq!(t.gpr[3], 1);
+    assert_eq!(t.gpr[4], 2);
+    assert_eq!(t.pc, CODE + 20);
+}
+
+#[test]
+fn bdnz_loop() {
+    // r3 = sum of 1..=10
+    let prog = [li(3, 0), li(4, 10), mtctr(4), add(3, 3, 4), addi(4, 4, -1), bdnz(-8), nop()];
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &prog);
+    let mut t = thread();
+    t.pc = CODE;
+    while t.pc != CODE + 24 {
+        t.step(&mut ram).unwrap();
+    }
+    assert_eq!(t.gpr[3], 55);
+    assert_eq!(t.ctr, 0);
+}
+
+#[test]
+fn conditional_branches() {
+    let prog = [cmpwi(0, 3, 5), beq(0, 12), li(4, 1), b(8), li(4, 2), cmpwi(7, 3, 9), blt(7, 8), li(5, 1), nop()];
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &prog);
+    let mut t = thread();
+    t.gpr[3] = 5;
+    t.pc = CODE;
+    while t.pc != CODE + 32 {
+        t.step(&mut ram).unwrap();
+    }
+    assert_eq!(t.gpr[4], 2);
+    assert_eq!(t.gpr[5], 0, "blt taken, li skipped");
+}
+
+#[test]
+fn bctrl_and_mflr() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[mtctr(3), bctrl(), mflr(5)]);
+    ram.load_words(0x2000, &[mflr(4), mtlr(4), blr()]);
+    let mut t = thread();
+    t.gpr[3] = 0x2000;
+    t.pc = CODE;
+    t.run(&mut ram, 6).unwrap();
+    assert_eq!(t.gpr[4], CODE + 8);
+    assert_eq!(t.gpr[5], CODE + 8);
+}
+
+#[test]
+fn cr_ops() {
+    let mut t = thread();
+    t.cr = 0x8000_0000; // cr0.lt
+    run_prog(&mut t, &[cror(6, 0, 1), crxor(0, 0, 0), mcrf(7, 1)]);
+    assert!(t.cr_bit(6));
+    assert!(!t.cr_bit(0));
+    assert_eq!(t.cr_field(7), t.cr_field(1));
+}
+
+#[test]
+fn mtcrf_mfcr() {
+    let t = exec(&[(3, 0x1234_5678)], &[mtcrf(0x81, 3), mfcr(4)]);
+    assert_eq!(t.gpr[4], 0x1000_0008);
+}
+
+#[test]
+fn sprs() {
+    let t = exec(
+        &[(3, 0x1234), (4, 0x2000_0000_0000)],
+        &[mtspr(spr::SPRG0, 3), mfspr(5, spr::SPRG0), mtspr(spr::HSPRG0, 4), mfspr(6, spr::PVR), mtctr(3), mfctr(7)],
+    );
+    assert_eq!(t.gpr[5], 0x1234);
+    assert_eq!(t.sprs[spr::HSPRG0 as usize], 0x2000_0000_0000);
+    assert_eq!(t.gpr[6], 0x0071_0200);
+    assert_eq!(t.gpr[7], 0x1234);
+}
+
+#[test]
+fn syscall_and_rfid() {
+    // sc at CODE; handler at 0xC00 increments r3 and returns.
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[sc(0), li(4, 7)]);
+    ram.load_words(0xC00, &[addi(3, 3, 1), rfid()]);
+    let mut t = thread();
+    t.msr |= msr::EE;
+    t.pc = CODE;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0xC00);
+    assert_eq!(t.sprs[spr::SRR0 as usize], CODE + 4);
+    assert_eq!(t.msr & msr::EE, 0, "interrupts disable EE");
+    t.run(&mut ram, 3).unwrap();
+    assert_eq!(t.gpr[3], 1);
+    assert_eq!(t.gpr[4], 7);
+    assert_ne!(t.msr & msr::EE, 0, "rfid restored EE");
+}
+
+#[test]
+fn hypercall_sets_hv() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[sc(1)]);
+    let mut t = thread();
+    t.msr &= !msr::HV;
+    t.pc = CODE;
+    t.step(&mut ram).unwrap();
+    assert_ne!(t.msr & msr::HV, 0);
+    assert_eq!(t.pc, 0xC00);
+}
+
+#[test]
+fn trap_takes_program_interrupt() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[twi(4, 3, 5)]); // trap if r3 == 5
+    let mut t = thread();
+    t.gpr[3] = 5;
+    t.pc = CODE;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x700);
+    assert_eq!(t.sprs[spr::SRR0 as usize], CODE);
+    assert_ne!(t.sprs[spr::SRR1 as usize] & (1 << 17), 0);
+}
+
+#[test]
+fn privileged_in_problem_state() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[mfmsr(3)]);
+    let mut t = thread();
+    t.msr |= msr::PR;
+    t.pc = CODE;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x700);
+    assert_ne!(t.sprs[spr::SRR1 as usize] & (1 << 18), 0);
+}
+
+#[test]
+fn hrmor_offsets_real_mode() {
+    // With HRMOR = 0x4000, EA 0x1000 fetches from physical 0x5000.
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(0x5000, &[li(3, 9)]);
+    let mut t = thread();
+    t.sprs[spr::HRMOR as usize] = 0x4000;
+    t.pc = 0x1000;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.gpr[3], 9);
+    // EA with the top bit set bypasses HRMOR.
+    ram.load_words(0x1004, &[li(4, 1)]);
+    t.pc = 0x8000_0000_0000_1004;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.gpr[4], 1);
+}
+
+#[test]
+fn decrementer_interrupt() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[nop(), nop()]);
+    let mut t = thread();
+    t.msr |= msr::EE;
+    t.sprs[spr::DEC as usize] = 1;
+    t.pc = CODE;
+    t.step(&mut ram).unwrap();
+    t.tick(2);
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x900);
+    assert_eq!(t.sprs[spr::SRR0 as usize], CODE + 4);
+}
+
+#[test]
+fn hdec_needs_hdice() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[nop(), nop(), nop()]);
+    let mut t = thread();
+    t.msr &= !msr::HV;
+    t.sprs[spr::HDEC as usize] = 1;
+    t.pc = CODE;
+    t.tick(2);
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, CODE + 4, "HDICE clear: no interrupt");
+    t.sprs[spr::LPCR as usize] |= 1;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x980);
+    assert_eq!(t.sprs[spr::HSRR0 as usize], CODE + 4);
+    assert_ne!(t.msr & msr::HV, 0);
+}
+
+#[test]
+fn fp_load_store() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.write_u32(DATA, 1.5f32.to_bits()).unwrap();
+    ram.load_words(CODE, &[lfs(1, 3, 0), stfd(1, 3, 8), lfd(2, 3, 8), stfs(2, 3, 16)]);
+    let mut t = thread();
+    t.gpr[3] = DATA;
+    t.pc = CODE;
+    t.run(&mut ram, 4).unwrap();
+    assert_eq!(f64::from_bits(t.fpr[1]), 1.5);
+    assert_eq!(ram.read_u64(DATA + 8).unwrap(), 1.5f64.to_bits());
+    assert_eq!(ram.read_u32(DATA + 16).unwrap(), 1.5f32.to_bits());
+}
+
+#[test]
+fn fp_unavailable() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[lfd(1, 3, 0)]);
+    let mut t = Thread::new(0);
+    t.pc = CODE;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x800);
+}
+
+#[test]
+fn halts_report_what_was_hit() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    let mut t = thread();
+    t.pc = CODE;
+    // Zeroed memory.
+    match t.step(&mut ram) {
+        Err(Halt::Unimplemented { pc, .. }) => assert_eq!(pc, CODE),
+        other => panic!("{other:?}"),
+    }
+    // Unmapped physical memory.
+    t.pc = 0x10_0000;
+    assert!(matches!(t.step(&mut ram), Err(Halt::Bus { .. })));
+    // Relocation on: no MMU yet.
+    t.pc = CODE;
+    t.msr |= msr::IR;
+    assert!(matches!(t.step(&mut ram), Err(Halt::Unsupported { .. })));
+}
+
+#[test]
+fn thirty_two_bit_mode_truncates_addresses() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.write_u32(DATA, 0xCAFE_F00D).unwrap();
+    ram.load_words(CODE, &[lwz(4, 3, 0), b(-4)]);
+    let mut t = thread();
+    t.msr &= !msr::SF;
+    t.gpr[3] = 0xFFFF_FFFF_0000_0000 | DATA;
+    t.pc = CODE;
+    t.run(&mut ram, 2).unwrap();
+    assert_eq!(t.gpr[4], 0xCAFE_F00D);
+    assert_eq!(t.pc, CODE);
+}

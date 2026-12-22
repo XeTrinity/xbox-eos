@@ -1,0 +1,10 @@
+[package]
+name = "xe-nand"
+description = "Xbox 360 NAND image parsing and boot-chain decryption"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xe-crypto = { path = "../xe-crypto" }
+xe-cpu = { path = "../xe-cpu" }

@@ -1,0 +1,214 @@
+//! Architectural state of one Xenon hardware thread.
+
+/// MSR bits (64-bit register, PowerPC bit `n` is `1 << (63 - n)`).
+pub mod msr {
+    pub const SF: u64 = 1 << 63; // 64-bit mode
+    pub const HV: u64 = 1 << 60; // hypervisor state
+    pub const VMX: u64 = 1 << 25; // vector unit available (bit 38)
+    pub const EE: u64 = 1 << 15; // external interrupts enabled
+    pub const PR: u64 = 1 << 14; // problem (user) state
+    pub const FP: u64 = 1 << 13; // floating point available
+    pub const ME: u64 = 1 << 12; // machine check enabled
+    pub const FE0: u64 = 1 << 11;
+    pub const SE: u64 = 1 << 10; // single step
+    pub const BE: u64 = 1 << 9; // branch trace
+    pub const FE1: u64 = 1 << 8;
+    pub const IR: u64 = 1 << 5; // instruction relocation
+    pub const DR: u64 = 1 << 4; // data relocation
+    pub const RI: u64 = 1 << 1; // recoverable interrupt
+    pub const LE: u64 = 1 << 0; // little-endian (unused on the 360)
+}
+
+/// SPR numbers the interpreter treats specially.
+pub mod spr {
+    pub const XER: u32 = 1;
+    pub const LR: u32 = 8;
+    pub const CTR: u32 = 9;
+    pub const DSISR: u32 = 18;
+    pub const DAR: u32 = 19;
+    pub const DEC: u32 = 22;
+    pub const SDR1: u32 = 25;
+    pub const SRR0: u32 = 26;
+    pub const SRR1: u32 = 27;
+    pub const CTRLRD: u32 = 136;
+    pub const CTRLWR: u32 = 152;
+    pub const VRSAVE: u32 = 256;
+    pub const SPRG3_RO: u32 = 259;
+    pub const TBL_RO: u32 = 268;
+    pub const TBU_RO: u32 = 269;
+    pub const SPRG0: u32 = 272;
+    pub const SPRG1: u32 = 273;
+    pub const SPRG2: u32 = 274;
+    pub const SPRG3: u32 = 275;
+    pub const TBL_WR: u32 = 284;
+    pub const TBU_WR: u32 = 285;
+    pub const PVR: u32 = 287;
+    pub const HSPRG0: u32 = 304;
+    pub const HSPRG1: u32 = 305;
+    pub const HDEC: u32 = 310;
+    pub const RMOR: u32 = 312;
+    pub const HRMOR: u32 = 313;
+    pub const HSRR0: u32 = 314;
+    pub const HSRR1: u32 = 315;
+    pub const LPCR: u32 = 318;
+    pub const LPIDR: u32 = 319;
+    pub const HID0: u32 = 1008;
+    pub const HID1: u32 = 1009;
+    pub const HID4: u32 = 1012;
+    pub const DABR: u32 = 1013;
+    pub const HID5: u32 = 1014;
+    pub const HID6: u32 = 1017;
+    pub const PIR: u32 = 1023;
+}
+
+/// XER split into its meaningful parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Xer {
+    pub so: bool,
+    pub ov: bool,
+    pub ca: bool,
+    /// Byte count for lswx/stswx (bits 57-63).
+    pub bc: u8,
+}
+
+impl Xer {
+    pub fn to_u64(self) -> u64 {
+        ((self.so as u64) << 31) | ((self.ov as u64) << 30) | ((self.ca as u64) << 29) | self.bc as u64
+    }
+    pub fn from_u64(v: u64) -> Self {
+        Xer { so: v >> 31 & 1 != 0, ov: v >> 30 & 1 != 0, ca: v >> 29 & 1 != 0, bc: (v & 0x7F) as u8 }
+    }
+}
+
+/// One hardware thread.
+#[derive(Clone)]
+pub struct Thread {
+    pub gpr: [u64; 32],
+    /// Floating point registers, as raw IEEE double bits.
+    pub fpr: [u64; 32],
+    /// VMX128 has 128 vector registers.
+    pub vr: [u128; 128],
+    pub cr: u32,
+    pub lr: u64,
+    pub ctr: u64,
+    pub xer: Xer,
+    pub fpscr: u32,
+    pub vscr: u32,
+    pub msr: u64,
+    /// Address of the next instruction to execute.
+    pub pc: u64,
+    /// Every other SPR, indexed by SPR number.
+    pub sprs: Box<[u64; 1024]>,
+    /// Time base, counts in "ticks" the harness advances.
+    pub tb: u64,
+    /// Load-reserve address (real address, 128-byte granule) if held.
+    pub reservation: Option<u64>,
+    /// Instructions retired, for traces and timing.
+    pub icount: u64,
+    /// Pending interrupt lines, see [`irq`].
+    pub irq: u32,
+}
+
+/// Interrupt lines a harness (or the decrementer) can raise.
+pub mod irq {
+    pub const EXTERNAL: u32 = 1 << 0;
+    pub const DECREMENTER: u32 = 1 << 1;
+    pub const HDECREMENTER: u32 = 1 << 2;
+}
+
+impl Default for Thread {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Thread {
+    /// A thread in its power-on state: hypervisor, real mode, 64-bit.
+    pub fn new(pir: u64) -> Self {
+        let mut t = Thread {
+            gpr: [0; 32],
+            fpr: [0; 32],
+            vr: [0; 128],
+            cr: 0,
+            lr: 0,
+            ctr: 0,
+            xer: Xer::default(),
+            fpscr: 0,
+            vscr: 0,
+            msr: msr::SF | msr::HV | msr::ME,
+            pc: 0x100,
+            sprs: Box::new([0; 1024]),
+            tb: 0,
+            reservation: None,
+            icount: 0,
+            irq: 0,
+        };
+        t.sprs[spr::PIR as usize] = pir;
+        // Xenon processor version (DD2-era part). Revisions differ; the
+        // harness can override it.
+        t.sprs[spr::PVR as usize] = 0x0071_0200;
+        t
+    }
+
+    #[inline]
+    pub fn sf(&self) -> bool {
+        self.msr & msr::SF != 0
+    }
+
+    /// Truncate an effective address to 32 bits outside 64-bit mode.
+    #[inline]
+    pub fn ea(&self, v: u64) -> u64 {
+        if self.sf() { v } else { v & 0xFFFF_FFFF }
+    }
+
+    #[inline]
+    pub fn cr_bit(&self, bit: u32) -> bool {
+        (self.cr >> (31 - bit)) & 1 != 0
+    }
+
+    #[inline]
+    pub fn set_cr_bit(&mut self, bit: u32, v: bool) {
+        let m = 1u32 << (31 - bit);
+        if v { self.cr |= m } else { self.cr &= !m }
+    }
+
+    #[inline]
+    pub fn cr_field(&self, f: u32) -> u32 {
+        (self.cr >> (28 - 4 * f)) & 0xF
+    }
+
+    #[inline]
+    pub fn set_cr_field(&mut self, f: u32, v: u32) {
+        let sh = 28 - 4 * f;
+        self.cr = (self.cr & !(0xF << sh)) | ((v & 0xF) << sh);
+    }
+
+    /// Set CR field `f` from a signed comparison, plus SO.
+    pub fn set_cr_cmp_signed(&mut self, f: u32, a: i64, b: i64) {
+        let c = if a < b { 8 } else if a > b { 4 } else { 2 };
+        self.set_cr_field(f, c | self.xer.so as u32);
+    }
+
+    pub fn set_cr_cmp_unsigned(&mut self, f: u32, a: u64, b: u64) {
+        let c = if a < b { 8 } else if a > b { 4 } else { 2 };
+        self.set_cr_field(f, c | self.xer.so as u32);
+    }
+
+    /// Record form (Rc=1) update of CR0 from a result.
+    pub fn record(&mut self, v: u64) {
+        let s = if self.sf() { v as i64 } else { v as u32 as i32 as i64 };
+        self.set_cr_cmp_signed(0, s, 0);
+    }
+
+    pub fn reg_summary(&self) -> String {
+        let mut s = String::new();
+        for i in 0..32 {
+            s += &format!("r{i:<2}={:016x}{}", self.gpr[i], if i % 4 == 3 { "\n" } else { "  " });
+        }
+        s += &format!(
+            "pc={:016x} lr={:016x} ctr={:016x} cr={:08x} xer={:08x} msr={:016x}\n",
+            self.pc, self.lr, self.ctr, self.cr, self.xer.to_u64(), self.msr
+        );
+        s
+    }
+}

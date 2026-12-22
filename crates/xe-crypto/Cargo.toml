@@ -1,0 +1,9 @@
+[package]
+name = "xe-crypto"
+description = "Crypto primitives the 360 boot chain uses (RC4, HMAC-SHA1, RotSumSha)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha1 = "0.10"

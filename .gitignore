@@ -1,0 +1,9 @@
+/target
+# Console-specific files (NAND dumps, keys, disc images) never get committed.
+/user/*
+!/user/README.md
+*.bin
+*.ecc
+*.iso
+*.xex
+keys.toml
