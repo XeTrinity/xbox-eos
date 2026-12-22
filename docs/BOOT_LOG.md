@@ -50,15 +50,101 @@ the result of comparing that target into the thread-enable bits of the CTRL
 SPR, so a bad target turns the thread off. The emulator gets
 `0x0200_03E0` and enters CB_B. About 2.2 M instructions.
 
-## CB_B (13181), in progress
+## CB_B (13181)
 
 - First action: invalidates a TLB entry, then works from SRAM.
-- Writes on-die blocks: 0x30020, 0x611A0, 0x60xxx (0x430/0x530/0x630 and
-  0x8xx), 0x28xxx, 0x250A8/B0, 0x43xxx and 0x33xxx (similar patterns, likely
-  per-core), 0x61060. These are modeled as logged latches for now.
-- **Current stop:** reads a 32-bit pointer at boot ROM +0xFC to a data table
-  inside the ROM (8-aligned, ≤ 0x5E98). Copies 5 halfwords from +0x158 and 16
-  bytes from +0x148. Depending on a header nibble, it uses those 16 bytes
-  directly or runs them through HMAC with the halfwords. Likely the ROM's own
-  key material. Next: synthesize this table (HLE) and let CB_B's own hash
-  checks confirm it.
+- **Boot ROM data table.** CB_B reads a 32-bit offset at ROM+0xFC. That
+  offset points at a table (8-aligned, at most 0x5E98) holding three things:
+  the ROM's RSA-2048 public key structure at +0x000 (0x110 bytes), the 1BL
+  key at +0x148, and five halfwords at +0x158. The emulator builds the table
+  at ROM+0x4000 with the user's 1BL key and zero halfwords. The public key is
+  zero unless the user supplies it (see CD below).
+- **Fuse/status check.** A status latch at 0x200_0006_1000 must agree with
+  fuse row 0. Bit 61 is set when the row has any bits in its low 56. The
+  emulator seeds it that way.
+- **Cache as RAM.** CB_B sets HID4, zeroes 0x17A_0300_0000 with dcbz128,
+  copies itself there and continues with HRMOR = 0x17A_0300_0000. Physical
+  0x1KK_xxxx_xxxx turns out to be a protected view of DRAM address
+  xxxx_xxxx (KK picks the protection). Before DRAM is trained, those lines
+  simply live in L2.
+- **HRMOR and instruction fetch.** CB_B writes HRMOR and then executes an
+  rfid from the old mapping. Fetch sees a new HRMOR only after a context
+  synchronization (isync/rfid/interrupt), the way an I-ERAT behaves.
+- **System management controller.** It is reached through a FIFO at
+  0xEA00_1080/84 (TX) and 0xEA00_1090/94 (RX). The status registers are
+  little-endian (0x4 = ready / data available). Messages are 16 bytes, with
+  the command in byte 0. CB_B queries the SMC version (0x12) and sets RTC
+  wake (0x9A).
+- **Hardware-init interpreter.** Most of CB_B's work is a bytecode script
+  in SRAM, run by a small table-driven interpreter. The opcode is
+  word >> 26. Branch targets are script base + imm16 × 4. Opcode 0x2C with
+  field 2 exits with success and field 3 exits with failure.
+- **Indirect port at 0xE400_15E0.** Its control/status register (15EC)
+  reports "done" with 0x4 in bits 8-11. Its result register (15E8) must
+  read 0 before the script's final success check.
+- **DRAM mirror.** Memory training probes above 512 MB (0x2000_1800). The
+  emulator wraps DRAM addresses there.
+- **Into CD.** CB_B zeroes 64 KB at 0x17C_0400_0000, decrypts CD into it and
+  flushes it. It then loads a TLB entry through SPRs 947/949/948 (index,
+  RPN, VPN) that maps EA 0x0400_0000 to that page, and blr's to
+  EA 0x0400_0310 (CD's entry) with translation still off. So Xenon's
+  hypervisor real mode honors TLB entries. CD's first instruction confirms
+  this: it is a tlbiel of the page CB_B ran from.
+
+## Software TLB (from CD and the hypervisor)
+
+These registers follow the Cell PPE layout: 946 index hint, 947 index,
+948 VPN, 949 RPN. Writing the VPN commits the entry.
+
+- VPN: (VA >> 23) << 7, L = 0x4 (large page), V = 0x1.
+- RPN: real page | attributes. LP = 0x1000 selects 16 MB when set and
+  64 KB when clear.
+- Index: congruence class in bits 4..12 and way in bits 0..4. VA bits
+  20..23 go at bit 45. For 64 KB pages the class is
+  (VA >> 16) ^ ((VA >> 24) & 0xF) << 4. For 4 KB pages it is
+  (VA >> 12) ^ ((VA >> 24) & 0xF) << 4. The hypervisor's refill routine
+  computes these.
+
+## CD (13181)
+
+- Programs segment 1 (VSID 1, large pages) and maps the following:
+  - 16 MB pages: 0x1000_0000 → SoC 0x200_0000_0000, and 0x1800_0000+ →
+    NAND 0xC800_0000+.
+  - 64 KB pages: 0x10_0000..0x3C_FFFF onto DRAM through protected views
+    0x12x..0x17x.
+- Turns on data relocation (instruction fetch stays real), zeroes a heap
+  and stack, and loads the kernel/hypervisor image from NAND.
+- **Signature check with the ROM key.** CD checks the update slot (CF) with
+  an RSA routine. The routine first requires the key structure's qword
+  count to be 0x20. The key comes from the ROM table, so with a zero key CD
+  traps: CD carries 0x00000000 words as deliberate panics. The emulator
+  locates that routine by its prologue pattern and reports success, since
+  the image is the user's own dump that already booted on their console. If
+  the user puts `rom_pubkey` in keys.toml, the real check runs instead.
+- Then roughly 217 M instructions of decompression. POST 0x59-0x5B. It
+  passes control to the hypervisor at its reset vector with
+  HRMOR = 0x100_0000_0000 (DRAM 0, protected view).
+
+## Hypervisor (17502)
+
+- Copies the kernel PE image through physical 0x300_0004_0000. That is
+  another DRAM view, for DRAM 0x4_0000 where the kernel's 0x8004_0000 base
+  lands.
+- POST 0x5C-0x5F. Sets up 16 SLB entries (segments 0-15 map to VSIDs
+  0-15; 8 and 9 are the kernel's executable segments). SDR1 = 0 and
+  LPCR = 2: no hashed page table. The TLB is reloaded in software.
+- Kernel TLB misses raise DSI (DSISR 0x4000_0000, plus 0x0200_0000 for
+  stores) or ISI (SRR1 0x4000_0000). With LPCR[LPES1] clear they go to the
+  hypervisor, which dispatches per segment through a table at 0x8C0 and
+  loads the entry through the TLB SPRs.
+- Enters the kernel with rfid to 0x8007_8DC0, in 32-bit mode with IR, DR,
+  FP and VMX on, at about 305.9 M instructions.
+
+## Kernel (17502), in progress
+
+- POST 0x60-0x68 within the first ~10 M kernel instructions. The kernel
+  probes PCI configuration space through 0x7FED_xxxx and talks to the
+  interrupt controller at 0x200_0005_xxxx and the SMC.
+- **Current stop:** a spin at 0x8015_E4F4. It waits for the word at
+  0x801A_5748 to become 5. This most likely waits for the other hardware
+  threads to start (only thread 0 is emulated). Not yet confirmed.

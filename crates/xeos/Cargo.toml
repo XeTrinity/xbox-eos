@@ -10,3 +10,4 @@ xe-crypto = { path = "../xe-crypto" }
 xe-cpu = { path = "../xe-cpu" }
 xe-nand = { path = "../xe-nand" }
 xe-machine = { path = "../xe-machine" }
+xe-boot = { path = "../xe-boot" }

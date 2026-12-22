@@ -38,6 +38,8 @@ mod srr1 {
 pub(crate) enum Exc {
     Halt(Halt),
     Interrupt { vector: u64, srr1: u64, hv: bool },
+    /// Data storage interrupt: DAR and DSISR to report.
+    Dsi { dar: u64, dsisr: u64 },
 }
 
 impl From<Halt> for Exc {
@@ -54,6 +56,13 @@ enum Access {
 }
 
 type R<T> = Result<T, Exc>;
+
+/// LPCR[LPES1]: set = OS-class interrupts stay with the OS.
+const LPCR_LPES1: u64 = 0x4;
+/// DSISR / SRR1 bit: no translation found for the address.
+const NO_TRANSLATION: u64 = 0x4000_0000;
+/// DSISR bit: the access was a store.
+const DSISR_STORE: u64 = 0x0200_0000;
 
 /// Opcode-31 XO-form arithmetic (the 9-bit extended opcode, OE stripped).
 const XO_ARITH: [u32; 21] = [8, 9, 10, 11, 40, 73, 75, 104, 136, 138, 200, 202, 232, 233, 234, 235, 266, 457, 459, 489, 491];
@@ -99,6 +108,13 @@ impl Thread {
                 Ok(())
             }
             Err(Exc::Halt(h)) => Err(h),
+            Err(Exc::Dsi { dar, dsisr }) => {
+                self.sprs[spr::DAR as usize] = dar;
+                self.sprs[spr::DSISR as usize] = dsisr;
+                self.interrupt(vector::DSI, pc, 0, false);
+                self.icount += 1;
+                Ok(())
+            }
             Err(Exc::Interrupt { vector, srr1, hv }) => {
                 // Faulting instructions report their own address, except
                 // sc which reports the following one.
@@ -151,7 +167,11 @@ impl Thread {
             self.sprs[spr::SRR1 as usize] = saved;
         }
         let mut new = (self.msr & (msr::HV | msr::ME)) | msr::SF;
-        if hv {
+        // With LPCR[LPES1] clear, interrupts that would go to the OS go
+        // to the hypervisor instead (HV set, HRMOR applies). The Xbox 360
+        // hypervisor runs this way: it handles the kernel's TLB misses
+        // and system calls, and reflects the rest.
+        if hv || self.sprs[spr::LPCR as usize] & LPCR_LPES1 == 0 {
             new |= msr::HV;
         }
         if vector == vector::MACHINE_CHECK {
@@ -182,10 +202,13 @@ impl Thread {
             if let Some(e) = self.tlb.iter().find(|e| va >= e.ea && va - e.ea < e.size) {
                 return Ok(e.pa + (va - e.ea));
             }
-            return Err(Exc::Halt(Halt::Unsupported {
-                pc: self.pc,
-                what: format!("no translation for {access:?} of {ea:#018x} (page tables not modeled yet)"),
-            }));
+            // TLB miss. Xenon reloads its TLB in software: the miss
+            // becomes a storage interrupt whose handler loads the entry.
+            return Err(match access {
+                Access::Fetch => Exc::Interrupt { vector: vector::ISI, srr1: NO_TRANSLATION, hv: false },
+                Access::Read => Exc::Dsi { dar: ea32, dsisr: NO_TRANSLATION },
+                Access::Write => Exc::Dsi { dar: ea32, dsisr: NO_TRANSLATION | DSISR_STORE },
+            });
         }
         // Real mode. In hypervisor state an EA with the top bit clear is
         // offset by HRMOR; the top bit set bypasses it. Outside hypervisor
@@ -366,8 +389,8 @@ impl Thread {
     /// - INDEX: congruence class in bits 4..12 (its low nibble supplies
     ///   VA bits 16..20 of a 64 KB page) and VA bits 20..23 at bit 45.
     ///
-    /// Small (4 KB) pages are assembled the same way; that case is not yet
-    /// confirmed against real code.
+    /// For 64 KB pages the class's low nibble is VA bits 16..20; for 4 KB
+    /// pages the class is hashed with VA bits 24..28 (see below).
     fn tlb_write(&mut self, vpn: u64) {
         if vpn & 1 == 0 {
             return;
@@ -384,7 +407,9 @@ impl Thread {
         let hi = (((vpn >> 7) as u128) << 23) as u64;
         let low = match size {
             0x1_0000 => (lvpn << 20) | ((class & 0xF) << 16),
-            0x1000 => (lvpn << 20) | (class << 12),
+            // 4 KB pages hash the class: (VA >> 12) ^ ((VA >> 24) & 0xF) << 4,
+            // as the hypervisor's TLB refill computes it.
+            0x1000 => (lvpn << 20) | (((class ^ (((hi >> 24) & 0xF) << 4)) & 0xFF) << 12),
             _ => 0,
         };
         let ea = (hi | low) & !(size - 1);

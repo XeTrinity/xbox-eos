@@ -12,9 +12,10 @@ Microsoft code or keys are in this repository.
 See [docs/ROADMAP.md](docs/ROADMAP.md) and the running findings in
 [docs/BOOT_LOG.md](docs/BOOT_LOG.md).
 
-Today: a real Corona NAND decrypts through CB_A, CB_B and CD, and the
-emulator runs the console's own CB_A to completion and into CB_B, which is
-initializing on-die hardware.
+Today the emulator boots a real Corona NAND through the console's own
+CB_A, CB_B (hardware init), CD and hypervisor. It reaches the kernel,
+which runs to POST code 0x68 (about 315 M instructions) and then waits for
+the other hardware threads.
 
 ## Layout
 
@@ -23,16 +24,22 @@ initializing on-die hardware.
 | `xe-cpu` | Xenon PowerPC thread: interpreter, disassembler, tiny assembler |
 | `xe-crypto` | RC4, HMAC-SHA1 (no keys) |
 | `xe-nand` | NAND images: spare/EDC, header, keyvault, boot chain decryption |
-| `xe-machine` | SoC address map, devices, boot ROM stand-in |
+| `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
+| `xe-boot` | Builds a ready-to-boot machine from the user's files |
+| `xe-view` | Live viewer: watch the boot (egui) |
 | `xeos` | Command line |
 
 ## Use
+
+`user/nand.bin` is used if present, otherwise the first `nanddump*.bin`
+found under `user/`.
 
 ```
 cargo build --release
 # put your files in user/ (gitignored), see user/README.md and docs/KEYS.md
 target/release/xeos nand                 # inspect and verify the dump
 target/release/xeos nand extract         # decrypted keyvault + bootloaders
-target/release/xeos boot                 # run the boot chain until it stops
+target/release/xe-view                   # watch it boot (Space run/pause, S step, R restart)
+target/release/xeos boot --steps 400000000   # same boot, headless, with a report
 target/release/xeos disasm FILE --offset 0x3e0
 ```

@@ -574,10 +574,55 @@ fn halts_report_what_was_hit() {
     // Unmapped physical memory.
     t.pc = 0x10_0000;
     assert!(matches!(t.step(&mut ram), Err(Halt::Bus { .. })));
-    // Relocation on with no translation for the address.
+    // Relocation on with no translation: a TLB miss is an instruction
+    // storage interrupt ("no translation" in SRR1), not a halt.
     t.pc = CODE;
     t.msr |= msr::IR;
-    assert!(matches!(t.step(&mut ram), Err(Halt::Unsupported { .. })));
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x400);
+    assert_ne!(t.sprs[spr::SRR1 as usize] & 0x4000_0000, 0);
+    assert_eq!(t.sprs[spr::SRR0 as usize], CODE);
+}
+
+#[test]
+fn data_tlb_miss_reports_dar_and_dsisr() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[lwz(4, 3, 8), stw(4, 3, 0)]);
+    let mut t = thread();
+    t.gpr[3] = 0x5000_0000;
+    t.pc = CODE;
+    t.msr |= msr::DR;
+    t.step(&mut ram).unwrap();
+    assert_eq!((t.pc, t.sprs[spr::DAR as usize], t.sprs[spr::DSISR as usize]), (0x300, 0x5000_0008, 0x4000_0000));
+    assert_eq!(t.sprs[spr::SRR0 as usize], CODE);
+    // A store also sets the store bit.
+    t.pc = CODE + 4;
+    t.msr |= msr::DR;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.sprs[spr::DSISR as usize], 0x4200_0000);
+}
+
+#[test]
+fn software_tlb_load_and_slb_translate() {
+    let mut ram = FlatRam::new(0, 0x20000);
+    ram.write_u32(0x1_0010, 0x1234_5678).unwrap();
+    // Segment 8 -> VSID 0x23, large pages; then a 64 KB page for
+    // VA 0x2_3007_0000 (EA 0x8007_0000) at PA 0x1_0000.
+    ram.load_words(CODE, &[x(31, 3, 0, 4, 402, false) /* slbmte r3,r4 */, mtspr(spr::TLB_VPN, 5), lwz(6, 7, 0x10)]);
+    let mut t = thread();
+    t.gpr[3] = (0x23 << 12) | 0x100;
+    t.gpr[4] = 0x8000_0000 | 0x0800_0000 | 1;
+    t.sprs[spr::TLB_INDEX as usize] = 7 << 4; // class nibble = VA bits 16..20
+    t.sprs[spr::TLB_RPN as usize] = 0x1_0000 | 0x192;
+    t.gpr[5] = ((0x2_3007_0000u64 >> 23) << 7) | 0x4 | 0x1;
+    t.gpr[7] = 0x8007_0000;
+    t.pc = CODE;
+    t.run(&mut ram, 2).unwrap();
+    assert_eq!(t.slb.len(), 1);
+    assert_eq!(t.tlb, vec![xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000 }]);
+    t.msr |= msr::DR;
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.gpr[6], 0x1234_5678);
 }
 
 #[test]
@@ -593,7 +638,8 @@ fn tlb_window_translates_and_tlbiel_drops_it() {
     t.run(&mut ram, 2).unwrap();
     assert_eq!(t.gpr[3], 1);
     assert!(t.tlb.is_empty());
-    assert!(matches!(t.step(&mut ram), Err(Halt::Unsupported { .. })));
+    t.step(&mut ram).unwrap();
+    assert_eq!(t.pc, 0x400, "the next fetch misses");
 }
 
 #[test]

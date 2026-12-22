@@ -1,0 +1,10 @@
+[package]
+name = "xe-boot"
+description = "Build a ready-to-run machine from the user's NAND dump, keys and fuses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xe-nand = { path = "../xe-nand" }
+xe-machine = { path = "../xe-machine" }

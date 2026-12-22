@@ -23,22 +23,28 @@ pub struct Machine {
     /// The most recent (pc, instruction) pairs, for post-mortems.
     pub trace: VecDeque<(u64, u32)>,
     pub trace_len: usize,
-    /// Boot stages entered so far: (instruction count, stage).
+    /// First arrival at each boot stage: (instruction count, stage).
     pub stages: Vec<(u64, Stage)>,
+    /// The stage running now (sampled every 256 instructions).
+    pub stage: Stage,
+    cba_relocated: bool,
     /// High-level stand-ins for guest routines, see [`hle`].
     pub hooks: Vec<hle::Hook>,
     /// What the stand-ins did: (instruction count, description).
     pub hle_log: Vec<(u64, String)>,
 }
 
-/// Which piece of boot code is running, judged by where the CPU fetches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which piece of boot code is running, judged by where the CPU fetches
+/// and its privilege.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
     CbA,
     CbBSram,
     CbBCacheRam,
     Cd,
-    Ram,
+    Hypervisor,
+    Kernel,
+    Title,
     Rom,
     Other,
 }
@@ -50,14 +56,31 @@ impl Stage {
             Stage::CbBSram => "CB_B in SRAM",
             Stage::CbBCacheRam => "CB_B in cache-as-RAM (hardware init)",
             Stage::Cd => "CD (4BL) loaded by CB_B",
-            Stage::Ram => "running from DRAM",
+            Stage::Hypervisor => "hypervisor",
+            Stage::Kernel => "kernel",
+            Stage::Title => "user mode (dashboard/title)",
             Stage::Rom => "boot ROM",
             Stage::Other => "elsewhere",
         }
     }
 
-    /// Classify a physical fetch address.
-    pub fn of(pa: u64) -> Stage {
+    /// Short label for timelines.
+    pub fn short(self) -> &'static str {
+        match self {
+            Stage::CbA => "CB_A",
+            Stage::CbBSram => "CB_B",
+            Stage::CbBCacheRam => "CB_B init",
+            Stage::Cd => "CD",
+            Stage::Hypervisor => "HV",
+            Stage::Kernel => "Kernel",
+            Stage::Title => "Title",
+            Stage::Rom => "ROM",
+            Stage::Other => "?",
+        }
+    }
+
+    /// Classify a physical fetch address under the given MSR.
+    pub fn of(pa: u64, msr_bits: u64) -> Stage {
         use soc::phys;
         if (phys::SRAM..phys::SRAM + phys::SRAM_SIZE).contains(&pa)
             || (phys::SRAM_ALIAS..phys::SRAM_ALIAS + phys::SRAM_SIZE).contains(&pa)
@@ -68,10 +91,14 @@ impl Stage {
             Stage::Cd
         } else if (phys::CACHE_RAM..phys::CACHE_RAM + phys::CACHE_RAM_SIZE).contains(&pa) {
             Stage::CbBCacheRam
-        } else if pa < phys::RAM_SIZE {
-            Stage::Ram
         } else if (phys::ROM..phys::ROM + phys::ROM_SIZE).contains(&pa) {
             Stage::Rom
+        } else if msr_bits & msr::HV != 0 && msr_bits & msr::PR == 0 {
+            Stage::Hypervisor
+        } else if msr_bits & msr::PR != 0 {
+            Stage::Title
+        } else if msr_bits & msr::IR != 0 {
+            Stage::Kernel
         } else {
             Stage::Other
         }
@@ -96,6 +123,8 @@ impl Machine {
             trace: VecDeque::new(),
             trace_len: 64,
             stages: Vec::new(),
+            stage: Stage::Other,
+            cba_relocated: false,
             hooks: Vec::new(),
             hle_log: Vec::new(),
         }
@@ -131,8 +160,18 @@ impl Machine {
     }
 
     pub fn note_stage(&mut self) {
-        let st = Stage::of(self.ifetch_phys(self.cpu.pc));
-        if self.stages.last().map(|s| s.1) != Some(st) {
+        let mut st = Stage::of(self.ifetch_phys(self.cpu.pc), self.cpu.msr);
+        // CB_A starts low in SRAM and relocates itself to +0xC000; low
+        // SRAM only means CB_B once CB_A has run from there.
+        if st == Stage::CbA {
+            self.cba_relocated = true;
+        } else if st == Stage::CbBSram && !self.cba_relocated {
+            st = Stage::CbA;
+        }
+        self.stage = st;
+        // Kernel and hypervisor trade places constantly (TLB misses,
+        // system calls), so only the first arrival at each stage is kept.
+        if !self.stages.iter().any(|s| s.1 == st) {
             self.stages.push((self.cpu.icount, st));
         }
     }

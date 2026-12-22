@@ -17,7 +17,7 @@ USAGE:
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
                       [--steps N] [--break ADDR] [--trace N] [--lax]
-                      [--dump-sram FILE] [--peek PHYS]...
+                      [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       run the NAND boot chain from CB until it stops
 
@@ -240,45 +240,31 @@ fn disasm(o: &Opts, file: &str) -> Result<(), String> {
 }
 
 fn boot(o: &Opts) -> Result<(), String> {
-    use xe_machine::{Machine, Soc, Stop, fuses};
+    use xe_machine::Stop;
 
-    let n = open_nand(o)?;
-    let fp = o.path("fuses", "user/fuses.txt");
-    let rows = fuses::parse(&std::fs::read_to_string(&fp).map_err(|e| format!("{}: {e}", fp.display()))?)?;
-    if let Some(cpu) = load_keys(o)?.cpu {
-        if fuses::cpu_key(&rows) != cpu {
-            eprintln!("warning: the CPU key in the fuses does not match keys.toml");
-        }
-    }
-    let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
-    let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
-
-    let mut soc = Soc::new(n.image.data.clone(), rows);
-    soc.strict = o.get("lax").is_none();
+    let mut cfg = xe_boot::BootConfig {
+        nand: match o.get("nand") {
+            Some(p) => p.into(),
+            None => xe_boot::find_default_nand(std::path::Path::new("user")).unwrap_or_else(|| "user/nand.bin".into()),
+        },
+        keys: o.path("keys", "user/keys.toml"),
+        fuses: o.path("fuses", "user/fuses.txt"),
+        strict: o.get("lax").is_none(),
+        trace_len: o.num("trace", 48)? as usize,
+        ..Default::default()
+    };
     for (name, v) in &o.flags {
         if name == "reg" {
             let (a, val) = v.split_once('=').ok_or("--reg wants ADDR=VALUE")?;
             // Values are what a little-endian (PCI-style) read returns.
-            soc.stub_regs.insert(parse_num(a)? | 0x200_0000_0000, parse_num(val)?);
+            cfg.stub_regs.push((parse_num(a)?, parse_num(val)?));
         }
     }
-    let mut m = Machine::new(soc);
-    m.trace_len = o.num("trace", 48)? as usize;
-    let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
-    let key = cb.key.ok_or("CB has no key")?;
-    let keys = load_keys(o)?;
-    let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
-    xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
-    if keys.rom_pubkey.is_none() {
-        let cd = n.chain.loaders.iter().find(|l| l.header.name() == "CD").and_then(|l| l.decrypted.as_ref());
-        match cd.map(|cd| xe_machine::hle::trust_cd_signature_checks(&mut m, cd)) {
-            Some(Ok(pc)) => println!("HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted"),
-            Some(Err(e)) => eprintln!("warning: {e}"),
-            None => {}
-        }
+    let prepared = xe_boot::prepare(&cfg)?;
+    for note in &prepared.notes {
+        println!("{note}");
     }
-    xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
-    println!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpu.pc);
+    let mut m = prepared.machine;
 
     let steps = o.num("steps", 10_000_000)?;
     let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
@@ -362,6 +348,16 @@ fn boot(o: &Opts) -> Result<(), String> {
     }
     println!("\n-- registers\n{}", m.cpu.reg_summary());
     println!("srr0={:016x} srr1={:016x} hrmor={:016x}", m.cpu.sprs[26], m.cpu.sprs[27], m.cpu.sprs[313]);
+    println!(
+        "sdr1={:016x} lpcr={:016x} hid6={:016x} rmor={:016x}",
+        m.cpu.sprs[25], m.cpu.sprs[318], m.cpu.sprs[1017], m.cpu.sprs[312]
+    );
+    for s in &m.cpu.slb {
+        println!("  slb[{:2}] esid {:#x} -> vsid {:#x} flags {:#05x}", s.index, s.esid, s.vsid, s.flags);
+    }
+    for t in &m.cpu.tlb {
+        println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
+    }
     if !m.soc.mmio_log.is_empty() {
         println!("\n-- last device accesses");
         for a in m.soc.mmio_log.iter().rev().take(16).rev() {
@@ -385,6 +381,10 @@ fn boot(o: &Opts) -> Result<(), String> {
     if let Some(p) = o.get("dump-sram") {
         std::fs::write(p, &m.soc.sram).map_err(|e| format!("{p}: {e}"))?;
         println!("wrote SRAM to {p}");
+    }
+    if let Some(p) = o.get("dump-ram") {
+        std::fs::write(p, &m.soc.ram).map_err(|e| format!("{p}: {e}"))?;
+        println!("wrote DRAM to {p}");
     }
     Ok(())
 }

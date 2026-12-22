@@ -1,0 +1,13 @@
+[package]
+name = "xe-view"
+description = "Live viewer: watch the emulated console boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = "0.37"
+image = { version = "0.25", default-features = false, features = ["png"] }
+xe-cpu = { path = "../xe-cpu" }
+xe-machine = { path = "../xe-machine" }
+xe-boot = { path = "../xe-boot" }

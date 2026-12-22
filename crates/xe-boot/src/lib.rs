@@ -1,0 +1,138 @@
+//! Turn the user's own console files into a machine ready to boot.
+//!
+//! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
+//! both start from exactly the same state.
+
+use std::path::{Path, PathBuf};
+
+use xe_machine::{Machine, Soc, fuses};
+use xe_nand::{Keys, Nand};
+
+/// Where the user's files are. Defaults match the repo's gitignored
+/// `user/` folder.
+#[derive(Debug, Clone)]
+pub struct BootConfig {
+    pub nand: PathBuf,
+    pub keys: PathBuf,
+    pub fuses: PathBuf,
+    /// Stop on accesses to devices that are not modeled (off: log them
+    /// and read zero).
+    pub strict: bool,
+    /// Device register overrides: (physical address, value a read returns).
+    pub stub_regs: Vec<(u64, u64)>,
+    /// How many recent instructions the machine remembers.
+    pub trace_len: usize,
+}
+
+impl Default for BootConfig {
+    fn default() -> Self {
+        BootConfig {
+            nand: PathBuf::from("user/nand.bin"),
+            keys: PathBuf::from("user/keys.toml"),
+            fuses: PathBuf::from("user/fuses.txt"),
+            strict: true,
+            stub_regs: Vec::new(),
+            trace_len: 48,
+        }
+    }
+}
+
+/// A machine positioned at the first instruction of CB, plus what the
+/// setup did, in words a person can read.
+pub struct Prepared {
+    pub machine: Machine,
+    pub notes: Vec<String>,
+    /// e.g. "CB 13181 / CD 13181, kernel update 17502".
+    pub chain: String,
+}
+
+/// `user/nand.bin` if present, else the first `nanddump*.bin` (or other
+/// 16 MB+ `.bin`) found under `user/`.
+pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
+    let direct = user.join("nand.bin");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let mut stack = vec![user.to_path_buf()];
+    let mut fallback = None;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            if !name.ends_with(".bin") {
+                continue;
+            }
+            if name.starts_with("nanddump") {
+                return Some(p);
+            }
+            let big = p.metadata().map(|m| m.len() >= 16 * 1024 * 1024).unwrap_or(false);
+            if big && fallback.is_none() && !name.contains("updflash") {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
+}
+
+pub fn load_keys(path: &Path) -> Result<Keys, String> {
+    let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Keys::parse(&t)
+}
+
+pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
+    let keys = load_keys(&cfg.keys)?;
+    let raw = std::fs::read(&cfg.nand).map_err(|e| format!("{}: {e}", cfg.nand.display()))?;
+    let n = Nand::open(raw, &keys)?;
+    let rows = fuses::parse(&std::fs::read_to_string(&cfg.fuses).map_err(|e| format!("{}: {e}", cfg.fuses.display()))?)?;
+    let mut notes = Vec::new();
+    if let Some(cpu) = keys.cpu {
+        if fuses::cpu_key(&rows) != cpu {
+            notes.push("warning: the CPU key in the fuses does not match keys.toml".into());
+        }
+    }
+    let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
+    let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
+    let chain = n
+        .chain
+        .loaders
+        .iter()
+        .map(|l| format!("{} {}", l.header.name(), l.header.build))
+        .collect::<Vec<_>>()
+        .join(" / ");
+
+    let mut soc = Soc::new(n.image.data.clone(), rows);
+    soc.strict = cfg.strict;
+    for &(a, v) in &cfg.stub_regs {
+        soc.stub_regs.insert(a | 0x200_0000_0000, v);
+    }
+    let mut m = Machine::new(soc);
+    m.trace_len = cfg.trace_len;
+    let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
+    let key = cb.key.ok_or("CB has no key")?;
+    let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
+    xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
+    if keys.rom_pubkey.is_none() {
+        let cd = n.chain.loaders.iter().find(|l| l.header.name() == "CD").and_then(|l| l.decrypted.as_ref());
+        match cd.map(|cd| xe_machine::hle::trust_cd_signature_checks(&mut m, cd)) {
+            Some(Ok(pc)) => notes.push(format!(
+                "HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted"
+            )),
+            Some(Err(e)) => notes.push(format!("warning: {e}")),
+            None => {}
+        }
+    }
+    xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
+    notes.push(format!(
+        "1BL (HLE): {} {} placed in SRAM, entry {:#x}",
+        cb.header.name(),
+        cb.header.build,
+        m.cpu.pc
+    ));
+    Ok(Prepared { machine: m, notes, chain })
+}
