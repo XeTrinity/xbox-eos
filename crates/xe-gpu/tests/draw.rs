@@ -146,6 +146,9 @@ fn a_textured_quad_comes_back_exactly() {
         s.regs[0x4800] = VERTS | 3;
         s.regs[0x4801] = 2;
         assert_eq!(s.resolve(64, 32), texels, "msaa {msaa}");
+        // `edram_link.rs` recognises images by this hash: if it changes,
+        // the hashes there must be recorded again or boots end in E74.
+        assert_eq!(s.r.hash, 0xFFB2_4467_5D62_CF23);
     }
 }
 
