@@ -734,7 +734,8 @@ impl Thread {
         let (d, a, b) = (vd128(w), va128(w), vb128(w));
         let (vd, va, vb) = (self.vr[d], self.vr[a], self.vr[b]);
         let imm = (w >> 16) & 31;
-        let r = if w & 0x30 == 0x30 {
+        // With 0x200 clear, bit 0x20 belongs to vA instead.
+        let r = if w & 0x230 == 0x230 {
             match w & 0x7F0 {
                 0x230 => self.ctxs(vb, imm, true),  // vcfpsxws128
                 0x270 => self.ctxs(vb, imm, false), // vcfpuxws128

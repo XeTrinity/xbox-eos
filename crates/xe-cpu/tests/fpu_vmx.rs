@@ -265,3 +265,18 @@ fn direct3d_unpack_and_pack() {
     assert_eq!(t.vr[6], vwords([0xA, 0xB, 0x3C00_C000, 0x7BFF_7FFF]));
     assert_eq!(t.vr[7], vwords([0xA, 0xB, 0xC, 0x3C00_C000]));
 }
+
+#[test]
+fn vmx128_word_shifts_reach_every_register() {
+    for a in [1u32, 33, 65, 97, 127] {
+        let mut t = thread();
+        t.vr[a as usize] = vwords([0x8000_0010; 4]);
+        t.vr[2] = vwords([0, 4, 36, 31]);
+        let op = |d: u32, xo: u32| 6 << 26 | d << 21 | (a & 31) << 16 | (a >> 5 & 1) << 5 | (a >> 6) << 10 | 2 << 11 | xo;
+        run(&mut t, &[op(3, 0x050), op(4, 0x0D0), op(5, 0x150), op(6, 0x1D0)]);
+        assert_eq!(t.vr[3], vwords([0x8000_0010, 0x0000_0108, 0x0000_0108, 0x4000_0008]), "vrlw128 v{a}");
+        assert_eq!(t.vr[4], vwords([0x8000_0010, 0x100, 0x100, 0]), "vslw128 v{a}");
+        assert_eq!(t.vr[5], vwords([0x8000_0010, 0xF800_0001, 0xF800_0001, 0xFFFF_FFFF]), "vsraw128 v{a}");
+        assert_eq!(t.vr[6], vwords([0x8000_0010, 0x0800_0001, 0x0800_0001, 1]), "vsrw128 v{a}");
+    }
+}
