@@ -522,6 +522,11 @@ impl Gpu {
 
     /// Run packets until the ring is drained or a wait blocks.
     pub fn run(&mut self, ram: &mut [u8]) {
+        self.packets(ram);
+        self.renderer.flush(ram);
+    }
+
+    fn packets(&mut self, ram: &mut [u8]) {
         // The micro engine is halted while the driver loads its microcode.
         if self.regs[reg::CP_ME_CNTL as usize] & ME_HALT != 0 {
             return;
@@ -537,7 +542,7 @@ impl Gpu {
         self.stack[0].base = self.regs[reg::CP_RB_BASE as usize];
         self.stalled = false;
         // The CPUs may have written anything since the last run.
-        self.renderer.memory_changed();
+        self.renderer.memory_changed(ram);
         let mut budget = 1_000_000u32;
         loop {
             budget -= 1;
@@ -663,7 +668,7 @@ impl Gpu {
     fn type3(&mut self, opc: u8, d: &[u32], ram: &mut [u8]) -> bool {
         let at = |i: usize| d.get(i).copied().unwrap_or(0);
         if matches!(opc, op::MEM_WRITE | op::REG_TO_MEM | op::COND_WRITE | op::EVENT_WRITE_SHD | op::EVENT_WRITE_EXT) {
-            self.renderer.memory_changed();
+            self.renderer.memory_changed(ram);
         }
         match opc {
             op::ME_INIT | op::NOP | op::INVALIDATE_STATE | op::WAIT_FOR_IDLE | op::CONTEXT_UPDATE
@@ -786,6 +791,7 @@ impl Gpu {
                 if self.capture_images
                     && let Some(d) = self.capture.as_mut().and_then(|c| c.last_mut())
                 {
+                    self.renderer.flush(ram);
                     d.image = Some(self.renderer.target(&self.regs));
                 }
             }

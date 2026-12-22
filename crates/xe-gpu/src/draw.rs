@@ -49,6 +49,8 @@ mod reg {
     pub const COLOR_CLEAR: usize = 0x231E;
     pub const COLOR_CLEAR_LO: usize = 0x231F;
     pub const FETCH: usize = 0x4800;
+    /// Past the constants shaders use.
+    pub const SHADER_END: usize = 0x4928;
 }
 
 fn bits(v: u32, at: u32, n: u32) -> u32 {
@@ -120,6 +122,12 @@ pub struct Renderer {
     shaders: HashMap<(bool, Vec<u32>), Arc<Shader>>,
     /// Textures by fetch constant.
     images: HashMap<[u32; 6], Cached>,
+    /// Draws that are waiting for the render threads. All of them use the
+    /// same surfaces, so each band of rows can work through the list alone.
+    queue: Vec<Job>,
+    /// The surface registers of the queued draws, and their size in pixels.
+    surfaces: [u32; 6],
+    queued: i64,
     /// Counts the times memory may have changed under the textures.
     epoch: u64,
     pool: rayon::ThreadPool,
@@ -138,6 +146,9 @@ impl Default for Renderer {
             edram: Edram::default(),
             shaders: HashMap::new(),
             images: HashMap::new(),
+            queue: Vec::new(),
+            surfaces: [0; 6],
+            queued: 0,
             epoch: 0,
             pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("render threads"),
             hash: 0,
@@ -186,10 +197,16 @@ struct Batch {
     cover: [u8; LANES],
 }
 
-/// Rendering state decoded from the register file for one draw.
-struct Setup<'a> {
-    env: Env<'a>,
-    ps: Option<&'a Shader>,
+/// One draw ready to rasterize, with the rendering state decoded from the
+/// register file.
+struct Job {
+    /// The registers, as far up as shaders read them.
+    regs: Vec<u32>,
+    textures: Vec<Option<Arc<Image>>>,
+    tris: Vec<Triangle>,
+    /// First and last (exclusive) row the triangles touch.
+    rows: (i32, i32),
+    ps: Option<Arc<Shader>>,
     interps: usize,
     flat: u32,
     param_gen: Option<usize>,
@@ -249,8 +266,9 @@ impl Renderer {
         s
     }
 
-    /// Memory may have been written since the last draw.
-    pub fn memory_changed(&mut self) {
+    /// Memory is about to change, or has changed since the last flush.
+    pub fn memory_changed(&mut self, ram: &[u8]) {
+        self.flush(ram);
         self.epoch += 1;
     }
 
@@ -283,6 +301,7 @@ impl Renderer {
     }
 
     /// Carry out one draw. `code` holds the vertex and pixel microcode.
+    /// Pixels may stay queued until a [`Renderer::flush`].
     pub fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: Indices, ram: &mut [u8]) {
         let mode = regs[reg::MODECONTROL] & 7;
         if !(4..=6).contains(&mode) {
@@ -308,6 +327,7 @@ impl Renderer {
         };
         let window = Window::new(regs);
         if mode == 6 {
+            self.flush(ram);
             self.resolve(regs, &window, &verts, ram);
             return;
         }
@@ -318,9 +338,22 @@ impl Renderer {
         let ptex = self.textures(regs, &ps, ram);
         let scissor = scissor(regs);
         let msaa = msaa(regs);
-        let mut s = Setup {
-            env: Env { regs, ram, textures: &ptex },
-            ps: Some(&ps),
+        let tris = window.triangles(regs, prim, &prims, &verts);
+        let (mut top, mut bottom, mut area) = (i32::MAX, i32::MIN, 0i64);
+        for b in tris.iter().filter_map(|t| bounds(&t.v, &scissor)) {
+            top = top.min(b[1]);
+            bottom = bottom.max(b[3]);
+            area += (b[2] - b[0]) as i64 * (b[3] - b[1]) as i64;
+        }
+        if top >= bottom {
+            return;
+        }
+        let mut s = Job {
+            regs: regs[..reg::SHADER_END].to_vec(),
+            textures: ptex,
+            tris,
+            rows: (top, bottom),
+            ps: Some(ps.clone()),
             interps,
             flat: !regs[reg::INTERPOLATOR_CNTL] & 0xFFFF,
             param_gen: (regs[reg::PROGRAM_CNTL] >> 18 & 1 != 0).then_some(bits(regs[reg::CONTEXT_MISC], 8, 8) as usize & 63),
@@ -339,8 +372,14 @@ impl Renderer {
         } else {
             s.ps = None;
         }
-        let tris = window.triangles(regs, prim, &prims, &verts);
-        self.raster(&s, &tris);
+        let surfaces = [reg::SURFACE_INFO, reg::DEPTH_INFO, reg::COLOR_INFO[0], reg::COLOR_INFO[1], reg::COLOR_INFO[2], reg::COLOR_INFO[3]];
+        let surfaces = surfaces.map(|r| regs[r]);
+        if surfaces != self.surfaces || self.queue.len() >= 256 {
+            self.flush(ram);
+            self.surfaces = surfaces;
+        }
+        self.queue.push(s);
+        self.queued += area;
     }
 
     fn textures(&mut self, regs: &[u32], shader: &Shader, ram: &[u8]) -> Vec<Option<Arc<Image>>> {
@@ -357,44 +396,46 @@ impl Renderer {
         color && regs[reg::COLOR_MASK] & 0xFFFF != 0 || regs[reg::DEPTHCONTROL] & 3 != 0
     }
 
-    fn raster(&self, s: &Setup, tris: &[Triangle]) {
-        let (mut top, mut bottom, mut area) = (i32::MAX, i32::MIN, 0i64);
-        for t in tris {
-            if let Some(b) = bounds(&t.v, &s.clip) {
-                top = top.min(b[1]);
-                bottom = bottom.max(b[3]);
-                area += (b[2] - b[0]) as i64 * (b[3] - b[1]) as i64;
-            }
-        }
-        if top >= bottom {
+    /// Rasterize the queued draws.
+    pub fn flush(&mut self, ram: &[u8]) {
+        let jobs = std::mem::take(&mut self.queue);
+        let area = std::mem::take(&mut self.queued);
+        if jobs.is_empty() {
             return;
         }
         let band = |state: &mut Box<State>, lo: i32, hi: i32| {
-            if let Some(ps) = s.ps {
-                state.prepare(ps, &s.env);
-            }
-            for t in tris {
-                self.triangle(s, t, lo, hi, state);
+            for s in &jobs {
+                let (lo, hi) = (lo.max(s.rows.0), hi.min(s.rows.1));
+                if lo >= hi {
+                    continue;
+                }
+                let env = Env { regs: &s.regs, ram, textures: &s.textures };
+                if let Some(ps) = &s.ps {
+                    state.prepare(ps, &env);
+                }
+                for t in &s.tris {
+                    self.triangle(s, &env, t, lo, hi, state);
+                }
             }
         };
+        let top = jobs.iter().map(|s| s.rows.0).min().unwrap() & !15;
+        let bottom = jobs.iter().map(|s| s.rows.1).max().unwrap();
         // Rows of 16 samples never share an EDRAM tile, so bands that are
         // multiples of that can run at the same time.
-        let first = top & !15;
-        let rows = (bottom - first + 15) / 16;
-        if area < 4096 || rows == 1 {
+        let bands = (bottom - top + 15) / 16;
+        if area < 4096 || bands == 1 {
             band(&mut Default::default(), top, bottom);
             return;
         }
         self.pool.install(|| {
-            (0..rows).into_par_iter().with_max_len(1).for_each_init(Box::<State>::default, |state, n| {
-                let lo = first + 16 * n;
-                band(state, lo.max(top), (lo + 16).min(bottom));
+            (0..bands).into_par_iter().with_max_len(1).for_each_init(Box::<State>::default, |state, n| {
+                band(state, top + 16 * n, top + 16 * n + 16);
             });
         });
     }
 
     /// Rasterize one triangle within rows `lo..hi`.
-    fn triangle(&self, s: &Setup, t: &Triangle, lo: i32, hi: i32, state: &mut State) {
+    fn triangle(&self, s: &Job, env: &Env, t: &Triangle, lo: i32, hi: i32, state: &mut State) {
         let Some(mut b) = bounds(&t.v, &s.clip) else { return };
         b[1] = b[1].max(lo);
         b[3] = b[3].min(hi);
@@ -476,21 +517,21 @@ impl Renderer {
                 }
                 batch.len += QUAD;
                 if batch.len == LANES {
-                    self.shade(s, &shape, &mut batch, state);
+                    self.shade(s, env, &shape, &mut batch, state);
                 }
             }
         }
         if batch.len > 0 {
-            self.shade(s, &shape, &mut batch, state);
+            self.shade(s, env, &shape, &mut batch, state);
         }
     }
 
     /// Shade the pixels collected in `batch` and merge them into the targets.
-    fn shade(&self, s: &Setup, shape: &Shape, batch: &mut Batch, state: &mut State) {
+    fn shade(&self, s: &Job, env: &Env, shape: &Shape, batch: &mut Batch, state: &mut State) {
         let live = ((1u32 << batch.len) - 1) as Mask;
         let (t, cover) = (shape.t, &mut batch.cover);
         let mut depth = None;
-        if let Some(ps) = s.ps {
+        if let Some(ps) = &s.ps {
             let w = shape.weights(&batch.x, &batch.y, (0, 0));
             let mut persp = [[0f32; LANES]; 3];
             let mut sum = [0f32; LANES];
@@ -524,7 +565,7 @@ impl Renderer {
                     }
                 }
             }
-            state.run(ps, &s.env, live);
+            state.run(ps, env, live);
             for i in 0..batch.len {
                 if state.killed >> i & 1 != 0 {
                     cover[i] = 0;
@@ -607,7 +648,7 @@ impl Renderer {
             let mut d: Reg = [[0.0; LANES]; 4];
             for (n, d) in d.iter_mut().enumerate() {
                 for i in 0..LANES {
-                    d[i] = (old[i] >> (8 * n) & 0xFF) as f32 / 255.0;
+                    d[i] = (old[i] >> (8 * n) & 0xFF) as i32 as f32 / 255.0;
                 }
             }
             for n in 0..4 {
@@ -634,21 +675,27 @@ impl Renderer {
                 };
                 let (p, q) = (factor(bits(b, 0, 5), &s[n]), factor(bits(b, 8, 5), &d[n]));
                 let op = bits(b, 5, 3);
-                for i in 0..LANES {
-                    out[n][i] = match op {
-                        1 => p[i] - q[i],
-                        2 => s[n][i].min(d[n][i]),
-                        3 => s[n][i].max(d[n][i]),
-                        4 => q[i] - p[i],
-                        _ => p[i] + q[i],
-                    };
+                let mut each = |f: fn(f32, f32, f32, f32) -> f32| {
+                    for i in 0..LANES {
+                        out[n][i] = f(p[i], q[i], s[n][i], d[n][i]);
+                    }
+                };
+                match op {
+                    1 => each(|p, q, _, _| p - q),
+                    2 => each(|_, _, s, d| s.min(d)),
+                    3 => each(|_, _, s, d| s.max(d)),
+                    4 => each(|p, q, _, _| q - p),
+                    _ => each(|p, q, _, _| p + q),
                 }
             }
         }
         let mut new = [0u32; LANES];
         for (n, out) in out.iter().enumerate() {
             for i in 0..LANES {
-                new[i] |= ((out[i].clamp(0.0, 1.0) as f64 * 255.0 + 0.5) as u32) << (8 * n);
+                // NaN becomes 0.
+                let v = out[i].max(0.0).min(1.0) as f64 * 255.0 + 0.5;
+                // SAFETY: between 0 and 256.
+                new[i] |= (unsafe { v.to_int_unchecked::<i32>() } as u32) << (8 * n);
             }
         }
         let keep = c.keep as u32;
@@ -1265,4 +1312,4 @@ fn bounds(v: &[Screen; 3], clip: &[i32; 4]) -> Option<[i32; 4]> {
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
-xe_state::state!(Renderer { edram, hash } skip { shaders, images, epoch, pool, notes });
+xe_state::state!(Renderer { edram, hash } skip { shaders, images, queue, surfaces, queued, epoch, pool, notes });
