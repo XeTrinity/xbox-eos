@@ -6,6 +6,8 @@
 //! halt names the next piece of hardware to build.
 
 pub mod fuses;
+pub mod smc;
+pub mod hle;
 pub mod soc;
 
 use std::collections::VecDeque;
@@ -21,6 +23,59 @@ pub struct Machine {
     /// The most recent (pc, instruction) pairs, for post-mortems.
     pub trace: VecDeque<(u64, u32)>,
     pub trace_len: usize,
+    /// Boot stages entered so far: (instruction count, stage).
+    pub stages: Vec<(u64, Stage)>,
+    /// High-level stand-ins for guest routines, see [`hle`].
+    pub hooks: Vec<hle::Hook>,
+    /// What the stand-ins did: (instruction count, description).
+    pub hle_log: Vec<(u64, String)>,
+}
+
+/// Which piece of boot code is running, judged by where the CPU fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    CbA,
+    CbBSram,
+    CbBCacheRam,
+    Cd,
+    Ram,
+    Rom,
+    Other,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::CbA => "CB_A (2BL) in SRAM",
+            Stage::CbBSram => "CB_B in SRAM",
+            Stage::CbBCacheRam => "CB_B in cache-as-RAM (hardware init)",
+            Stage::Cd => "CD (4BL) loaded by CB_B",
+            Stage::Ram => "running from DRAM",
+            Stage::Rom => "boot ROM",
+            Stage::Other => "elsewhere",
+        }
+    }
+
+    /// Classify a physical fetch address.
+    pub fn of(pa: u64) -> Stage {
+        use soc::phys;
+        if (phys::SRAM..phys::SRAM + phys::SRAM_SIZE).contains(&pa)
+            || (phys::SRAM_ALIAS..phys::SRAM_ALIAS + phys::SRAM_SIZE).contains(&pa)
+        {
+            // CB_A relocates itself to SRAM+0xC000; CB_B runs from the start.
+            if pa & 0xFFFF >= 0xC000 { Stage::CbA } else { Stage::CbBSram }
+        } else if (phys::CD_LOAD..phys::CD_LOAD + 0x1_0000).contains(&pa) {
+            Stage::Cd
+        } else if (phys::CACHE_RAM..phys::CACHE_RAM + phys::CACHE_RAM_SIZE).contains(&pa) {
+            Stage::CbBCacheRam
+        } else if pa < phys::RAM_SIZE {
+            Stage::Ram
+        } else if (phys::ROM..phys::ROM + phys::ROM_SIZE).contains(&pa) {
+            Stage::Rom
+        } else {
+            Stage::Other
+        }
+    }
 }
 
 /// How a run ended.
@@ -35,7 +90,15 @@ pub enum Stop {
 
 impl Machine {
     pub fn new(soc: Soc) -> Self {
-        Machine { cpu: Thread::new(0), soc, trace: VecDeque::new(), trace_len: 64 }
+        Machine {
+            cpu: Thread::new(0),
+            soc,
+            trace: VecDeque::new(),
+            trace_len: 64,
+            stages: Vec::new(),
+            hooks: Vec::new(),
+            hle_log: Vec::new(),
+        }
     }
 
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
@@ -43,6 +106,14 @@ impl Machine {
             let pc = self.cpu.pc;
             if breakpoints.contains(&pc) {
                 return Stop::Breakpoint(pc);
+            }
+            if !self.hooks.is_empty() && self.hooks.iter().any(|h| h.pc == pc) {
+                hle::fire(self, pc);
+                continue;
+            }
+            // Stage changes are rare; check on control transfers only.
+            if self.cpu.icount & 0xFF == 0 || self.stages.is_empty() {
+                self.note_stage();
             }
             if self.trace_len > 0 {
                 let w = self.soc.peek_u32(self.ifetch_phys(pc)).unwrap_or(0);
@@ -59,18 +130,16 @@ impl Machine {
         Stop::Limit
     }
 
+    pub fn note_stage(&mut self) {
+        let st = Stage::of(self.ifetch_phys(self.cpu.pc));
+        if self.stages.last().map(|s| s.1) != Some(st) {
+            self.stages.push((self.cpu.icount, st));
+        }
+    }
+
     /// The physical address of an instruction fetch in real mode, for traces.
-    fn ifetch_phys(&self, pc: u64) -> u64 {
-        if self.cpu.msr & msr::IR != 0 {
-            if let Some(e) = self.cpu.tlb.iter().find(|e| pc >= e.ea && pc - e.ea < e.size) {
-                return e.pa + (pc - e.ea);
-            }
-        }
-        if self.cpu.msr & msr::HV != 0 && pc >> 63 == 0 {
-            (pc | self.cpu.sprs[xe_cpu::spr::HRMOR as usize]) & 0x0FFF_FFFF_FFFF_FFFF
-        } else {
-            pc & 0x0FFF_FFFF_FFFF_FFFF
-        }
+    pub fn ifetch_phys(&self, pc: u64) -> u64 {
+        self.cpu.fetch_phys(pc).unwrap_or(pc & 0x0FFF_FFFF_FFFF_FFFF)
     }
 
     pub fn trace_dump(&self) -> String {
@@ -110,16 +179,42 @@ pub fn hle_1bl(
         *p = u64::from_be_bytes(m.soc.sram[0x20 + 8 * i..0x28 + 8 * i].try_into().unwrap());
     }
     let t = &mut m.cpu;
-    // The ROM maps a 64 KB page at EA 0x0200_0000 onto SRAM and enters CB
-    // there with instruction relocation on. Data accesses stay in real mode
-    // (CB addresses its data and devices with absolute 0x8000_02xx... EAs).
-    t.tlb.push(xe_cpu::TlbEntry { ea: CB_WINDOW, size: soc::phys::SRAM_SIZE, pa: soc::phys::SRAM });
-    t.msr = msr::SF | msr::HV | msr::ME | msr::IR;
+    // The ROM enters CB in hypervisor real mode with HRMOR at the SoC base,
+    // at EA 0x0200_0000 + entry. EA | HRMOR = 0x200_0200_xxxx, where SRAM
+    // is also visible (see phys::SRAM_ALIAS). CB_B later switches to its
+    // cache-as-RAM copy the same way: HRMOR = 0x17A_0300_0000, EA
+    // 0x0300_xxxx. Data accesses use absolute 0x8000_02xx... EAs.
+    t.sprs[xe_cpu::spr::HRMOR as usize] = 0x200_0000_0000;
+    t.msr = msr::SF | msr::HV | msr::ME;
+    t.context_sync();
     t.pc = CB_WINDOW + (entry as u64 & 0xFFFF);
     t.gpr[27..31].copy_from_slice(&pad);
     t.gpr[31] = next_offset;
     Ok(())
 }
+
+/// Fill the parts of the boot ROM that later stages read.
+///
+/// CB_B reads a 32-bit offset at ROM+0xFC pointing at a data table, then
+/// copies from that table into its boot-info block at SRAM+0xFD00:
+/// - table+0x000, 0x110 bytes: the ROM's RSA-2048 public key structure.
+///   Only filled when the user supplies it (`rom_pubkey`); otherwise
+///   zero, and [`hle::trust_cd_signature_checks`] stands in for the checks
+///   CD makes with it.
+/// - table+0x148, 16 bytes: the ROM's key (the 1BL key).
+/// - table+0x158, 5 halfwords: not identified yet; zero.
+pub fn hle_rom(soc: &mut Soc, onebl_key: &[u8; 16], pubkey: Option<&[u8]>) {
+    const TABLE: usize = ROM_TABLE_OFFSET as usize;
+    soc.rom[0xFC..0x100].copy_from_slice(&ROM_TABLE_OFFSET.to_be_bytes());
+    if let Some(k) = pubkey {
+        soc.rom[TABLE..TABLE + k.len()].copy_from_slice(k);
+    }
+    soc.rom[TABLE + 0x148..TABLE + 0x158].copy_from_slice(onebl_key);
+}
+
+/// Where the synthetic ROM keeps its data table (must be 8-aligned and at
+/// most 0x5E98, which CB_B checks).
+pub const ROM_TABLE_OFFSET: u32 = 0x4000;
 
 /// Effective address where the boot ROM (and each CB stage) maps SRAM for
 /// the next stage's code.

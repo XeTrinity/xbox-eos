@@ -1,0 +1,227 @@
+//! The SMC (system management controller) as the CPU sees it: two 16-byte
+//! message FIFOs in the southbridge.
+//!
+//! Protocol (Free60 / libxenon): TX status at +0x84 has bit 0x4 set when
+//! the SMC can take a message; the CPU writes 4 to it, four 32-bit words to
+//! +0x80, then 0. RX status at +0x94 has bit 0x4 set when a reply waits;
+//! the CPU writes 4, reads four words from +0x90, then writes 0. Byte 0 of
+//! every message is the command id, echoed in replies.
+
+use std::collections::VecDeque;
+
+pub const BASE: u64 = 0x200_EA00_1000;
+pub const TX_DATA: u64 = BASE + 0x80;
+pub const TX_STATUS: u64 = BASE + 0x84;
+pub const RX_DATA: u64 = BASE + 0x90;
+pub const RX_STATUS: u64 = BASE + 0x94;
+
+const READY: u32 = 0x4;
+
+/// One exchanged message, for logs and the viewer.
+#[derive(Debug, Clone)]
+pub struct SmcMessage {
+    pub to_smc: bool,
+    pub bytes: [u8; 16],
+}
+
+impl SmcMessage {
+    pub fn describe(&self) -> String {
+        let name = command_name(self.bytes[0]);
+        let hex: Vec<String> = self.bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{} {:<24} {}", if self.to_smc { "CPU->SMC" } else { "SMC->CPU" }, name, hex.join(" "))
+    }
+}
+
+pub fn command_name(id: u8) -> &'static str {
+    match id {
+        0x01 => "query power-on reason",
+        0x04 => "query RTC",
+        0x07 => "query temperatures",
+        0x0A => "query tray state",
+        0x0F => "query AV pack",
+        0x11 => "ANA / I2C access",
+        0x12 => "query SMC version",
+        0x16 => "query IR address",
+        0x17 => "query tilt",
+        0x82 => "power control",
+        0x83 => "event",
+        0x85 => "set RTC",
+        0x88 => "set fan algorithm",
+        0x89 | 0x94 => "set fan speed",
+        0x8B => "set DVD tray",
+        0x8C => "set power LED",
+        0x8D => "set audio mute",
+        0x95 => "set IR address",
+        0x98 => "set DVD tray secure",
+        0x99 => "set ring LEDs",
+        0x9A => "set RTC wake",
+        _ => "unknown",
+    }
+}
+
+#[derive(Default)]
+pub struct Smc {
+    tx: Vec<u8>,
+    tx_open: bool,
+    rx: VecDeque<[u8; 16]>,
+    rx_pos: usize,
+    rx_open: bool,
+    pub log: Vec<SmcMessage>,
+    /// Set when the CPU asks the SMC to power off or reboot.
+    pub power_request: Option<[u8; 16]>,
+}
+
+impl Smc {
+    pub fn handles(addr: u64) -> bool {
+        matches!(addr, TX_DATA | TX_STATUS | RX_DATA | RX_STATUS)
+    }
+
+    pub fn is_status(addr: u64) -> bool {
+        matches!(addr, TX_STATUS | RX_STATUS)
+    }
+
+    pub fn read32(&mut self, addr: u64) -> u32 {
+        match addr {
+            TX_STATUS => READY,
+            RX_STATUS => {
+                if self.rx.is_empty() { 0 } else { READY }
+            }
+            RX_DATA => {
+                let Some(msg) = self.rx.front() else { return 0 };
+                let w = u32::from_be_bytes(msg[self.rx_pos..self.rx_pos + 4].try_into().unwrap());
+                self.rx_pos += 4;
+                if self.rx_pos == 16 {
+                    // Fully read; it is popped when the CPU closes the read.
+                    self.rx_pos = 0;
+                }
+                w
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn write32(&mut self, addr: u64, v: u32) {
+        match addr {
+            TX_STATUS => {
+                if v & READY != 0 {
+                    self.tx.clear();
+                    self.tx_open = true;
+                } else if self.tx_open {
+                    self.tx_open = false;
+                    let mut msg = [0u8; 16];
+                    let n = self.tx.len().min(16);
+                    msg[..n].copy_from_slice(&self.tx[..n]);
+                    self.command(msg);
+                }
+            }
+            TX_DATA => self.tx.extend_from_slice(&v.to_be_bytes()),
+            RX_STATUS => {
+                if v & READY != 0 {
+                    self.rx_open = true;
+                    self.rx_pos = 0;
+                } else if self.rx_open {
+                    self.rx_open = false;
+                    self.rx.pop_front();
+                    self.rx_pos = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reply(&mut self, bytes: &[u8]) {
+        let mut m = [0u8; 16];
+        m[..bytes.len()].copy_from_slice(bytes);
+        self.log.push(SmcMessage { to_smc: false, bytes: m });
+        self.rx.push_back(m);
+    }
+
+    fn command(&mut self, msg: [u8; 16]) {
+        self.log.push(SmcMessage { to_smc: true, bytes: msg });
+        match msg[0] {
+            // Powered on by the power button.
+            0x01 => self.reply(&[0x01, 0x11]),
+            0x04 => {
+                let mut r = vec![0x04];
+                r.extend_from_slice(&rtc_now()[..5]);
+                r.extend_from_slice(&[0, 0x01, 0]);
+                self.reply(&r)
+            }
+            // Four little-endian 16-bit temperatures (CPU, GPU, memory,
+            // board), 8.8 fixed point around 45 C.
+            0x07 => self.reply(&[0x07, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D]),
+            0x0A => self.reply(&[0x0A, 0x60]),
+            0x0F => self.reply(&[0x0F, 0x54]),
+            0x11 => self.reply(&[0x11, 0x00]),
+            0x12 => self.reply(&[0x12, 0x41, 0x02, 0x03]),
+            0x16 => self.reply(&[0x16, 0x0F]),
+            0x17 => self.reply(&[0x17, 0x00]),
+            0x82 => self.power_request = Some(msg),
+            id if id & 0x80 != 0 => {} // settings: no reply
+            id => self.reply(&[id]),
+        }
+    }
+}
+
+/// Milliseconds since 2001-11-15 00:00:00 UTC, little-endian (the SMC's
+/// real-time clock format).
+fn rtc_now() -> [u8; 8] {
+    const EPOCH_2001_11_15: u64 = 1_005_782_400; // unix seconds
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    now.saturating_sub(EPOCH_2001_11_15 * 1000).to_le_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send(s: &mut Smc, bytes: [u8; 16]) {
+        assert_eq!(s.read32(TX_STATUS) & READY, READY);
+        s.write32(TX_STATUS, 4);
+        for c in bytes.chunks(4) {
+            s.write32(TX_DATA, u32::from_be_bytes(c.try_into().unwrap()));
+        }
+        s.write32(TX_STATUS, 0);
+    }
+
+    fn recv(s: &mut Smc) -> Option<[u8; 16]> {
+        if s.read32(RX_STATUS) & READY == 0 {
+            return None;
+        }
+        s.write32(RX_STATUS, 4);
+        let mut out = [0u8; 16];
+        for i in 0..4 {
+            out[4 * i..4 * i + 4].copy_from_slice(&s.read32(RX_DATA).to_be_bytes());
+        }
+        s.write32(RX_STATUS, 0);
+        Some(out)
+    }
+
+    #[test]
+    fn query_and_reply() {
+        let mut s = Smc::default();
+        let mut q = [0u8; 16];
+        q[0] = 0x12;
+        send(&mut s, q);
+        let r = recv(&mut s).unwrap();
+        assert_eq!(&r[..4], &[0x12, 0x41, 0x02, 0x03]);
+        assert!(recv(&mut s).is_none());
+        assert_eq!(s.log.len(), 2);
+    }
+
+    #[test]
+    fn settings_have_no_reply_and_power_is_recorded() {
+        let mut s = Smc::default();
+        let mut q = [0u8; 16];
+        q[0] = 0x99;
+        send(&mut s, q);
+        assert!(recv(&mut s).is_none());
+        q[0] = 0x82;
+        q[1] = 0x04;
+        send(&mut s, q);
+        assert_eq!(s.power_request.unwrap()[1], 0x04);
+    }
+}

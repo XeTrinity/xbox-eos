@@ -493,6 +493,7 @@ fn hrmor_offsets_real_mode() {
     ram.load_words(0x5000, &[li(3, 9)]);
     let mut t = thread();
     t.sprs[spr::HRMOR as usize] = 0x4000;
+    t.context_sync();
     t.pc = 0x1000;
     t.step(&mut ram).unwrap();
     assert_eq!(t.gpr[3], 9);
@@ -607,4 +608,19 @@ fn thirty_two_bit_mode_truncates_addresses() {
     t.run(&mut ram, 2).unwrap();
     assert_eq!(t.gpr[4], 0xCAFE_F00D);
     assert_eq!(t.pc, CODE);
+}
+
+#[test]
+fn hrmor_write_reaches_fetch_only_after_sync() {
+    // mtspr hrmor; then the next instruction still comes from the old
+    // mapping; after isync fetch uses the new one.
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[mtspr(spr::HRMOR, 3), li(4, 1), isync(), li(5, 1)]);
+    ram.load_words(0x4000 | (CODE + 12), &[li(5, 2)]);
+    let mut t = thread();
+    t.gpr[3] = 0x4000;
+    t.pc = CODE;
+    t.run(&mut ram, 4).unwrap();
+    assert_eq!(t.gpr[4], 1, "fetched from the old mapping");
+    assert_eq!(t.gpr[5], 2, "after isync, fetched through the new HRMOR");
 }

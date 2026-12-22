@@ -52,6 +52,13 @@ pub mod spr {
     pub const HSRR1: u32 = 315;
     pub const LPCR: u32 = 318;
     pub const LPIDR: u32 = 319;
+    /// Software TLB load registers (the Cell PPE layout, which Xenon
+    /// shares): pick a slot with the index, stage the real page in RPN,
+    /// and writing VPN commits the entry.
+    pub const TLB_INDEX_HINT: u32 = 946;
+    pub const TLB_INDEX: u32 = 947;
+    pub const TLB_VPN: u32 = 948;
+    pub const TLB_RPN: u32 = 949;
     pub const HID0: u32 = 1008;
     pub const HID1: u32 = 1009;
     pub const HID4: u32 = 1012;
@@ -112,9 +119,29 @@ pub struct Thread {
     /// page the boot ROM sets up before entering CB. A miss stops the
     /// machine, naming the address.
     pub tlb: Vec<TlbEntry>,
+    /// Segment lookaside buffer: EA segment -> virtual segment.
+    pub slb: Vec<SlbEntry>,
+    /// HRMOR as instruction fetch sees it. Real hardware caches fetch
+    /// translations (the I-ERAT), so an HRMOR write reaches instruction
+    /// fetch only at the next context synchronization (isync, rfid,
+    /// hrfid, interrupt). Boot code relies on this: it writes HRMOR and
+    /// executes the following rfid from the old mapping.
+    pub fetch_hrmor: u64,
 }
 
-/// One translation window: `size` bytes at effective `ea` map to real `pa`.
+/// One valid SLB slot: 256 MB effective segment `esid` (EA >> 28) maps
+/// to virtual segment `vsid`; `flags` keeps Ks/Kp/N/L/C/LP as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlbEntry {
+    pub index: u32,
+    pub esid: u64,
+    pub vsid: u64,
+    pub flags: u64,
+}
+
+/// One translation: `size` bytes at virtual `ea` map to real `pa`. With
+/// no SLB entry for a segment the virtual address is the effective
+/// address, which is how harness windows (and real-mode lookups) use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlbEntry {
     pub ea: u64,
@@ -156,12 +183,19 @@ impl Thread {
             icount: 0,
             irq: 0,
             tlb: Vec::new(),
+            slb: Vec::new(),
+            fetch_hrmor: 0,
         };
         t.sprs[spr::PIR as usize] = pir;
         // Xenon processor version (DD2-era part). Revisions differ; the
         // harness can override it.
         t.sprs[spr::PVR as usize] = 0x0071_0200;
         t
+    }
+
+    /// Context synchronization: instruction fetch picks up the current HRMOR.
+    pub fn context_sync(&mut self) {
+        self.fetch_hrmor = self.sprs[spr::HRMOR as usize];
     }
 
     #[inline]

@@ -32,15 +32,16 @@ fn latches_remember_and_log() {
     s.write_u64(a, 0x3FE0_0000_0000_0000).unwrap();
     assert_eq!(s.read_u64(a).unwrap(), 0x3FE0_0000_0000_0000);
     assert_eq!(s.mmio_log.len(), 3);
+    assert_eq!(s.mmio_counts[&0x200_0006_0000], (2, 1));
 }
 
 #[test]
 fn strict_mode_stops_on_unknown_devices() {
     let mut s = soc();
-    assert!(s.read_u32(phys::SOUTHBRIDGE + 0x1080).is_err());
-    assert!(s.read_u32(phys::ROM + 0xFC).is_err(), "no boot ROM image");
+    let unknown = 0x400_0000_0000;
+    assert!(s.read_u32(unknown).is_err());
     s.strict = false;
-    assert_eq!(s.read_u32(phys::SOUTHBRIDGE + 0x1080).unwrap(), 0);
+    assert_eq!(s.read_u32(unknown).unwrap(), 0);
 }
 
 #[test]

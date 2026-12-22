@@ -102,7 +102,6 @@ version = "0.1.0"
 dependencies = [
  "xe-cpu",
  "xe-crypto",
- "xe-nand",
 ]
 
 [[package]]

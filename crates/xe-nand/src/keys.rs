@@ -11,6 +11,10 @@ pub struct Keys {
     pub dvd: Option<[u8; 16]>,
     /// The key the CPU boot ROM uses to decrypt the first bootloader.
     pub onebl: Option<[u8; 16]>,
+    /// The boot ROM's RSA-2048 public key structure (0x110 bytes: qword
+    /// count, exponent, reserved, modulus), if the user has it. Without
+    /// it the emulator stands in for signature checks made with it.
+    pub rom_pubkey: Option<Vec<u8>>,
 }
 
 impl Keys {
@@ -26,6 +30,13 @@ impl Keys {
                 .ok_or_else(|| format!("keys.toml line {}: expected name = \"hex\"", n + 1))?;
             let value = value.trim().trim_matches('"').trim_matches('\'');
             let bytes = parse_hex(value).map_err(|e| format!("keys.toml line {}: {e}", n + 1))?;
+            if matches!(name.trim(), "rom_pubkey" | "1bl_pubkey") {
+                if bytes.len() != 0x110 {
+                    return Err(format!("keys.toml line {}: rom_pubkey is {} bytes, expected 272", n + 1, bytes.len()));
+                }
+                k.rom_pubkey = Some(bytes);
+                continue;
+            }
             let key: [u8; 16] = bytes
                 .try_into()
                 .map_err(|b: Vec<u8>| format!("keys.toml line {}: key is {} bytes, expected 16", n + 1, b.len()))?;

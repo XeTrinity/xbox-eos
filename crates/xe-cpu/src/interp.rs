@@ -159,10 +159,17 @@ impl Thread {
         }
         self.msr = new;
         self.reservation = None;
+        self.context_sync();
         self.pc = vector;
     }
 
     // ---- address translation and memory -------------------------------
+
+    /// Physical address instruction fetch would use for `pc`, if mapped.
+    /// For tracers and debuggers; has no side effects.
+    pub fn fetch_phys(&self, pc: u64) -> Option<u64> {
+        self.translate(pc, Access::Fetch).ok()
+    }
 
     fn translate(&self, ea: u64, access: Access) -> R<u64> {
         let relocate = match access {
@@ -171,8 +178,9 @@ impl Thread {
         };
         if relocate {
             let ea32 = if self.sf() { ea } else { ea & 0xFFFF_FFFF };
-            if let Some(e) = self.tlb.iter().find(|e| ea32 >= e.ea && ea32 - e.ea < e.size) {
-                return Ok(e.pa + (ea32 - e.ea));
+            let va = self.virt(ea32);
+            if let Some(e) = self.tlb.iter().find(|e| va >= e.ea && va - e.ea < e.size) {
+                return Ok(e.pa + (va - e.ea));
             }
             return Err(Exc::Halt(Halt::Unsupported {
                 pc: self.pc,
@@ -182,8 +190,22 @@ impl Thread {
         // Real mode. In hypervisor state an EA with the top bit clear is
         // offset by HRMOR; the top bit set bypasses it. Outside hypervisor
         // state RMOR applies.
+        let hrmor = match access {
+            Access::Fetch => self.fetch_hrmor,
+            _ => self.sprs[spr::HRMOR as usize],
+        };
         let pa = if self.msr & msr::HV != 0 {
-            if ea >> 63 == 0 { ea | self.sprs[spr::HRMOR as usize] } else { ea }
+            if ea >> 63 != 0 {
+                ea
+            } else if let Some(e) = self.tlb.iter().find(|e| ea >= e.ea && ea - e.ea < e.size) {
+                // Xenon's hypervisor real mode still honors TLB entries:
+                // CB_B loads one for CD's page and branches to it with
+                // translation off, and CD's first act is to invalidate
+                // the entry CB_B itself ran under.
+                e.pa + (ea - e.ea)
+            } else {
+                ea | hrmor
+            }
         } else {
             ea | self.sprs[spr::RMOR as usize]
         };
@@ -325,7 +347,58 @@ impl Thread {
             spr::TBL_WR => self.tb = (self.tb & !0xFFFF_FFFF) | (v & 0xFFFF_FFFF),
             spr::TBU_WR => self.tb = (self.tb & 0xFFFF_FFFF) | (v << 32),
             spr::PVR | spr::PIR => {} // read-only
+            spr::TLB_VPN => {
+                self.sprs[n as usize] = v;
+                self.tlb_write(v);
+            }
             _ => self.sprs[n as usize] = v,
+        }
+    }
+
+    /// Commit a software TLB load (a write to TLB_VPN), using the staged
+    /// TLB_INDEX and TLB_RPN.
+    ///
+    /// Layout, as Xenon boot code uses it:
+    /// - VPN: abbreviated virtual page in the PTE position (field >> 7 is
+    ///   VA >> 23), L = 0x4 (large page), V = 0x1.
+    /// - RPN: real page, attributes in the low 12 bits, and LP = 0x1000
+    ///   picking the large page size: set = 16 MB, clear = 64 KB.
+    /// - INDEX: congruence class in bits 4..12 (its low nibble supplies
+    ///   VA bits 16..20 of a 64 KB page) and VA bits 20..23 at bit 45.
+    ///
+    /// Small (4 KB) pages are assembled the same way; that case is not yet
+    /// confirmed against real code.
+    fn tlb_write(&mut self, vpn: u64) {
+        if vpn & 1 == 0 {
+            return;
+        }
+        let rpn = self.sprs[spr::TLB_RPN as usize];
+        let index = self.sprs[spr::TLB_INDEX as usize];
+        let size: u64 = match (vpn & 0x4 != 0, rpn & 0x1000 != 0) {
+            (true, true) => 0x100_0000,
+            (true, false) => 0x1_0000,
+            (false, _) => 0x1000,
+        };
+        let class = (index >> 4) & 0xFF;
+        let lvpn = (index >> 45) & 0x7;
+        let hi = (((vpn >> 7) as u128) << 23) as u64;
+        let low = match size {
+            0x1_0000 => (lvpn << 20) | ((class & 0xF) << 16),
+            0x1000 => (lvpn << 20) | (class << 12),
+            _ => 0,
+        };
+        let ea = (hi | low) & !(size - 1);
+        let pa = rpn & !(size - 1) & 0x0FFF_FFFF_FFFF_FFFF;
+        self.tlb.retain(|e| !(ea < e.ea + e.size && e.ea < ea + size));
+        self.tlb.push(crate::TlbEntry { ea, size, pa });
+    }
+
+    /// Effective to virtual address through the SLB (identity when no
+    /// entry covers the segment).
+    fn virt(&self, ea: u64) -> u64 {
+        match self.slb.iter().find(|s| s.esid == ea >> 28) {
+            Some(s) => (s.vsid << 28) | (ea & 0x0FFF_FFFF),
+            None => ea,
         }
     }
 
@@ -597,6 +670,7 @@ impl Thread {
                 let hv = self.msr & msr::HV & srr1;
                 self.msr = (srr1 & !msr::HV) | hv;
                 self.reservation = None;
+                self.context_sync();
                 return Ok(self.ea(self.sprs[spr::SRR0 as usize] & !3));
             }
             274 => {
@@ -606,9 +680,10 @@ impl Thread {
                 }
                 self.msr = self.sprs[spr::HSRR1 as usize];
                 self.reservation = None;
+                self.context_sync();
                 return Ok(self.ea(self.sprs[spr::HSRR0 as usize] & !3));
             }
-            150 => {} // isync
+            150 => self.context_sync(), // isync
             257 => cr_op(self, |a, b| a & b),      // crand
             449 => cr_op(self, |a, b| a | b),      // cror
             193 => cr_op(self, |a, b| a ^ b),      // crxor
@@ -975,6 +1050,40 @@ impl Thread {
             370 => {
                 self.priv_check()?; // tlbia
                 self.tlb.clear();
+            }
+            402 => {
+                // slbmte: RS = VSID and flags, RB = ESID | V (0x0800_0000) | slot.
+                self.priv_check()?;
+                let (rs, rbv) = (self.gpr[rt], self.gpr[rb]);
+                let index = (rbv & 0xFFF) as u32;
+                self.slb.retain(|s| s.index != index);
+                if rbv & 0x0800_0000 != 0 {
+                    let esid = rbv >> 28;
+                    self.slb.retain(|s| s.esid != esid);
+                    self.slb.push(crate::SlbEntry { index, esid, vsid: rs >> 12, flags: rs & 0xFFF });
+                }
+            }
+            434 => {
+                // slbie: drop the entry for RB's segment.
+                self.priv_check()?;
+                let esid = self.gpr[rb] >> 28;
+                self.slb.retain(|s| s.esid != esid);
+            }
+            498 => {
+                // slbia: keeps slot 0, as the architecture specifies.
+                self.priv_check()?;
+                self.slb.retain(|s| s.index == 0);
+            }
+            851 | 915 => {
+                // slbmfev / slbmfee: read back slot RB.
+                self.priv_check()?;
+                let index = (self.gpr[rb] & 0xFFF) as u32;
+                let e = self.slb.iter().find(|s| s.index == index).copied();
+                self.gpr[rt] = match (x, e) {
+                    (851, Some(s)) => (s.vsid << 12) | s.flags,
+                    (915, Some(s)) => (s.esid << 28) | 0x0800_0000 | index as u64,
+                    _ => 0,
+                };
             }
             566 => self.priv_check()?, // tlbsync
             _ => return Err(self.unimpl(pc, i, &format!("opcode 31 xo {x}"))),

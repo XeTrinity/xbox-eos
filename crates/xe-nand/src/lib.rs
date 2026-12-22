@@ -129,7 +129,7 @@ mod tests {
     }
 
     fn keys(onebl: bool) -> Keys {
-        Keys { cpu: Some(TEST_CPU), dvd: Some(TEST_DVD), onebl: onebl.then_some(TEST_1BL) }
+        Keys { cpu: Some(TEST_CPU), dvd: Some(TEST_DVD), onebl: onebl.then_some(TEST_1BL), rom_pubkey: None }
     }
 
     #[test]
@@ -168,7 +168,7 @@ mod tests {
         assert!(n.chain.loaders.iter().all(|l| l.decrypted.is_none()));
         assert!(n.chain.notes.iter().any(|s| s.contains("no 1BL key")));
 
-        let bad = Keys { cpu: Some([9; 16]), dvd: Some(TEST_DVD), onebl: Some(TEST_1BL) };
+        let bad = Keys { cpu: Some([9; 16]), dvd: Some(TEST_DVD), onebl: Some(TEST_1BL), rom_pubkey: None };
         let n = Nand::open(build_image(), &bad).unwrap();
         let kv = n.keyvault.unwrap().unwrap();
         assert_eq!(kv.dvd_key_at, None, "wrong CPU key cannot reveal the DVD key");

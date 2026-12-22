@@ -17,7 +17,8 @@ USAGE:
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
                       [--steps N] [--break ADDR] [--trace N] [--lax]
-                      [--dump-sram FILE]
+                      [--dump-sram FILE] [--peek PHYS]...
+                      [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -254,17 +255,75 @@ fn boot(o: &Opts) -> Result<(), String> {
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = o.get("lax").is_none();
+    for (name, v) in &o.flags {
+        if name == "reg" {
+            let (a, val) = v.split_once('=').ok_or("--reg wants ADDR=VALUE")?;
+            // Values are what a little-endian (PCI-style) read returns.
+            soc.stub_regs.insert(parse_num(a)? | 0x200_0000_0000, parse_num(val)?);
+        }
+    }
     let mut m = Machine::new(soc);
     m.trace_len = o.num("trace", 48)? as usize;
     let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
     let key = cb.key.ok_or("CB has no key")?;
+    let keys = load_keys(o)?;
+    let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
+    xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
+    if keys.rom_pubkey.is_none() {
+        let cd = n.chain.loaders.iter().find(|l| l.header.name() == "CD").and_then(|l| l.decrypted.as_ref());
+        match cd.map(|cd| xe_machine::hle::trust_cd_signature_checks(&mut m, cd)) {
+            Some(Ok(pc)) => println!("HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted"),
+            Some(Err(e)) => eprintln!("warning: {e}"),
+            None => {}
+        }
+    }
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     println!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpu.pc);
 
     let steps = o.num("steps", 10_000_000)?;
     let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
     let t0 = std::time::Instant::now();
-    let stop = m.run(steps, &bps);
+    let stop = match o.get("log-pc").map(parse_num).transpose()? {
+        None => m.run(steps, &bps),
+        Some(at) => {
+            // Stop at `at` repeatedly, print chosen registers, continue.
+            let regs: Vec<usize> = o
+                .get("log-regs")
+                .unwrap_or("3,4,5")
+                .split(',')
+                .map(|r| r.trim().parse().map_err(|e| format!("bad --log-regs: {e}")))
+                .collect::<Result<_, String>>()?;
+            let mut last = String::new();
+            let mut repeats = 0u64;
+            let mut stop = xe_machine::Stop::Limit;
+            let mut bps2 = bps.clone();
+            bps2.push(at);
+            while m.cpu.icount < steps {
+                stop = m.run(steps - m.cpu.icount, &bps2);
+                match stop {
+                    xe_machine::Stop::Breakpoint(a) if a == at => {
+                        let line: String = regs.iter().map(|&r| format!("r{r}={:x} ", m.cpu.gpr[r])).collect();
+                        if line == last {
+                            repeats += 1;
+                        } else {
+                            if repeats > 0 {
+                                println!("    (x{repeats} more)");
+                            }
+                            println!("  @{:>10} {line}", m.cpu.icount);
+                            last = line;
+                            repeats = 0;
+                        }
+                        m.cpu.step(&mut m.soc).map_err(|h| h.to_string())?;
+                    }
+                    _ => break,
+                }
+            }
+            if repeats > 0 {
+                println!("    (x{repeats} more)");
+            }
+            stop
+        }
+    };
     let dt = t0.elapsed();
     let ran = m.cpu.icount;
     println!(
@@ -283,6 +342,24 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  {c:02X}  {}", xe_machine::post_name(*c));
         }
     }
+    if !m.stages.is_empty() {
+        println!("\n-- boot stages");
+        for (at, st) in &m.stages {
+            println!("  @{at:>11}  {}", st.name());
+        }
+    }
+    if !m.soc.smc.log.is_empty() {
+        println!("\n-- SMC messages");
+        for msg in &m.soc.smc.log {
+            println!("  {}", msg.describe());
+        }
+    }
+    if !m.hle_log.is_empty() {
+        println!("\n-- emulator stand-ins");
+        for (at, what) in &m.hle_log {
+            println!("  @{at:>10}  {what}");
+        }
+    }
     println!("\n-- registers\n{}", m.cpu.reg_summary());
     println!("srr0={:016x} srr1={:016x} hrmor={:016x}", m.cpu.sprs[26], m.cpu.sprs[27], m.cpu.sprs[313]);
     if !m.soc.mmio_log.is_empty() {
@@ -292,6 +369,19 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     println!("\n-- last instructions\n{}", m.trace_dump());
+    for (name, v) in &o.flags {
+        if name == "peek" {
+            let a = parse_num(v)?;
+            println!("\n-- physical {a:#x}");
+            for i in 0..12u64 {
+                let at = a + 4 * i;
+                match m.soc.peek_u32(at) {
+                    Some(w) => println!("  {at:016x}: {w:08x}  {}", xe_cpu::disasm::disasm(at, w)),
+                    None => println!("  {at:016x}: (no memory)"),
+                }
+            }
+        }
+    }
     if let Some(p) = o.get("dump-sram") {
         std::fs::write(p, &m.soc.sram).map_err(|e| format!("{p}: {e}"))?;
         println!("wrote SRAM to {p}");

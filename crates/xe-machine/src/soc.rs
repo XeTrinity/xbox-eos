@@ -12,12 +12,18 @@ pub mod phys {
     /// Main memory, 512 MB.
     pub const RAM: u64 = 0;
     pub const RAM_SIZE: u64 = 512 << 20;
+    /// RAM is mirrored from RAM_SIZE up to here.
+    pub const RAM_MIRROR_END: u64 = 0x8000_0000;
     /// CPU boot ROM (1BL). Not available: the boot harness stands in for it.
     pub const ROM: u64 = 0x200_0000_0000;
     pub const ROM_SIZE: u64 = 0x8000;
     /// On-die SRAM the early bootloaders run in.
     pub const SRAM: u64 = 0x200_0001_0000;
     pub const SRAM_SIZE: u64 = 0x1_0000;
+    /// SRAM as seen by code fetched at EA 0x0200_xxxx with HRMOR =
+    /// 0x200_0000_0000 (the boot ROM's handoff). Assumed alias: it is the
+    /// only mapping consistent with CB_A's computed jump to 0x0200_03E0.
+    pub const SRAM_ALIAS: u64 = 0x200_0200_0000;
     /// eFuse rows, one 64-bit row every 0x200 bytes.
     pub const FUSES: u64 = 0x200_0002_0000;
     pub const FUSES_SIZE: u64 = 12 * 0x200;
@@ -29,6 +35,33 @@ pub mod phys {
     /// The NAND flash, memory-mapped read-only.
     pub const NAND: u64 = 0x200_C800_0000;
     pub const NAND_WINDOW: u64 = 0x0400_0000;
+    /// Protected views of DRAM: 0x1KK_AAAA_AAAA reaches DRAM address
+    /// AAAA_AAAA, with KK selecting how the memory controller protects it
+    /// (hashing/encryption per page on hardware; not modeled, every view
+    /// sees the same plaintext). CB_B uses this range before DRAM is
+    /// trained, which works because lines it dcbz's stay in L2 (cache as
+    /// RAM); CD maps pages at 0x150_.. and 0x160_.. once DRAM is up.
+    pub const PROTECTED: u64 = 0x100_0000_0000;
+    pub const PROTECTED_SIZE: u64 = 0x100_0000_0000;
+    /// A further DRAM view above the SoC range: the hypervisor copies the
+    /// kernel image through 0x300_0004_0000 (DRAM 0x4_0000, where the
+    /// kernel's 0x8004_0000 base lands). Its attribute meaning is not
+    /// known yet; it is modeled like the protected views.
+    pub const DRAM_VIEW3: u64 = 0x300_0000_0000;
+    /// The protected views boot code runs from before DRAM init.
+    pub const CACHE_RAM: u64 = 0x170_0000_0000;
+    pub const CACHE_RAM_SIZE: u64 = 0x10_0000_0000;
+    /// Where CB_B decrypts CD and runs it (a 64 KB page it maps in the TLB).
+    pub const CD_LOAD: u64 = 0x17C_0400_0000;
+    /// I/O space (PCI config, device BARs, flash) in the low 4 GB; also
+    /// reachable as SOC_PREFIX | address.
+    pub const IO_LOW: u64 = 0xC000_0000;
+    pub const IO_SIZE: u64 = 0x4000_0000;
+    pub const SOC_PREFIX: u64 = 0x200_0000_0000;
+    /// Control/status of the indirect register port at 0xE400_15E0.
+    pub const PORT_15EC: u64 = 0x200_E400_15EC;
+    /// PCI configuration space.
+    pub const PCI_CONFIG: u64 = 0x200_D000_0000;
     /// Southbridge / PCI device registers (SMC, NAND controller, ...).
     pub const SOUTHBRIDGE: u64 = 0x200_EA00_0000;
     pub const SOUTHBRIDGE_SIZE: u64 = 0x0100_0000;
@@ -44,6 +77,9 @@ pub struct MmioAccess {
 }
 
 pub struct Soc {
+    /// Boot ROM contents. The real ROM is not available; the boot harness
+    /// fills in only the data later stages read from it (see `hle_rom`).
+    pub rom: Vec<u8>,
     pub ram: Vec<u8>,
     pub sram: Vec<u8>,
     pub fuses: [u64; 12],
@@ -54,7 +90,10 @@ pub struct Soc {
     /// Unmodeled registers that read as fixed values and swallow writes
     /// (filled in as boot code reveals what it expects).
     pub stub_regs: BTreeMap<u64, u64>,
-    pub mmio_log: Vec<MmioAccess>,
+    /// The most recent device accesses (bounded).
+    pub mmio_log: std::collections::VecDeque<MmioAccess>,
+    /// Access counts per 4 KB device page: (reads, writes).
+    pub mmio_counts: BTreeMap<u64, (u64, u64)>,
     /// RNG state (xorshift; deterministic so runs are reproducible).
     pub rng_state: u64,
     /// Every POST code written, in order.
@@ -64,34 +103,97 @@ pub struct Soc {
     /// For on-die blocks whose function is not known yet.
     pub latch_regions: Vec<(u64, u64, &'static str)>,
     pub latches: BTreeMap<u64, u64>,
+    /// Sparse memory regions: (base, size, name, 4 KB pages).
+    pub sparse: Vec<Sparse>,
+    pub smc: crate::smc::Smc,
+}
+
+/// Memory that exists only where written (reads elsewhere return 0).
+pub struct Sparse {
+    pub base: u64,
+    pub size: u64,
+    pub name: &'static str,
+    pub pages: std::collections::HashMap<u64, Box<[u8; 4096]>>,
+}
+
+impl Sparse {
+    pub fn new(base: u64, size: u64, name: &'static str) -> Self {
+        Sparse { base, size, name, pages: Default::default() }
+    }
+    fn contains(&self, addr: u64, n: usize) -> bool {
+        addr >= self.base && addr + n as u64 <= self.base + self.size
+    }
+    fn read(&self, addr: u64, buf: &mut [u8]) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            let a = addr + i as u64 - self.base;
+            *b = self.pages.get(&(a >> 12)).map_or(0, |p| p[(a & 0xFFF) as usize]);
+        }
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        for (i, b) in data.iter().enumerate() {
+            let a = addr + i as u64 - self.base;
+            self.pages.entry(a >> 12).or_insert_with(|| Box::new([0; 4096]))[(a & 0xFFF) as usize] = *b;
+        }
+    }
 }
 
 impl Soc {
     pub fn new(nand: Vec<u8>, fuses: [u64; 12]) -> Self {
-        Soc {
+        let mut s = Soc {
+            rom: vec![0; phys::ROM_SIZE as usize],
             ram: vec![0; phys::RAM_SIZE as usize],
             sram: vec![0; phys::SRAM_SIZE as usize],
             fuses,
             nand,
             strict: true,
             stub_regs: BTreeMap::new(),
-            mmio_log: Vec::new(),
+            mmio_log: Default::default(),
+            mmio_counts: BTreeMap::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
             post: Vec::new(),
             // On-die register space above the fuses/RNG. POST is handled
             // before this. Narrowed into real devices as their behavior is
             // learned.
-            latch_regions: vec![(
-                phys::FUSES + phys::FUSES_SIZE,
-                0x200_0010_0000 - (phys::FUSES + phys::FUSES_SIZE),
-                "on-die registers above the fuses",
-            )],
+            latch_regions: vec![
+                (
+                    phys::FUSES + phys::FUSES_SIZE,
+                    0x200_0010_0000 - (phys::FUSES + phys::FUSES_SIZE),
+                    "on-die registers above the fuses",
+                ),
+                (phys::SOC_PREFIX | phys::IO_LOW, phys::IO_SIZE, "I/O space"),
+            ],
             latches: BTreeMap::new(),
+            sparse: Vec::new(),
+            smc: Default::default(),
+        };
+        s.init_status();
+        s
+    }
+
+    /// Seed device status registers whose reset values follow from the
+    /// fuses. Each entry records what boot code was observed to check.
+    pub fn init_status(&mut self) {
+        // SoC control 0x61000 bit 61 mirrors "fuse row 0 has bits burned
+        // below its top byte". CB_B 13181 panics if they disagree.
+        let mut v = 0u64;
+        if self.fuses[0] & 0x00FF_FFFF_FFFF_FFFF != 0 {
+            v |= 1 << 61;
         }
+        self.latches.insert(0x200_0006_1000, v);
     }
 
     /// Read without side effects (for traces and debuggers).
     pub fn peek_u32(&self, addr: u64) -> Option<u32> {
+        let addr = unalias(addr);
+        if let Some(sp) = self.sparse.iter().find(|sp| sp.contains(addr, 4)) {
+            let mut b = [0u8; 4];
+            sp.read(addr, &mut b);
+            return Some(u32::from_be_bytes(b));
+        }
+        if (phys::ROM..phys::ROM + phys::ROM_SIZE).contains(&addr) {
+            let o = (addr - phys::ROM) as usize;
+            return self.rom.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+        }
         let (mem, off) = self.backing(addr)?;
         mem.get(off..off + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()))
     }
@@ -121,6 +223,17 @@ impl Soc {
         true
     }
 
+    pub const MMIO_LOG_LEN: usize = 4096;
+
+    fn log_access(&mut self, a: MmioAccess) {
+        let c = self.mmio_counts.entry(a.addr & !0xFFF).or_default();
+        if a.write { c.1 += 1 } else { c.0 += 1 }
+        if self.mmio_log.len() == Self::MMIO_LOG_LEN {
+            self.mmio_log.pop_front();
+        }
+        self.mmio_log.push_back(a);
+    }
+
     fn latch_region(&self, addr: u64) -> bool {
         self.latch_regions.iter().any(|&(b, l, _)| addr >= b && addr - b < l)
     }
@@ -128,6 +241,51 @@ impl Soc {
     fn mmio(&mut self, addr: u64, buf: &mut [u8], write: bool, data: &[u8]) -> Result<(), BusFault> {
         let size = buf.len().max(data.len());
         let fault = BusFault { addr, size: size as u8, write };
+        if crate::smc::Smc::handles(addr) && size == 4 {
+            // Status registers are little-endian PCI registers; the data
+            // FIFOs carry message bytes in memory order.
+            let le = crate::smc::Smc::is_status(addr);
+            let value = if write {
+                let b: [u8; 4] = data.try_into().unwrap();
+                let v = if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+                self.smc.write32(addr, v);
+                v
+            } else {
+                let v = self.smc.read32(addr);
+                buf.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            return Ok(());
+        }
+        // Indirect register port at 0xE400_15E0 (address) / 15E4 (data) /
+        // 15EC (control+status). The hardware-init script starts an
+        // operation through 15EC and waits for status 4 in bits 8-11
+        // ("complete"); anything else sends it to its hang-on-failure path.
+        // Operations complete instantly here.
+        // Its result/error register: the script's last check before its
+        // "exit: success" command requires it to read 0.
+        if addr == phys::PORT_15EC - 4 && size == 4 && !write {
+            buf.fill(0);
+            self.log_access(MmioAccess { addr, size, write, value: 0 });
+            return Ok(());
+        }
+        if addr == phys::PORT_15EC && size == 4 && !write {
+            // Latches hold bytes in bus order; this register is little-endian.
+            let last = (self.latches.get(&addr).copied().unwrap_or(0) as u32).swap_bytes();
+            let v = (last & !0xF00) | 0x400;
+            buf.copy_from_slice(&v.to_le_bytes());
+            self.log_access(MmioAccess { addr, size, write, value: v as u64 });
+            return Ok(());
+        }
+        // Fixed register values override latches (reads), writes are logged.
+        if let Some(&v) = self.stub_regs.get(&addr) {
+            if !write {
+                buf.copy_from_slice(&v.to_le_bytes()[..size.min(8)]);
+            }
+            self.log_access(MmioAccess { addr, size, write, value: v });
+            return Ok(());
+        }
         if self.latch_region(addr) && size <= 8 {
             let value = if write {
                 let mut b = [0u8; 8];
@@ -140,7 +298,7 @@ impl Soc {
                 buf.copy_from_slice(&v.to_be_bytes()[8 - size..]);
                 v
             };
-            self.mmio_log.push(MmioAccess { addr, size, write, value });
+            self.log_access(MmioAccess { addr, size, write, value });
             return Ok(());
         }
         let value = if write {
@@ -164,13 +322,36 @@ impl Soc {
         if write && self.strict && !self.stub_regs.contains_key(&addr) {
             return Err(fault);
         }
-        self.mmio_log.push(MmioAccess { addr, size, write, value });
+        self.log_access(MmioAccess { addr, size, write, value });
         Ok(())
+    }
+}
+
+fn unalias(addr: u64) -> u64 {
+    let addr = if (phys::PROTECTED..phys::PROTECTED + phys::PROTECTED_SIZE).contains(&addr)
+        || (phys::DRAM_VIEW3..phys::DRAM_VIEW3 + phys::PROTECTED_SIZE).contains(&addr)
+    {
+        addr & 0xFFFF_FFFF
+    } else {
+        addr
+    };
+    if (phys::SRAM_ALIAS..phys::SRAM_ALIAS + phys::SRAM_SIZE).contains(&addr) {
+        addr - phys::SRAM_ALIAS + phys::SRAM
+    } else if (phys::RAM_SIZE..phys::RAM_MIRROR_END).contains(&addr) {
+        // Above the fitted 512 MB the DRAM address decode wraps (assumed;
+        // CB_B's memory init probes 0x2000_1800).
+        addr % phys::RAM_SIZE
+    } else if (phys::IO_LOW..phys::IO_LOW + phys::IO_SIZE).contains(&addr) {
+        // I/O space is reachable with or without the SoC prefix.
+        addr | phys::SOC_PREFIX
+    } else {
+        addr
     }
 }
 
 impl Bus for Soc {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        let addr = unalias(addr);
         let n = buf.len();
         let fault = BusFault { addr, size: n as u8, write: false };
         if addr + n as u64 <= phys::RAM + phys::RAM_SIZE {
@@ -180,6 +361,15 @@ impl Bus for Soc {
         if addr >= phys::SRAM && addr + n as u64 <= phys::SRAM + phys::SRAM_SIZE {
             let o = (addr - phys::SRAM) as usize;
             buf.copy_from_slice(&self.sram[o..o + n]);
+            return Ok(());
+        }
+        if let Some(sp) = self.sparse.iter().find(|sp| sp.contains(addr, n)) {
+            sp.read(addr, buf);
+            return Ok(());
+        }
+        if addr >= phys::ROM && addr + n as u64 <= phys::ROM + phys::ROM_SIZE {
+            let o = (addr - phys::ROM) as usize;
+            buf.copy_from_slice(&self.rom[o..o + n]);
             return Ok(());
         }
         if (phys::RNG..phys::RNG + phys::RNG_SIZE).contains(&addr) {
@@ -207,6 +397,7 @@ impl Bus for Soc {
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault> {
+        let addr = unalias(addr);
         let n = data.len();
         if addr + n as u64 <= phys::RAM + phys::RAM_SIZE {
             self.ram[addr as usize..addr as usize + n].copy_from_slice(data);
@@ -215,6 +406,10 @@ impl Bus for Soc {
         if addr >= phys::SRAM && addr + n as u64 <= phys::SRAM + phys::SRAM_SIZE {
             let o = (addr - phys::SRAM) as usize;
             self.sram[o..o + n].copy_from_slice(data);
+            return Ok(());
+        }
+        if let Some(sp) = self.sparse.iter_mut().find(|sp| sp.contains(addr, n)) {
+            sp.write(addr, data);
             return Ok(());
         }
         if addr == phys::POST && n == 8 {

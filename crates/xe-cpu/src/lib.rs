@@ -18,7 +18,7 @@ pub mod state;
 
 pub use bus::{Bus, BusFault, FlatRam};
 pub use insn::Insn;
-pub use state::{Thread, TlbEntry, msr, spr};
+pub use state::{SlbEntry, Thread, TlbEntry, msr, spr};
 
 /// Why execution stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
