@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use crate::edram::{Edram, Surface};
 use crate::fetch::{Image, Texture, tiled_2d, tiled_3d};
 use crate::format::{self, Endian, target};
+use crate::simd::{self, F};
 use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, V, export};
 
 mod reg {
@@ -173,17 +174,24 @@ struct Shape<'a> {
 }
 
 impl Shape<'_> {
-    /// Barycentric weights at each pixel centre plus an offset.
-    fn weights(&self, x: &[i32; LANES], y: &[i32; LANES], off: (i64, i64)) -> [[f64; LANES]; 3] {
-        let mut out = [[0.0; LANES]; 3];
-        for (out, e) in out.iter_mut().zip(&self.edges) {
-            let (a, b, c) = (e.0 as f64, e.1 as f64, e.2 as f64);
-            for i in 0..LANES {
-                let (x, y) = (x[i] as f64 * 256.0 + off.0 as f64, y[i] as f64 * 256.0 + off.1 as f64);
-                out[i] = (a * x + b * y + c) * self.inv;
+    /// Barycentric weights at each pixel centre.
+    fn weights(&self, x: &[i32; LANES], y: &[i32; LANES]) -> [F; 3] {
+        self.edges.map(|(a, b, c)| F::plane(x, y, a as f64 * 256.0, b as f64 * 256.0, c as f64, self.inv))
+    }
+
+    /// Depth at sample `n` of each pixel.
+    fn depth(&self, x: &[i32; LANES], y: &[i32; LANES], n: usize) -> V {
+        let off = self.offsets[n];
+        let mut p = [0.0; 3];
+        for (v, e) in self.t.v.iter().zip(&self.edges) {
+            let c = e.2 + e.0 * off.0 + e.1 * off.1;
+            for (p, k) in p.iter_mut().zip([e.0 as f64 * 256.0, e.1 as f64 * 256.0, c as f64]) {
+                *p += v.z as f64 * k;
             }
         }
-        out
+        let mut z = [0.0; LANES];
+        F::plane(x, y, p[0], p[1], p[2], self.inv).store(&mut z);
+        z
     }
 }
 
@@ -532,38 +540,24 @@ impl Renderer {
         let (t, cover) = (shape.t, &mut batch.cover);
         let mut depth = None;
         if let Some(ps) = &s.ps {
-            let w = shape.weights(&batch.x, &batch.y, (0, 0));
-            let mut persp = [[0f32; LANES]; 3];
-            let mut sum = [0f32; LANES];
-            for i in 0..LANES {
-                for n in 0..3 {
-                    persp[n][i] = w[n][i] as f32 * t.v[n].rhw;
-                }
-                sum[i] = 1.0 / (persp[0][i] + persp[1][i] + persp[2][i]);
-            }
+            let w = shape.weights(&batch.x, &batch.y);
+            let persp: [F; 3] = std::array::from_fn(|n| w[n] * F::splat(t.v[n].rhw));
+            let sum = F::splat(1.0) / (persp[0] + persp[1] + persp[2]);
             for n in 0..s.interps.min(INTERPS) {
                 for c in 0..4 {
-                    let v = t.v.each_ref().map(|v| v.v[n][c]);
-                    let out = &mut state.r[n][c];
-                    if s.flat >> n & 1 != 0 {
-                        *out = [v[0]; LANES];
-                        continue;
-                    }
-                    for i in 0..LANES {
-                        out[i] = (v[0] * persp[0][i] + v[1] * persp[1][i] + v[2] * persp[2][i]) * sum[i];
-                    }
+                    let v = t.v.each_ref().map(|v| F::splat(v.v[n][c]));
+                    let mixed = if s.flat >> n & 1 != 0 { v[0] } else { (v[0] * persp[0] + v[1] * persp[1] + v[2] * persp[2]) * sum };
+                    mixed.store(&mut state.r[n][c]);
                 }
             }
             if let Some(n) = s.param_gen {
                 // Position with the facing and point flags in the signs.
-                for i in 0..LANES {
-                    let (x, y) = (batch.x[i] as f32, batch.y[i] as f32);
-                    let st = if t.sprite { [w[1][i] as f32 + w[2][i] as f32, w[2][i] as f32] } else { [0.0; 2] };
-                    let v = [if t.back { -x } else { x }, if t.sprite { -y } else { y }, st[0], st[1]];
-                    for c in 0..4 {
-                        state.r[n][c][i] = v[c];
-                    }
-                }
+                let place = |v: &[i32; LANES], minus: bool| v.map(|v| if minus { -(v as f32) } else { v as f32 });
+                let st = if t.sprite { [w[1] + w[2], w[2]] } else { [F::splat(0.0); 2] };
+                state.r[n][0] = place(&batch.x, t.back);
+                state.r[n][1] = place(&batch.y, t.sprite);
+                st[0].store(&mut state.r[n][2]);
+                st[1].store(&mut state.r[n][3]);
             }
             state.run(ps, env, live);
             for i in 0..batch.len {
@@ -597,11 +591,7 @@ impl Renderer {
                 y[i] = ((batch.y[i] as u32) << s.msaa.1) + (n as u32 >> s.msaa.0);
             }
             if let Some(d) = &s.depth {
-                let z = depth.unwrap_or_else(|| {
-                    let w = shape.weights(&batch.x, &batch.y, shape.offsets[n]);
-                    let z = t.v.each_ref().map(|v| v.z as f64);
-                    std::array::from_fn(|i| (z[0] * w[0][i] + z[1] * w[1][i] + z[2] * w[2][i]) as f32)
-                });
+                let z = depth.unwrap_or_else(|| shape.depth(&batch.x, &batch.y, n));
                 for i in 0..batch.len {
                     if mask >> i & 1 != 0 && !self.depth_test(d, x[i], y[i], z[i], t.back) {
                         mask &= !(1 << i);
@@ -630,77 +620,57 @@ impl Renderer {
             return;
         }
         let at = c.surface.indices(x, y);
-        let clamp = |v: &V| -> V {
-            let mut out = [0.0; LANES];
-            for i in 0..LANES {
-                out[i] = (v[i] * c.scale).clamp(0.0, 1.0);
-            }
-            out
-        };
-        let s: Reg = src.each_ref().map(clamp);
+        let scale = F::splat(c.scale);
+        let s = src.each_ref().map(|v| F::clamp(F::load(v) * scale));
         let mut old = [0u32; LANES];
         let mut out = s;
         let plain = c.blend & 0x1FFF_1FFF == 0x0001_0001;
-        if !plain || c.keep != 0 || mask != Mask::MAX {
+        if !plain || c.keep != 0 {
             old = self.edram.gather(&at);
         }
         if !plain {
-            let mut d: Reg = [[0.0; LANES]; 4];
-            for (n, d) in d.iter_mut().enumerate() {
-                for i in 0..LANES {
-                    d[i] = (old[i] >> (8 * n) & 0xFF) as i32 as f32 / 255.0;
-                }
-            }
+            let (one, nil) = (F::splat(1.0), F::splat(0.0));
+            let d: [F; 4] = std::array::from_fn(|n| F::unorm8(&old, n as i32));
+            let k = c.constant.map(|k| F::splat(k.clamp(0.0, 1.0)));
             for n in 0..4 {
                 let b = if n == 3 { c.blend >> 16 } else { c.blend };
-                let k = |n: usize| c.constant[n].clamp(0.0, 1.0);
-                let factor = |f: u32, v: &V| -> V {
-                    let (f, not) = match f {
-                        0 | 1 => (&[1.0; LANES], f == 0),
-                        4 | 5 => (&s[n], f == 5),
-                        6 | 7 => (&s[3], f == 7),
-                        8 | 9 => (&d[n], f == 9),
-                        10 | 11 => (&d[3], f == 11),
-                        12 | 13 => (&[k(n); LANES], f == 13),
-                        14 | 15 => (&[k(3); LANES], f == 15),
-                        16 if n == 3 => (&[1.0; LANES], false),
-                        16 => (&std::array::from_fn(|i| s[3][i].min(1.0 - d[3][i])), false),
-                        _ => (&[0.0; LANES], false),
-                    };
-                    let mut out = [0.0; LANES];
-                    for i in 0..LANES {
-                        out[i] = v[i] * if not { 1.0 - f[i] } else { f[i] };
+                let factor = |f: u32| match f {
+                    1 => one,
+                    4 => s[n],
+                    5 => one - s[n],
+                    6 => s[3],
+                    7 => one - s[3],
+                    8 => d[n],
+                    9 => one - d[n],
+                    10 => d[3],
+                    11 => one - d[3],
+                    12 => k[n],
+                    13 => one - k[n],
+                    14 => k[3],
+                    15 => one - k[3],
+                    16 if n == 3 => one,
+                    16 => {
+                        let room = one - d[3];
+                        F::select(F::gt(room, s[3]), s[3], room)
                     }
-                    out
+                    _ => nil,
                 };
-                let (p, q) = (factor(bits(b, 0, 5), &s[n]), factor(bits(b, 8, 5), &d[n]));
-                let op = bits(b, 5, 3);
-                let mut each = |f: fn(f32, f32, f32, f32) -> f32| {
-                    for i in 0..LANES {
-                        out[n][i] = f(p[i], q[i], s[n][i], d[n][i]);
-                    }
+                let (p, q) = (s[n] * factor(bits(b, 0, 5)), d[n] * factor(bits(b, 8, 5)));
+                out[n] = match bits(b, 5, 3) {
+                    1 => p - q,
+                    2 => F::select(F::gt(d[n], s[n]), s[n], d[n]),
+                    3 => F::select(F::gt(s[n], d[n]), s[n], d[n]),
+                    4 => q - p,
+                    _ => p + q,
                 };
-                match op {
-                    1 => each(|p, q, _, _| p - q),
-                    2 => each(|_, _, s, d| s.min(d)),
-                    3 => each(|_, _, s, d| s.max(d)),
-                    4 => each(|p, q, _, _| q - p),
-                    _ => each(|p, q, _, _| p + q),
-                }
             }
         }
         let mut new = [0u32; LANES];
-        for (n, out) in out.iter().enumerate() {
-            for i in 0..LANES {
-                // NaN becomes 0.
-                let v = out[i].max(0.0).min(1.0) as f64 * 255.0 + 0.5;
-                // SAFETY: between 0 and 256.
-                new[i] |= (unsafe { v.to_int_unchecked::<i32>() } as u32) << (8 * n);
-            }
+        for (n, v) in out.into_iter().enumerate() {
+            v.put_unorm8(&mut new, n as i32);
         }
-        let keep = c.keep as u32;
-        for i in 0..LANES {
-            new[i] = if mask >> i & 1 != 0 { old[i] & keep | new[i] & !keep } else { old[i] };
+        if c.keep != 0 {
+            new = simd::merge(&new, &old, c.keep as u32);
         }
         self.edram.scatter(&at, mask, &new);
     }

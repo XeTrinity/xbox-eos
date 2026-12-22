@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 rayon = "1"
 xe-state = { path = "../xe-state" }
+
+[lib]
+doctest = false

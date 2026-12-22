@@ -6,6 +6,7 @@
 //! Operands are numbered slots: the [`V`]s at the start of [`State`].
 
 use super::*;
+use crate::simd::F;
 
 pub(super) const SCRATCH: usize = 32;
 pub(super) const CONSTS: usize = 512;
@@ -54,18 +55,10 @@ struct Block {
 
 /// # Safety
 /// `n` must be below [`SLOTS`].
-unsafe fn get(s: &State, n: u16) -> V {
+unsafe fn slot(s: &mut State, n: u16) -> &mut V {
     debug_assert!((n as usize) < SLOTS);
     // SAFETY: State is repr(C) and starts with SLOTS values of type V.
-    unsafe { *(s as *const State as *const V).add(n as usize) }
-}
-
-/// # Safety
-/// As for [`get`].
-unsafe fn put(s: &mut State, n: u16, v: V) {
-    debug_assert!((n as usize) < SLOTS);
-    // SAFETY: as above.
-    unsafe { *(s as *mut State as *mut V).add(n as usize) = v }
+    unsafe { &mut *(s as *mut State as *mut V).add(n as usize) }
 }
 
 macro_rules! ops {
@@ -73,60 +66,68 @@ macro_rules! ops {
         unsafe fn $name(s: &mut State, op: &Op, _: &Shader, _: &Env) {
             // SAFETY: the builder only makes slots in range.
             unsafe {
-                $(let $arg = get(s, op.$arg);)+
-                let mut out = [0.0; LANES];
-                for i in 0..LANES {
-                    $(let $arg = $arg[i];)+
-                    out[i] = $e;
-                }
-                put(s, op.d, out);
+                $(let $arg = F::load(slot(s, op.$arg));)+
+                $e.store(slot(s, op.d));
             }
         }
     )*};
 }
 
+/// Zero times anything is zero.
+#[inline(always)]
+fn product(a: F, b: F) -> F {
+    let nil = F::splat(0.0);
+    F::drop(F::eq(a, nil) | F::eq(b, nil), a * b)
+}
+
+#[inline(always)]
+fn truth(m: F) -> F {
+    F::keep(m, F::splat(1.0))
+}
+
 ops! {
     copy(a) = a;
-    neg(a) = -a;
-    abs(a) = a.abs();
-    neg_abs(a) = -a.abs();
-    clamp(a) = a.clamp(0.0, 1.0);
-    add(a, b) = a + b;
-    sub(a, b) = a - b;
-    times(a, b) = mul(a, b);
-    max(a, b) = if a >= b { a } else { b };
-    min(a, b) = if a < b { a } else { b };
-    eq(a, b) = flag(a == b);
-    gt(a, b) = flag(a > b);
-    ge(a, b) = flag(a >= b);
-    ne(a, b) = flag(a != b);
-    frc(a) = a - a.floor();
-    trunc(a) = a.trunc();
-    floor(a) = a.floor();
-    mad(a, b, c) = mul(a, b) + c;
-    cnd_eq(a, b, c) = if a == 0.0 { b } else { c };
-    cnd_ge(a, b, c) = if a >= 0.0 { b } else { c };
-    cnd_gt(a, b, c) = if a > 0.0 { b } else { c };
-    exp(a) = a.exp2();
-    log_c(a) = finite(a.log2());
-    log(a) = a.log2();
-    rcp_c(a) = finite(1.0 / a);
-    rcp_f(a) = flush_inf(1.0 / a);
-    rcp(a) = 1.0 / a;
-    rsq_c(a) = finite(1.0 / a.sqrt());
-    rsq_f(a) = flush_inf(1.0 / a.sqrt());
-    rsq(a) = 1.0 / a.sqrt();
-    sqrt(a) = a.sqrt();
-    sin(a) = a.sin();
-    cos(a) = a.cos();
+    neg(a) = F::neg(a);
+    abs(a) = F::abs(a);
+    neg_abs(a) = F::neg(F::abs(a));
+    clamp(a) = F::clamp(a);
+    add(a, b) = (a + b);
+    sub(a, b) = (a - b);
+    times(a, b) = product(a, b);
+    max(a, b) = F::select(F::ge(a, b), a, b);
+    min(a, b) = F::select(F::gt(b, a), a, b);
+    eq(a, b) = truth(F::eq(a, b));
+    gt(a, b) = truth(F::gt(a, b));
+    ge(a, b) = truth(F::ge(a, b));
+    ne(a, b) = truth(F::ne(a, b));
+    frc(a) = (a - F::floor(a));
+    trunc(a) = F::trunc(a);
+    floor(a) = F::floor(a);
+    mad(a, b, c) = (product(a, b) + c);
+    cnd_eq(a, b, c) = F::select(F::eq(a, F::splat(0.0)), b, c);
+    cnd_ge(a, b, c) = F::select(F::ge(a, F::splat(0.0)), b, c);
+    cnd_gt(a, b, c) = F::select(F::gt(a, F::splat(0.0)), b, c);
+    exp(a) = a.map(f32::exp2);
+    log_c(a) = a.map(|x| finite(x.log2()));
+    log(a) = a.map(f32::log2);
+    rcp_c(a) = (F::splat(1.0) / a).map(finite);
+    rcp_f(a) = (F::splat(1.0) / a).map(flush_inf);
+    rcp(a) = (F::splat(1.0) / a);
+    rsq_c(a) = (F::splat(1.0) / F::sqrt(a)).map(finite);
+    rsq_f(a) = (F::splat(1.0) / F::sqrt(a)).map(flush_inf);
+    rsq(a) = (F::splat(1.0) / F::sqrt(a));
+    sqrt(a) = F::sqrt(a);
+    sin(a) = a.map(f32::sin);
+    cos(a) = a.map(f32::cos);
 }
 
 unsafe fn copy_if(s: &mut State, op: &Op, _: &Shader, _: &Env) {
     let mask = s.predicated(op.pred == Some(true));
     // SAFETY: the builder only makes slots in range.
     unsafe {
-        let v = select(mask, get(s, op.a), get(s, op.d));
-        put(s, op.d, v);
+        let v = F::load(slot(s, op.a));
+        let d = slot(s, op.d);
+        F::select(F::mask(mask), v, F::load(d)).store(d);
     }
 }
 

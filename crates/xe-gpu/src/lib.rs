@@ -8,5 +8,6 @@ pub mod fetch;
 pub mod format;
 pub mod scanout;
 pub mod shader;
+mod simd;
 
 pub use draw::{Indices, Renderer};
