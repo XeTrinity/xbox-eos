@@ -14,6 +14,15 @@ pub const TX_DATA: u64 = BASE + 0x80;
 pub const TX_STATUS: u64 = BASE + 0x84;
 pub const RX_DATA: u64 = BASE + 0x90;
 pub const RX_STATUS: u64 = BASE + 0x94;
+/// Interrupt status: 0x1000_0000 while a reply waits in the RX FIFO. The
+/// SMC raises PCI bridge interrupt 3 (priority SMM) when it sets it; the
+/// handler writes the bits it saw to INT_ACK to clear them (as the Linux
+/// port's handler does).
+pub const INT_STATUS: u64 = BASE + 0x50;
+pub const INT_ACK: u64 = BASE + 0x58;
+pub const INT_REPLY: u32 = 0x1000_0000;
+/// The bridge interrupt line the SMC drives.
+pub const IRQ: u64 = 3;
 
 const READY: u32 = 0x4;
 
@@ -69,20 +78,25 @@ pub struct Smc {
     pub log: Vec<SmcMessage>,
     /// Set when the CPU asks the SMC to power off or reboot.
     pub power_request: Option<[u8; 16]>,
+    pub int_status: u32,
+    /// Set when the SMC wants to interrupt the CPU; the SoC raises the
+    /// bridge interrupt and clears it.
+    pub irq_request: bool,
 }
 
 impl Smc {
     pub fn handles(addr: u64) -> bool {
-        matches!(addr, TX_DATA | TX_STATUS | RX_DATA | RX_STATUS)
+        matches!(addr, TX_DATA | TX_STATUS | RX_DATA | RX_STATUS | INT_STATUS | INT_ACK)
     }
 
     pub fn is_status(addr: u64) -> bool {
-        matches!(addr, TX_STATUS | RX_STATUS)
+        matches!(addr, TX_STATUS | RX_STATUS | INT_STATUS | INT_ACK)
     }
 
     pub fn read32(&mut self, addr: u64) -> u32 {
         match addr {
             TX_STATUS => READY,
+            INT_STATUS => self.int_status,
             RX_STATUS => {
                 if self.rx.is_empty() { 0 } else { READY }
             }
@@ -115,6 +129,7 @@ impl Smc {
                 }
             }
             TX_DATA => self.tx.extend_from_slice(&v.to_be_bytes()),
+            INT_ACK => self.int_status &= !v,
             RX_STATUS => {
                 if v & READY != 0 {
                     self.rx_open = true;
@@ -134,6 +149,8 @@ impl Smc {
         m[..bytes.len()].copy_from_slice(bytes);
         self.log.push(SmcMessage { to_smc: false, bytes: m });
         self.rx.push_back(m);
+        self.int_status |= INT_REPLY;
+        self.irq_request = true;
     }
 
     fn command(&mut self, msg: [u8; 16]) {

@@ -42,6 +42,10 @@ pub mod spr {
     pub const SPRG3: u32 = 275;
     pub const TBL_WR: u32 = 284;
     pub const TBU_WR: u32 = 285;
+    /// Thread switch control (shared by a core's two threads): WEXT /
+    /// WDEC0 / WDEC1 pick which events wake a suspended thread.
+    pub const TSCR: u32 = 921;
+    pub const TTR: u32 = 922;
     pub const PVR: u32 = 287;
     pub const HSPRG0: u32 = 304;
     pub const HSPRG1: u32 = 305;
@@ -127,6 +131,47 @@ pub struct Thread {
     /// hrfid, interrupt). Boot code relies on this: it writes HRMOR and
     /// executes the following rfid from the old mapping.
     pub fetch_hrmor: u64,
+    /// False while the thread is suspended (never started, or it cleared
+    /// its own CTRL[TE] bit). The machine does not schedule it.
+    pub running: bool,
+    /// A side effect of the last instruction that reaches beyond this
+    /// thread (a CTRL, TSCR or time base write, or a broadcast TLB
+    /// invalidate). The machine consumes it after each step.
+    pub event: Option<Event>,
+    /// Set by the priority-lowering no-ops (`or 1,1,1`, `or 31,31,31`)
+    /// that spin-wait loops use; the scheduler ends the thread's slice.
+    pub yield_hint: bool,
+}
+
+/// Effects of one thread's instruction on its core or the whole chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// mtspr CTRL: thread-enable bits for this core's two threads.
+    Ctrl(u64),
+    /// mtspr TSCR: shared by the core's two threads.
+    Tscr(u64),
+    /// mtspr TBL/TBU: the time base is chip-wide.
+    TimeBase(u64),
+    /// tlbie: drop the page from every thread's TLB.
+    Tlbie(u64),
+}
+
+/// CTRL bits (the 32-bit Cell PPE layout Xenon shares).
+pub mod ctrl {
+    /// Thread enable for thread 0 / thread 1 of the core.
+    pub const TE0: u64 = 0x0080_0000;
+    pub const TE1: u64 = 0x0040_0000;
+    /// Which thread is reading CTRL (CT field).
+    pub const CT0: u64 = 0x8000_0000;
+    pub const CT1: u64 = 0x4000_0000;
+    pub const RUN: u64 = 0x1;
+}
+
+/// TSCR bits.
+pub mod tscr {
+    pub const WDEC0: u64 = 0x0040_0000;
+    pub const WDEC1: u64 = 0x0020_0000;
+    pub const WEXT: u64 = 0x0010_0000;
 }
 
 /// One valid SLB slot: 256 MB effective segment `esid` (EA >> 28) maps
@@ -185,6 +230,9 @@ impl Thread {
             tlb: Vec::new(),
             slb: Vec::new(),
             fetch_hrmor: 0,
+            running: true,
+            event: None,
+            yield_hint: false,
         };
         t.sprs[spr::PIR as usize] = pir;
         // Xenon processor version (DD2-era part). Revisions differ; the

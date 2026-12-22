@@ -2,7 +2,7 @@
 
 use crate::bus::Bus;
 use crate::insn::{Insn, mask64};
-use crate::state::{Thread, Xer, irq, msr, spr};
+use crate::state::{Event, Thread, Xer, irq, msr, spr};
 use crate::Halt;
 
 /// Interrupt vector offsets.
@@ -191,6 +191,11 @@ impl Thread {
         self.translate(pc, Access::Fetch).ok()
     }
 
+    /// Physical address a data load from `ea` would use, if mapped.
+    pub fn data_phys(&self, ea: u64) -> Option<u64> {
+        self.translate(self.ea(ea), Access::Read).ok()
+    }
+
     fn translate(&self, ea: u64, access: Access) -> R<u64> {
         let relocate = match access {
             Access::Fetch => self.msr & msr::IR != 0,
@@ -367,8 +372,23 @@ impl Thread {
             spr::XER => self.xer = Xer::from_u64(v),
             spr::LR => self.lr = v,
             spr::CTR => self.ctr = v,
-            spr::TBL_WR => self.tb = (self.tb & !0xFFFF_FFFF) | (v & 0xFFFF_FFFF),
-            spr::TBU_WR => self.tb = (self.tb & 0xFFFF_FFFF) | (v << 32),
+            spr::TBL_WR => {
+                self.tb = (self.tb & !0xFFFF_FFFF) | (v & 0xFFFF_FFFF);
+                self.event = Some(Event::TimeBase(self.tb));
+            }
+            spr::TBU_WR => {
+                self.tb = (self.tb & 0xFFFF_FFFF) | (v << 32);
+                self.event = Some(Event::TimeBase(self.tb));
+            }
+            spr::CTRLWR => {
+                // Only the thread-enable bits are writable; the machine
+                // starts or suspends threads and keeps them up to date.
+                self.event = Some(Event::Ctrl(v));
+            }
+            spr::TSCR => {
+                self.sprs[n as usize] = v;
+                self.event = Some(Event::Tscr(v));
+            }
             spr::PVR | spr::PIR => {} // read-only
             spr::TLB_VPN => {
                 self.sprs[n as usize] = v;
@@ -376,6 +396,20 @@ impl Thread {
             }
             _ => self.sprs[n as usize] = v,
         }
+    }
+
+    /// Drop TLB entries covering `ea` (tlbie from this or another thread).
+    pub fn tlb_invalidate(&mut self, ea: u64) {
+        self.tlb.retain(|e| !(ea >= e.ea && ea - e.ea < e.size));
+    }
+
+    /// Resume a suspended thread: a system reset interrupt at 0x100 in
+    /// hypervisor real mode, returning to where it stopped. Registers
+    /// other than SRR0/SRR1, MSR and PC survive.
+    pub fn wake(&mut self) {
+        let pc = self.pc;
+        self.interrupt(vector::SYSTEM_RESET, pc, 0, true);
+        self.running = true;
     }
 
     /// Commit a software TLB load (a write to TLB_VPN), using the staged
@@ -808,7 +842,14 @@ impl Thread {
                     284 => !(s ^ b),         // eqv
                     316 => s ^ b,            // xor
                     412 => s | !b,           // orc
-                    444 => s | b,            // or (mr)
+                    444 => {
+                        // or (mr). `or 1,1,1` and `or 31,31,31` lower the
+                        // thread's priority: a spin-wait hint.
+                        if rt == ra && ra == rb && (rt == 1 || rt == 31) {
+                            self.yield_hint = true;
+                        }
+                        s | b
+                    }
                     476 => !(s & b),         // nand
                     24 => {
                         // slw
@@ -1070,7 +1111,10 @@ impl Thread {
                 // tlbie / tlbiel: drop windows covering the page in RB.
                 self.priv_check()?;
                 let ea = self.gpr[rb] & !0xFFF;
-                self.tlb.retain(|e| !(ea >= e.ea && ea - e.ea < e.size));
+                self.tlb_invalidate(ea);
+                if x == 306 {
+                    self.event = Some(Event::Tlbie(ea));
+                }
             }
             370 => {
                 self.priv_check()?; // tlbia

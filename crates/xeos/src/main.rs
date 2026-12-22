@@ -265,6 +265,14 @@ fn boot(o: &Opts) -> Result<(), String> {
         println!("{note}");
     }
     let mut m = prepared.machine;
+    if let Some(list) = o.get("trace-skip") {
+        for r in list.split(',') {
+            let (lo, hi) = r.split_once('-').ok_or("--trace-skip wants LO-HI[,LO-HI...]")?;
+            m.trace_skip.push((parse_num(lo)?, parse_num(hi)?));
+        }
+    }
+    m.calls_len = o.num("calls", 0)? as usize;
+    m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
 
     let steps = o.num("steps", 10_000_000)?;
     let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
@@ -284,22 +292,23 @@ fn boot(o: &Opts) -> Result<(), String> {
             let mut stop = xe_machine::Stop::Limit;
             let mut bps2 = bps.clone();
             bps2.push(at);
-            while m.cpu.icount < steps {
-                stop = m.run(steps - m.cpu.icount, &bps2);
+            while m.icount < steps {
+                stop = m.run(steps - m.icount, &bps2);
                 match stop {
                     xe_machine::Stop::Breakpoint(a) if a == at => {
-                        let line: String = regs.iter().map(|&r| format!("r{r}={:x} ", m.cpu.gpr[r])).collect();
+                        let line: String = regs.iter().map(|&r| format!("r{r}={:x} ", m.cpu().gpr[r])).collect();
                         if line == last {
                             repeats += 1;
                         } else {
                             if repeats > 0 {
                                 println!("    (x{repeats} more)");
                             }
-                            println!("  @{:>10} {line}", m.cpu.icount);
+                            println!("  @{:>10} t{} {line}", m.icount, m.cur);
                             last = line;
                             repeats = 0;
                         }
-                        m.cpu.step(&mut m.soc).map_err(|h| h.to_string())?;
+                        let t = m.cur;
+                        m.step_thread(t).map_err(|h| h.to_string())?;
                     }
                     _ => break,
                 }
@@ -311,7 +320,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     };
     let dt = t0.elapsed();
-    let ran = m.cpu.icount;
+    let ran = m.icount;
     println!(
         "ran {ran} instructions in {:.2?} ({:.1} MIPS)",
         dt,
@@ -320,7 +329,8 @@ fn boot(o: &Opts) -> Result<(), String> {
     match &stop {
         Stop::Halt(h) => println!("STOPPED: {h}"),
         Stop::Limit => println!("STOPPED: step limit"),
-        Stop::Breakpoint(a) => println!("STOPPED: breakpoint {a:#x}"),
+        Stop::Breakpoint(a) => println!("STOPPED: breakpoint {a:#x} on thread {}", m.cur),
+        Stop::AllSuspended => println!("STOPPED: every thread suspended, nothing set to wake one"),
     }
     if !m.soc.post.is_empty() {
         println!("\n-- POST codes");
@@ -340,28 +350,83 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  {}", msg.describe());
         }
     }
+    if !m.soc.uart_out.is_empty() {
+        println!("\n-- serial port output ({} bytes)", m.soc.uart_out.len());
+        let text = String::from_utf8_lossy(&m.soc.uart_out);
+        for line in text.lines() {
+            println!("  | {}", line.trim_end_matches('\r'));
+        }
+    }
+    if m.soc.sfcx.commands > 0 {
+        println!(
+            "\n-- flash controller: {} commands, {} bytes by DMA",
+            m.soc.sfcx.commands, m.soc.sfcx.dma_bytes
+        );
+        for (c, a) in m.soc.sfcx.log.iter().take(40) {
+            println!("  cmd {c:#04x} at {a:#x}");
+        }
+    }
     if !m.hle_log.is_empty() {
         println!("\n-- emulator stand-ins");
         for (at, what) in &m.hle_log {
             println!("  @{at:>10}  {what}");
         }
     }
-    println!("\n-- registers\n{}", m.cpu.reg_summary());
-    println!("srr0={:016x} srr1={:016x} hrmor={:016x}", m.cpu.sprs[26], m.cpu.sprs[27], m.cpu.sprs[313]);
+    println!(
+        "\n-- clock interrupts: {}  (IIC raises: {}, idle ticks skipped: {})",
+        m.clock_ticks, m.soc.iic.raised_count, m.skipped_ticks
+    );
+    if !m.thread_log.is_empty() {
+        println!("\n-- threads");
+        for (at, what) in &m.thread_log {
+            println!("  @{at:>10}  {what}");
+        }
+    }
+    println!("\n-- thread states");
+    for (i, c) in m.cpus.iter().enumerate() {
+        println!(
+            "  t{i} {} pc={:016x} msr={:016x} lr={:016x} icount={}",
+            if c.running { "run " } else { "susp" },
+            c.pc,
+            c.msr,
+            c.lr,
+            c.icount
+        );
+    }
+    let c = m.cpu();
+    println!("\n-- registers (thread {})\n{}", m.cur, c.reg_summary());
+    println!("srr0={:016x} srr1={:016x} hrmor={:016x}", c.sprs[26], c.sprs[27], c.sprs[313]);
     println!(
         "sdr1={:016x} lpcr={:016x} hid6={:016x} rmor={:016x}",
-        m.cpu.sprs[25], m.cpu.sprs[318], m.cpu.sprs[1017], m.cpu.sprs[312]
+        c.sprs[25], c.sprs[318], c.sprs[1017], c.sprs[312]
     );
-    for s in &m.cpu.slb {
-        println!("  slb[{:2}] esid {:#x} -> vsid {:#x} flags {:#05x}", s.index, s.esid, s.vsid, s.flags);
+    if o.get("show-mmu").is_some() {
+        for s in &c.slb {
+            println!("  slb[{:2}] esid {:#x} -> vsid {:#x} flags {:#05x}", s.index, s.esid, s.vsid, s.flags);
+        }
+        for t in &c.tlb {
+            println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
+        }
     }
-    for t in &m.cpu.tlb {
-        println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
+    if o.get("show-latches").is_some() {
+        println!("\n-- device registers written (last value)");
+        for (a, v) in &m.soc.latches {
+            println!("  {a:#018x} = {v:#x}");
+        }
     }
     if !m.soc.mmio_log.is_empty() {
         println!("\n-- last device accesses");
         for a in m.soc.mmio_log.iter().rev().take(16).rev() {
             println!("  {} {:#018x} ({} bytes) = {:#x}", if a.write { "W" } else { "R" }, a.addr, a.size, a.value);
+        }
+    }
+    if !m.calls.is_empty() {
+        println!("\n-- last calls (thread, count, site -> target, r3 r4 r5)");
+        for c in &m.calls {
+            println!(
+                "  t{} @{:>10} {:08x} -> {:08x}  {:x} {:x} {:x}",
+                c.thread, c.icount, c.site, c.target, c.args[0], c.args[1], c.args[2]
+            );
         }
     }
     println!("\n-- last instructions\n{}", m.trace_dump());

@@ -191,9 +191,9 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
 
         if running && s.stop.is_none() {
             let t0 = Instant::now();
-            let before = s.m.cpu.icount;
+            let before = s.m.icount;
             let stop = s.m.run(slice, &[]);
-            let ran = s.m.cpu.icount - before;
+            let ran = s.m.icount - before;
             let dt = t0.elapsed().as_secs_f64().max(1e-6);
             slice = ((slice as f64) * (0.025 / dt)).clamp(10_000.0, 5_000_000.0) as u64;
             window.1 += ran;
@@ -214,8 +214,9 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
         // New POST codes get stamped with the slice they appeared in.
         while s.post_seen.len() < s.m.soc.post.len() {
             let c = s.m.soc.post[s.post_seen.len()];
-            s.m.note_stage();
-            s.post_seen.push((c, s.m.cpu.icount, s.m.stage));
+            let t = s.m.cur;
+            s.m.note_stage(t);
+            s.post_seen.push((c, s.m.icount, s.m.stage));
         }
 
         if dirty && last_publish.elapsed() >= Duration::from_millis(33) {
@@ -236,26 +237,28 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
 }
 
 fn note_stop(s: &mut Session, stop: Stop) {
-    s.m.note_stage();
+    let t = s.m.cur;
+    s.m.note_stage(t);
     s.stop = match stop {
-        Stop::Halt(h) => Some(h.to_string()),
+        Stop::Halt(h) => Some(format!("thread {t}: {h}")),
         Stop::Breakpoint(a) => Some(format!("breakpoint {a:#x}")),
+        Stop::AllSuspended => Some("every thread suspended".into()),
         Stop::Limit => None,
     };
 }
 
-fn insn_at(m: &Machine, ea: u64) -> Option<u32> {
-    m.soc.peek_u32(m.ifetch_phys(ea))
+fn insn_at(m: &Machine, t: usize, ea: u64) -> Option<u32> {
+    m.soc.peek_u32(m.ifetch_phys(t, ea))
 }
 
 fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
     let m = &s.m;
-    let c = &m.cpu;
+    let c = m.cpu();
     let mut code = Vec::new();
     let base = c.pc.wrapping_sub(10 * 4);
     for i in 0..26u64 {
         let ea = base.wrapping_add(i * 4);
-        let (w, text) = match insn_at(m, ea) {
+        let (w, text) = match insn_at(m, m.cur, ea) {
             Some(w) => (w, xe_cpu::disasm::disasm(ea, w)),
             None => (0, "(no memory)".to_string()),
         };
@@ -267,7 +270,7 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         .rev()
         .take(18)
         .rev()
-        .map(|&(pc, w)| (pc, w, xe_cpu::disasm::disasm(pc, w)))
+        .map(|&(_, pc, w)| (pc, w, xe_cpu::disasm::disasm(pc, w)))
         .collect();
     let mut hot: Vec<(u64, u64, u64)> = m.soc.mmio_counts.iter().map(|(&p, &(r, w))| (p, r, w)).collect();
     hot.sort_by_key(|&(_, r, w)| std::cmp::Reverse(r + w));
@@ -279,7 +282,7 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         stop: s.stop.clone(),
         chain: s.chain.clone(),
         notes: s.notes.clone(),
-        icount: c.icount,
+        icount: m.icount,
         mips,
         mips_history: s.mips_history.clone(),
         stage: m.stage,

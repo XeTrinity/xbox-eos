@@ -7,4 +7,3 @@ license.workspace = true
 
 [dependencies]
 xe-cpu = { path = "../xe-cpu" }
-xe-crypto = { path = "../xe-crypto" }

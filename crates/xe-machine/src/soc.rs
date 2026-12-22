@@ -62,6 +62,22 @@ pub mod phys {
     pub const PORT_15EC: u64 = 0x200_E400_15EC;
     /// PCI configuration space.
     pub const PCI_CONFIG: u64 = 0x200_D000_0000;
+    /// The PCI bridge's interrupt routing: one 32-bit little-endian
+    /// register per device interrupt at +0x10 + 4 * irq. Bits: 0x0080_0000
+    /// enable, 0x3F00 target threads, 0x3F priority >> 2 (layout from the
+    /// Linux port; the kernel's values match it).
+    pub const IRQ_ROUTE: u64 = 0x200_EA00_0010;
+    /// The serial port (in the SMC's PCI block): RX data at +0, TX data
+    /// at +4 (the byte in bits 24..31 of a big-endian word, as XeLL and
+    /// Linux write it), status at +8: 0x0200_0000 TX ready, 0x0100_0000
+    /// RX data waiting (big-endian view; drivers that read it with a
+    /// byte-reversed load see 0x2 / 0x1). +0xC sets the baud rate.
+    pub const UART_RX: u64 = 0x200_EA00_1010;
+    pub const UART_TX: u64 = 0x200_EA00_1014;
+    pub const UART_STATUS: u64 = 0x200_EA00_1018;
+    /// Clock interrupt control: the kernel's 1 ms tick handler writes 1
+    /// here to acknowledge and re-arm the clock.
+    pub const CLOCK_CTRL: u64 = 0x200_EA00_106C;
     /// Southbridge / PCI device registers (SMC, NAND controller, ...).
     pub const SOUTHBRIDGE: u64 = 0x200_EA00_0000;
     pub const SOUTHBRIDGE_SIZE: u64 = 0x0100_0000;
@@ -106,6 +122,13 @@ pub struct Soc {
     /// Sparse memory regions: (base, size, name, 4 KB pages).
     pub sparse: Vec<Sparse>,
     pub smc: crate::smc::Smc,
+    pub iic: crate::iic::Iic,
+    /// Everything written to the serial port.
+    pub uart_out: Vec<u8>,
+    pub pci: crate::pci::Pci,
+    pub sfcx: crate::sfcx::Sfcx,
+    /// Spare (metadata) bytes of each NAND page, when the dump has them.
+    pub nand_spare: Vec<[u8; 16]>,
 }
 
 /// Memory that exists only where written (reads elsewhere return 0).
@@ -165,6 +188,11 @@ impl Soc {
             latches: BTreeMap::new(),
             sparse: Vec::new(),
             smc: Default::default(),
+            iic: Default::default(),
+            uart_out: Vec::new(),
+            pci: crate::pci::Pci::new(crate::pci::gpu_id::SLIM),
+            sfcx: Default::default(),
+            nand_spare: Vec::new(),
         };
         s.init_status();
         s
@@ -180,6 +208,33 @@ impl Soc {
             v |= 1 << 61;
         }
         self.latches.insert(0x200_0006_1000, v);
+    }
+
+    /// A 32-bit little-endian device register as last written.
+    pub fn reg_le32(&self, addr: u64) -> u32 {
+        (self.latches.get(&addr).copied().unwrap_or(0) as u32).swap_bytes()
+    }
+
+    /// Assert device interrupt `irq` at the PCI bridge: raise it on the
+    /// threads its routing register names. False if it is not routed.
+    pub fn bridge_irq(&mut self, irq: u64) -> bool {
+        let r = self.reg_le32(phys::IRQ_ROUTE + 4 * irq);
+        if r & 0x0080_0000 == 0 {
+            return false;
+        }
+        let prio = ((r & 0x3F) << 2) as u8;
+        let targets = (r >> 8) & 0x3F;
+        for t in 0..crate::iic::THREADS {
+            if targets & (1 << t) != 0 {
+                self.iic.raise(t, prio);
+            }
+        }
+        true
+    }
+
+    /// Whether the kernel has the clock interrupt armed.
+    pub fn clock_enabled(&self) -> bool {
+        self.reg_le32(phys::CLOCK_CTRL) & 1 != 0
     }
 
     /// Read without side effects (for traces and debuggers).
@@ -256,6 +311,78 @@ impl Soc {
                 v
             };
             self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            if self.smc.irq_request {
+                self.smc.irq_request = false;
+                self.bridge_irq(crate::smc::IRQ);
+            }
+            return Ok(());
+        }
+        if crate::sfcx::Sfcx::handles(addr) && size == 4 {
+            let value = if write {
+                let v = u32::from_le_bytes(data.try_into().unwrap());
+                let flash = crate::sfcx::Flash { data: &self.nand, spare: &self.nand_spare };
+                self.sfcx.write(addr, v, &flash, &mut self.ram);
+                v
+            } else {
+                let v = self.sfcx.read(addr);
+                buf.copy_from_slice(&v.to_le_bytes());
+                v
+            };
+            if addr - crate::sfcx::BASE != crate::sfcx::DATA && !(write && addr - crate::sfcx::BASE == crate::sfcx::COMMAND && value == 0) {
+                self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            }
+            if self.sfcx.irq_request {
+                self.sfcx.irq_request = false;
+                self.bridge_irq(crate::sfcx::IRQ);
+            }
+            return Ok(());
+        }
+        if crate::pci::Pci::handles(addr) {
+            let value = if write {
+                self.pci.write(addr, data);
+                let mut b = [0u8; 8];
+                b[..size.min(8)].copy_from_slice(&data[..size.min(8)]);
+                u64::from_le_bytes(b)
+            } else {
+                self.pci.read(addr, buf);
+                let mut b = [0u8; 8];
+                b[..size.min(8)].copy_from_slice(&buf[..size.min(8)]);
+                u64::from_le_bytes(b)
+            };
+            self.log_access(MmioAccess { addr, size, write, value });
+            return Ok(());
+        }
+        if (addr == phys::UART_TX || addr == phys::UART_STATUS || addr == phys::UART_RX) && size == 4 {
+            let value = if write {
+                if addr == phys::UART_TX {
+                    self.uart_out.push(data[0]);
+                }
+                u32::from_be_bytes(data.try_into().unwrap()) as u64
+            } else {
+                let v: u32 = if addr == phys::UART_STATUS { 0x0200_0000 } else { 0 };
+                buf.copy_from_slice(&v.to_be_bytes());
+                v as u64
+            };
+            if addr != phys::UART_STATUS {
+                self.log_access(MmioAccess { addr, size, write, value });
+            }
+            return Ok(());
+        }
+        if crate::iic::Iic::handles(addr) && (size == 8 || size == 4) {
+            let reg = addr & !7;
+            let value = if write {
+                let mut b = [0u8; 8];
+                b[8 - size..].copy_from_slice(data);
+                let v = u64::from_be_bytes(b);
+                self.iic.write(reg, v);
+                v
+            } else {
+                let v = self.iic.read(reg);
+                let part = if size == 8 { v } else if addr & 4 != 0 { v & 0xFFFF_FFFF } else { v >> 32 };
+                buf.copy_from_slice(&part.to_be_bytes()[8 - size..]);
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value });
             return Ok(());
         }
         // Indirect register port at 0xE400_15E0 (address) / 15E4 (data) /
@@ -327,11 +454,16 @@ impl Soc {
     }
 }
 
-fn unalias(addr: u64) -> u64 {
+/// The backing address of a physical address: DRAM views collapse to
+/// DRAM, the SRAM alias to SRAM, unprefixed I/O gains the SoC prefix.
+pub fn unalias(addr: u64) -> u64 {
     let addr = if (phys::PROTECTED..phys::PROTECTED + phys::PROTECTED_SIZE).contains(&addr)
         || (phys::DRAM_VIEW3..phys::DRAM_VIEW3 + phys::PROTECTED_SIZE).contains(&addr)
     {
-        addr & 0xFFFF_FFFF
+        // The memory controller decodes 29 bits of DRAM address (512 MB
+        // fitted): the hypervisor reaches kernel page 0x801D_4000 this
+        // way, the kernel's own mapping of physical 0x1D_4000.
+        addr & (phys::RAM_SIZE - 1)
     } else {
         addr
     };

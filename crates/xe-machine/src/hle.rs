@@ -10,12 +10,14 @@
 
 use crate::Machine;
 
-/// Replace the guest routine starting at effective address `pc`.
+/// Replace the guest routine that starts at a physical address (DRAM,
+/// after view aliases are removed: the hypervisor runs the same code at
+/// several effective addresses).
 #[derive(Debug, Clone)]
 pub struct Hook {
-    pub pc: u64,
-    /// The instruction expected at `pc`: the hook only fires while that
-    /// code is actually there.
+    pub phys: u64,
+    /// The instruction expected there: the hook only fires while that
+    /// code is actually present.
     pub word: u32,
     pub kind: HookKind,
     pub hits: u64,
@@ -23,12 +25,17 @@ pub struct Hook {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
-    /// Return 1 (success) to the caller without running the routine.
-    ReturnTrue(&'static str),
+    /// An RSA signature check whose public key (r6) should come from the
+    /// boot ROM. When that key is missing (its qword count is not 0x20)
+    /// return 1 (valid) to the caller; with a real key, run the routine.
+    TrustMissingRomKey(&'static str),
 }
 
 /// Where CB_B maps and runs CD (EA; see `soc::phys::CD_LOAD`).
 pub const CD_EA: u64 = 0x0400_0000;
+/// The hypervisor's image in DRAM.
+pub const HV_PHYS: u64 = 0;
+pub const HV_SIZE: usize = 0x4_0000;
 
 /// `mflr r12`, the first instruction of the routines we look for.
 const MFLR_R12: u32 = 0x7D88_02A6;
@@ -38,6 +45,12 @@ const MFLR_R12: u32 = 0x7D88_02A6;
 /// it to be 0x20 (the qword count of a 2048-bit key). Returns its offset
 /// in the decrypted CD image.
 pub fn find_rsa_verify(code: &[u8]) -> Option<usize> {
+    find_rsa_verify_all(code).into_iter().next()
+}
+
+/// Every routine with the shape [`find_rsa_verify`] looks for.
+pub fn find_rsa_verify_all(code: &[u8]) -> Vec<usize> {
+    let mut found = Vec::new();
     let word = |o: usize| u32::from_be_bytes(code[o..o + 4].try_into().unwrap());
     let n = code.len() / 4;
     for i in 0..n {
@@ -56,42 +69,86 @@ pub fn find_rsa_verify(code: &[u8]) -> Option<usize> {
             continue;
         }
         // Walk back to the prologue.
-        for j in (i.saturating_sub(12)..i).rev() {
-            if word(j * 4) == MFLR_R12 {
-                return Some(j * 4);
+        if let Some(j) = (i.saturating_sub(12)..i).rev().find(|&j| word(j * 4) == MFLR_R12) {
+            if !found.contains(&(j * 4)) {
+                found.push(j * 4);
             }
         }
     }
-    None
+    found
 }
 
 /// Stand in for CD's checks against the boot ROM's public key.
 pub fn trust_cd_signature_checks(m: &mut Machine, cd: &[u8]) -> Result<u64, String> {
     let off = find_rsa_verify(cd).ok_or("could not find CD's signature check routine")?;
     let pc = CD_EA + off as u64;
-    m.hooks.push(Hook { pc, word: MFLR_R12, kind: HookKind::ReturnTrue("CD: RSA signature check (boot ROM key)"), hits: 0 });
+    m.hooks.push(Hook {
+        phys: pc,
+        word: MFLR_R12,
+        kind: HookKind::TrustMissingRomKey("CD: RSA signature check (boot ROM key)"),
+        hits: 0,
+    });
     Ok(pc)
 }
 
-/// Run the hook at `pc` (the run loop calls this before executing it).
-pub(crate) fn fire(m: &mut Machine, pc: u64) {
-    let idx = m.hooks.iter().position(|h| h.pc == pc).unwrap();
-    let here = m.soc.peek_u32(m.ifetch_phys(pc)).unwrap_or(0);
-    if here != m.hooks[idx].word {
-        // Different code at this address now: run it normally.
-        let _ = m.cpu.step(&mut m.soc);
-        m.cpu.tick(1);
-        return;
+/// The hypervisor also checks signatures with the boot ROM key (CB_B
+/// hands the key over in its boot info block). Called on first arrival in
+/// the hypervisor, once CD has put it in DRAM.
+pub fn trust_hv_signature_checks(m: &mut Machine) {
+    let base = HV_PHYS as usize;
+    let image = m.soc.ram[base..base + HV_SIZE].to_vec();
+    for off in find_rsa_verify_all(&image) {
+        let phys = HV_PHYS + off as u64;
+        if m.hooks.iter().any(|h| h.phys == phys) {
+            continue;
+        }
+        m.hooks.push(Hook {
+            phys,
+            word: MFLR_R12,
+            kind: HookKind::TrustMissingRomKey("hypervisor: RSA signature check (boot ROM key)"),
+            hits: 0,
+        });
     }
-    m.hooks[idx].hits += 1;
+}
+
+/// Whether a hook may sit at `pc` (cheap pre-filter on the low bits; the
+/// run loop then resolves the physical address).
+#[inline]
+pub(crate) fn maybe_at(m: &Machine, pc: u64) -> bool {
+    m.hooks.iter().any(|h| (h.phys ^ pc) & 0xFFFF == 0)
+}
+
+/// Run the hook at `pc` if one is really there. Returns false when the
+/// instruction should execute normally.
+pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
+    let Some(pa) = m.cpus[t].fetch_phys(pc) else { return false };
+    let pa = crate::soc::unalias(pa);
+    let Some(idx) = m.hooks.iter().position(|h| h.phys == pa) else { return false };
+    if m.soc.peek_u32(pa) != Some(m.hooks[idx].word) {
+        return false;
+    }
     match m.hooks[idx].kind {
-        HookKind::ReturnTrue(what) => {
-            m.cpu.gpr[3] = 1;
-            m.cpu.pc = m.cpu.lr;
-            m.cpu.icount += 1;
-            m.hle_log.push((m.cpu.icount, format!("{what}: reported as passed (trusting the user's own dump)")));
+        HookKind::TrustMissingRomKey(what) => {
+            let c = &m.cpus[t];
+            let key_qwords = c.data_phys(c.gpr[6]).and_then(|a| m.soc.peek_u32(a));
+            if key_qwords == Some(0x20) {
+                return false; // A real key: let the routine check for real.
+            }
+            m.hooks[idx].hits += 1;
+            let c = &mut m.cpus[t];
+            c.gpr[3] = 1;
+            c.pc = c.lr;
+            c.icount += 1;
+            m.icount += 1;
+            if m.hooks[idx].hits <= 8 {
+                m.hle_log.push((
+                    m.icount,
+                    format!("{what}: no ROM key, reported as passed (trusting the user's own dump)"),
+                ));
+            }
         }
     }
+    true
 }
 
 #[cfg(test)]

@@ -8,20 +8,53 @@
 pub mod fuses;
 pub mod smc;
 pub mod hle;
+pub mod iic;
+pub mod pci;
+pub mod sfcx;
 pub mod soc;
 
 use std::collections::VecDeque;
 
-use xe_cpu::{Halt, Thread, msr};
+use xe_cpu::{Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
 
 pub use soc::{Soc, phys};
 
-/// One CPU thread wired to the SoC, plus a trace of recent instructions.
+/// Hardware threads: three cores, two threads each.
+pub const THREADS: usize = 6;
+
+/// Instructions a thread runs before the scheduler moves on (fewer when it
+/// signals a spin-wait or suspends itself).
+pub const QUANTUM: u64 = 2048;
+
+/// Time base ticks between clock interrupts. The kernel's tick handler
+/// advances its clock by 1 ms per interrupt; the real time base runs at
+/// 50 MHz, so 1 ms is 50,000 ticks. (The emulated time base advances one
+/// tick per instruction per thread.)
+pub const CLOCK_PERIOD: u64 = 50_000;
+/// A slice this short that ends in a spin-wait hint counts as idle.
+const SPIN_SLICE: u64 = 64;
+/// Ticks to skip when every thread spins and the clock is off.
+const SPIN_SKIP: u64 = 10_000;
+/// The PCI bridge interrupt the clock uses.
+pub const CLOCK_IRQ: u64 = 0;
+
+/// The six CPU threads wired to the SoC, plus a trace of recent
+/// instructions.
+///
+/// Threads run round-robin in slices on one host thread, so runs are
+/// deterministic. Time is shared: after each slice every thread's time
+/// base and decrementers advance by the slice length divided by the number
+/// of running threads (they run side by side on the real chip).
 pub struct Machine {
-    pub cpu: Thread,
+    pub cpus: Vec<Thread>,
+    /// The thread that ran most recently (the one a halt or breakpoint is
+    /// about).
+    pub cur: usize,
+    /// Instructions retired by all threads together.
+    pub icount: u64,
     pub soc: Soc,
-    /// The most recent (pc, instruction) pairs, for post-mortems.
-    pub trace: VecDeque<(u64, u32)>,
+    /// The most recent (thread, pc, instruction) triples, for post-mortems.
+    pub trace: VecDeque<(u8, u64, u32)>,
     pub trace_len: usize,
     /// First arrival at each boot stage: (instruction count, stage).
     pub stages: Vec<(u64, Stage)>,
@@ -32,6 +65,50 @@ pub struct Machine {
     pub hooks: Vec<hle::Hook>,
     /// What the stand-ins did: (instruction count, description).
     pub hle_log: Vec<(u64, String)>,
+    /// Thread starts, suspends and wakes: (instruction count, description).
+    pub thread_log: Vec<(u64, String)>,
+    next: usize,
+    time_acc: u64,
+    clock_acc: u64,
+    /// Instructions in this address range are left out of the trace (an
+    /// idle loop, say), so the trace keeps the last real work.
+    pub trace_skip: Vec<(u64, u64)>,
+    /// The most recent calls (bl / bctrl / bclrl): thread, instruction
+    /// count, call site, target, r3, r4, r5 at entry. Off when the length
+    /// is 0.
+    pub calls: VecDeque<Call>,
+    pub calls_len: usize,
+    /// Only stop at breakpoints on this thread.
+    pub bp_thread: Option<usize>,
+    /// Clock interrupts delivered.
+    pub clock_ticks: u64,
+    /// Slices in the current round that were short spin-waits.
+    spin_slices: usize,
+    round_slices: usize,
+    /// Time base ticks skipped because every thread was spin-waiting.
+    pub skipped_ticks: u64,
+}
+
+/// One recorded call.
+#[derive(Debug, Clone, Copy)]
+pub struct Call {
+    pub thread: u8,
+    pub icount: u64,
+    pub site: u64,
+    pub target: u64,
+    pub args: [u64; 3],
+}
+
+/// Whether `w` is a branch that sets the link register.
+fn is_call(w: u32) -> bool {
+    if w & 1 == 0 {
+        return false;
+    }
+    match w >> 26 {
+        16 | 18 => true,
+        19 => matches!((w >> 1) & 0x3FF, 16 | 528),
+        _ => false,
+    }
 }
 
 /// Which piece of boot code is running, judged by where the CPU fetches
@@ -113,12 +190,30 @@ pub enum Stop {
     Limit,
     /// Reached a breakpoint address.
     Breakpoint(u64),
+    /// Every thread is suspended and nothing is set to wake one.
+    AllSuspended,
 }
 
 impl Machine {
     pub fn new(soc: Soc) -> Self {
-        Machine {
-            cpu: Thread::new(0),
+        let cpus = (0..THREADS)
+            .map(|i| {
+                let mut t = Thread::new(i as u64);
+                if i != 0 {
+                    // Parked by the boot ROM: suspended, woken by an
+                    // external interrupt (an IPI) or by the core's other
+                    // thread setting its CTRL enable bit. Assumed state:
+                    // the 1BL is not available to show how it parks them.
+                    t.running = false;
+                    t.sprs[spr::TSCR as usize] = tscr::WEXT;
+                }
+                t
+            })
+            .collect();
+        let mut m = Machine {
+            cpus,
+            cur: 0,
+            icount: 0,
             soc,
             trace: VecDeque::new(),
             trace_len: 64,
@@ -127,40 +222,325 @@ impl Machine {
             cba_relocated: false,
             hooks: Vec::new(),
             hle_log: Vec::new(),
+            thread_log: Vec::new(),
+            next: 0,
+            time_acc: 0,
+            clock_acc: 0,
+            bp_thread: None,
+            trace_skip: Vec::new(),
+            calls: VecDeque::new(),
+            calls_len: 0,
+            clock_ticks: 0,
+            spin_slices: 0,
+            round_slices: 0,
+            skipped_ticks: 0,
+        };
+        for core in 0..THREADS / 2 {
+            m.update_ctrl(core);
         }
+        m
+    }
+
+    /// The thread that ran most recently.
+    pub fn cpu(&self) -> &Thread {
+        &self.cpus[self.cur]
+    }
+
+    pub fn cpu_mut(&mut self) -> &mut Thread {
+        &mut self.cpus[self.cur]
+    }
+
+    pub fn running(&self) -> usize {
+        self.cpus.iter().filter(|t| t.running).count()
     }
 
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
-        for _ in 0..max {
-            let pc = self.cpu.pc;
-            if breakpoints.contains(&pc) {
-                return Stop::Breakpoint(pc);
-            }
-            if !self.hooks.is_empty() && self.hooks.iter().any(|h| h.pc == pc) {
-                hle::fire(self, pc);
-                continue;
-            }
-            // Stage changes are rare; check on control transfers only.
-            if self.cpu.icount & 0xFF == 0 || self.stages.is_empty() {
-                self.note_stage();
-            }
-            if self.trace_len > 0 {
-                let w = self.soc.peek_u32(self.ifetch_phys(pc)).unwrap_or(0);
-                if self.trace.len() == self.trace_len {
-                    self.trace.pop_front();
+        let end = self.icount.saturating_add(max);
+        while self.icount < end {
+            let Some(t) = self.pick() else {
+                if !self.idle() {
+                    return Stop::AllSuspended;
                 }
-                self.trace.push_back((pc, w));
+                continue;
+            };
+            let q = QUANTUM.min(end - self.icount);
+            if let Some(stop) = self.run_slice(t, q, breakpoints) {
+                return stop;
             }
-            if let Err(h) = self.cpu.step(&mut self.soc) {
-                return Stop::Halt(h);
-            }
-            self.cpu.tick(1);
         }
         Stop::Limit
     }
 
-    pub fn note_stage(&mut self) {
-        let mut st = Stage::of(self.ifetch_phys(self.cpu.pc), self.cpu.msr);
+    /// Execute exactly one instruction on thread `t` (debuggers).
+    pub fn step_thread(&mut self, t: usize) -> Result<(), Halt> {
+        self.cur = t;
+        let before = self.cpus[t].icount;
+        self.cpus[t].step(&mut self.soc)?;
+        self.icount += self.cpus[t].icount - before;
+        self.after_step(t);
+        self.advance_time(1);
+        Ok(())
+    }
+
+    fn pick(&mut self) -> Option<usize> {
+        for k in 0..THREADS {
+            let t = (self.next + k) % THREADS;
+            if self.cpus[t].running {
+                self.next = (t + 1) % THREADS;
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn run_slice(&mut self, t: usize, q: u64, breakpoints: &[u64]) -> Option<Stop> {
+        self.cur = t;
+        let others = self.running() > 1;
+        let start = self.icount;
+        let mut n = 0u64;
+        let mut spun = false;
+        // Finish an open lwarx/stwcx. sequence before switching away (a
+        // few extra instructions), so the reservation can be dropped
+        // safely at the switch: no other thread's store can land inside it.
+        while n < q || (others && self.cpus[t].reservation.is_some() && n < q + 64) {
+            if !self.cpus[t].running {
+                break;
+            }
+            let pc = self.cpus[t].pc;
+            if breakpoints.contains(&pc) && self.bp_thread.is_none_or(|b| b == t) {
+                return Some(Stop::Breakpoint(pc));
+            }
+            n += 1;
+            if !self.hooks.is_empty() && hle::maybe_at(self, pc) && hle::fire(self, t, pc) {
+                continue;
+            }
+            if self.icount & 0xFF == 0 || self.stages.is_empty() {
+                self.note_stage(t);
+            }
+            if self.trace_len > 0 && !self.trace_skip.iter().any(|&(lo, hi)| pc >= lo && pc < hi) {
+                let w = self.soc.peek_u32(self.ifetch_phys(t, pc)).unwrap_or(0);
+                if self.trace.len() == self.trace_len {
+                    self.trace.pop_front();
+                }
+                self.trace.push_back((t as u8, pc, w));
+            }
+            let before = self.cpus[t].icount;
+            let call_word = if self.calls_len > 0 {
+                self.soc.peek_u32(self.ifetch_phys(t, pc)).filter(|&w| is_call(w))
+            } else {
+                None
+            };
+            if let Err(h) = self.cpus[t].step(&mut self.soc) {
+                return Some(Stop::Halt(h));
+            }
+            self.icount += self.cpus[t].icount - before;
+            if call_word.is_some() && self.cpus[t].icount != before {
+                let c = &self.cpus[t];
+                if self.calls.len() == self.calls_len {
+                    self.calls.pop_front();
+                }
+                self.calls.push_back(Call {
+                    thread: t as u8,
+                    icount: self.icount,
+                    site: pc,
+                    target: c.pc,
+                    args: [c.gpr[3], c.gpr[4], c.gpr[5]],
+                });
+            }
+            self.after_step(t);
+            if self.cpus[t].yield_hint {
+                self.cpus[t].yield_hint = false;
+                if others {
+                    spun = n < SPIN_SLICE;
+                    break;
+                }
+            }
+        }
+        if others {
+            self.cpus[t].reservation = None;
+        }
+        let ran = self.icount - start;
+        self.advance_time(ran);
+        self.note_spin(spun);
+        None
+    }
+
+    /// Idle fast-forward: when every running thread spends a whole round
+    /// in short spin-wait slices (idle loops, time base delays), nothing
+    /// can change until time passes, so skip ahead to the next clock tick.
+    fn note_spin(&mut self, spun: bool) {
+        self.round_slices += 1;
+        if spun {
+            self.spin_slices += 1;
+        }
+        let n = self.running();
+        if self.round_slices < n.max(1) {
+            return;
+        }
+        let all = self.spin_slices >= self.round_slices;
+        self.round_slices = 0;
+        self.spin_slices = 0;
+        if !all {
+            return;
+        }
+        let ticks = if self.soc.clock_enabled() {
+            CLOCK_PERIOD.saturating_sub(self.clock_acc).max(1)
+        } else {
+            SPIN_SKIP
+        };
+        self.skipped_ticks += ticks;
+        for t in 0..THREADS {
+            self.cpus[t].tick(ticks);
+            self.check_dec_wake(t);
+        }
+        self.clock(ticks);
+    }
+
+    /// Apply the cross-thread side effects of the instruction thread `t`
+    /// just ran.
+    fn after_step(&mut self, t: usize) {
+        if let Some(ev) = self.cpus[t].event.take() {
+            self.apply_event(t, ev);
+        }
+        if self.soc.iic.dirty {
+            self.sync_irq_lines();
+        }
+    }
+
+    fn apply_event(&mut self, t: usize, ev: Event) {
+        let sib = t ^ 1;
+        match ev {
+            Event::Ctrl(v) => {
+                let (own_bit, sib_bit) = if t & 1 == 0 { (ctrl::TE0, ctrl::TE1) } else { (ctrl::TE1, ctrl::TE0) };
+                if v & sib_bit != 0 && !self.cpus[sib].running {
+                    // HRMOR is per core: the woken thread sees its sibling's.
+                    let hrmor = self.cpus[t].sprs[spr::HRMOR as usize];
+                    self.cpus[sib].sprs[spr::HRMOR as usize] = hrmor;
+                    self.cpus[sib].wake();
+                    self.thread_log.push((self.icount, format!("thread {t} enabled thread {sib} (CTRL)")));
+                }
+                if v & own_bit == 0 {
+                    self.cpus[t].running = false;
+                    self.thread_log.push((self.icount, format!("thread {t} suspended itself")));
+                }
+                self.update_ctrl(t / 2);
+            }
+            Event::Tscr(v) => self.cpus[sib].sprs[spr::TSCR as usize] = v,
+            Event::TimeBase(tb) => {
+                for c in self.cpus.iter_mut() {
+                    c.tb = tb;
+                }
+            }
+            Event::Tlbie(ea) => {
+                for (i, c) in self.cpus.iter_mut().enumerate() {
+                    if i != t {
+                        c.tlb_invalidate(ea);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Refresh the CTRL value both threads of `core` read back.
+    fn update_ctrl(&mut self, core: usize) {
+        let (a, b) = (2 * core, 2 * core + 1);
+        let te = if self.cpus[a].running { ctrl::TE0 } else { 0 } | if self.cpus[b].running { ctrl::TE1 } else { 0 };
+        self.cpus[a].sprs[spr::CTRLWR as usize] = te | ctrl::CT0 | ctrl::RUN;
+        self.cpus[b].sprs[spr::CTRLWR as usize] = te | ctrl::CT1 | ctrl::RUN;
+    }
+
+    /// Copy the interrupt controller's lines to the threads, waking
+    /// suspended threads that allow it.
+    fn sync_irq_lines(&mut self) {
+        self.soc.iic.dirty = false;
+        let hrmor0 = self.cpus[0].sprs[spr::HRMOR as usize];
+        for t in 0..THREADS {
+            let line = self.soc.iic.line(t);
+            let c = &mut self.cpus[t];
+            if line {
+                c.irq |= irq::EXTERNAL;
+            } else {
+                c.irq &= !irq::EXTERNAL;
+            }
+            if line && !c.running && c.sprs[spr::TSCR as usize] & tscr::WEXT != 0 {
+                if c.icount == 0 {
+                    // First start of a parked thread. The hypervisor runs
+                    // it at the same HRMOR as thread 0 (its addresses only
+                    // work in the protected DRAM view). How the real chip
+                    // gets there is not known; assumed set during boot.
+                    c.sprs[spr::HRMOR as usize] = hrmor0;
+                }
+                c.wake();
+                self.thread_log.push((self.icount, format!("thread {t} woken by an external interrupt")));
+                self.update_ctrl(t / 2);
+            }
+        }
+    }
+
+    /// Advance every thread's clock for `ran` instructions of machine work.
+    fn advance_time(&mut self, ran: u64) {
+        let n = self.running().max(1) as u64;
+        self.time_acc += ran;
+        let ticks = self.time_acc / n;
+        self.time_acc %= n;
+        if ticks == 0 {
+            return;
+        }
+        for t in 0..THREADS {
+            self.cpus[t].tick(ticks);
+            self.check_dec_wake(t);
+        }
+        self.clock(ticks);
+    }
+
+    /// The 1 ms clock: a bridge interrupt while the kernel has it armed.
+    fn clock(&mut self, ticks: u64) {
+        if !self.soc.clock_enabled() {
+            self.clock_acc = 0;
+            return;
+        }
+        self.clock_acc += ticks;
+        if self.clock_acc >= CLOCK_PERIOD {
+            self.clock_acc %= CLOCK_PERIOD;
+            if self.soc.bridge_irq(CLOCK_IRQ) {
+                self.clock_ticks += 1;
+                self.sync_irq_lines();
+            }
+        }
+    }
+
+    fn check_dec_wake(&mut self, t: usize) {
+        let c = &self.cpus[t];
+        let wdec = if t & 1 == 0 { tscr::WDEC0 } else { tscr::WDEC1 };
+        if !c.running && c.irq & irq::DECREMENTER != 0 && c.sprs[spr::TSCR as usize] & wdec != 0 {
+            self.cpus[t].wake();
+            self.thread_log.push((self.icount, format!("thread {t} woken by its decrementer")));
+            self.update_ctrl(t / 2);
+        }
+    }
+
+    /// Every thread is suspended: skip time ahead to the next decrementer
+    /// that can wake one. False if none can.
+    fn idle(&mut self) -> bool {
+        let mut soonest: Option<u64> = None;
+        for (t, c) in self.cpus.iter().enumerate() {
+            let wdec = if t & 1 == 0 { tscr::WDEC0 } else { tscr::WDEC1 };
+            if c.sprs[spr::TSCR as usize] & wdec != 0 {
+                let dec = c.sprs[spr::DEC as usize] as u32;
+                let until = if (dec as i32) < 0 { 1 } else { dec as u64 + 1 };
+                soonest = Some(soonest.map_or(until, |s: u64| s.min(until)));
+            }
+        }
+        let Some(ticks) = soonest else { return false };
+        for t in 0..THREADS {
+            self.cpus[t].tick(ticks);
+            self.check_dec_wake(t);
+        }
+        true
+    }
+
+    pub fn note_stage(&mut self, t: usize) {
+        let mut st = Stage::of(self.ifetch_phys(t, self.cpus[t].pc), self.cpus[t].msr);
         // CB_A starts low in SRAM and relocates itself to +0xC000; low
         // SRAM only means CB_B once CB_A has run from there.
         if st == Stage::CbA {
@@ -172,19 +552,22 @@ impl Machine {
         // Kernel and hypervisor trade places constantly (TLB misses,
         // system calls), so only the first arrival at each stage is kept.
         if !self.stages.iter().any(|s| s.1 == st) {
-            self.stages.push((self.cpu.icount, st));
+            self.stages.push((self.icount, st));
+            if st == Stage::Hypervisor {
+                hle::trust_hv_signature_checks(self);
+            }
         }
     }
 
-    /// The physical address of an instruction fetch in real mode, for traces.
-    pub fn ifetch_phys(&self, pc: u64) -> u64 {
-        self.cpu.fetch_phys(pc).unwrap_or(pc & 0x0FFF_FFFF_FFFF_FFFF)
+    /// The physical address of an instruction fetch on thread `t`.
+    pub fn ifetch_phys(&self, t: usize, pc: u64) -> u64 {
+        self.cpus[t].fetch_phys(pc).unwrap_or(pc & 0x0FFF_FFFF_FFFF_FFFF)
     }
 
     pub fn trace_dump(&self) -> String {
         self.trace
             .iter()
-            .map(|&(pc, w)| format!("  {pc:016x}: {w:08x}  {}\n", xe_cpu::disasm::disasm(pc, w)))
+            .map(|&(t, pc, w)| format!("  t{t} {pc:016x}: {w:08x}  {}\n", xe_cpu::disasm::disasm(pc, w)))
             .collect()
     }
 }
@@ -217,7 +600,7 @@ pub fn hle_1bl(
     for (i, p) in pad.iter_mut().enumerate() {
         *p = u64::from_be_bytes(m.soc.sram[0x20 + 8 * i..0x28 + 8 * i].try_into().unwrap());
     }
-    let t = &mut m.cpu;
+    let t = &mut m.cpus[0];
     // The ROM enters CB in hypervisor real mode with HRMOR at the SoC base,
     // at EA 0x0200_0000 + entry. EA | HRMOR = 0x200_0200_xxxx, where SRAM
     // is also visible (see phys::SRAM_ALIAS). CB_B later switches to its

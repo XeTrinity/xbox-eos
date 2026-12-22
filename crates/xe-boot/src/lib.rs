@@ -108,6 +108,9 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;
+    if let Some(sp) = &n.image.spare {
+        soc.nand_spare = sp.clone();
+    }
     for &(a, v) in &cfg.stub_regs {
         soc.stub_regs.insert(a | 0x200_0000_0000, v);
     }
@@ -132,7 +135,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         "1BL (HLE): {} {} placed in SRAM, entry {:#x}",
         cb.header.name(),
         cb.header.build,
-        m.cpu.pc
+        m.cpus[0].pc
     ));
     Ok(Prepared { machine: m, notes, chain })
 }
