@@ -29,6 +29,25 @@ pub trait Bus {
     /// Write `data` at `addr`.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault>;
 
+    /// The host address of the 4 KB page of plain memory at `addr`, for
+    /// recompiled code to use directly. None sends every access to `read`
+    /// and `write`.
+    fn ram_page(&mut self, _addr: u64, _write: bool) -> Option<*mut u8> {
+        None
+    }
+    /// Where in RAM code fetched from `addr` lives, if it does.
+    fn code_addr(&self, _addr: u64) -> Option<u32> {
+        None
+    }
+    /// The CPU may be about to fetch new code from the cache line at
+    /// `addr` (icbi).
+    fn code_changed(&mut self, _addr: u64) {}
+    /// Something happened that the machine must look at before the thread
+    /// goes on.
+    fn attention(&self) -> bool {
+        false
+    }
+
     fn read_u8(&mut self, addr: u64) -> Result<u8, BusFault> {
         let mut b = [0u8; 1];
         self.read(addr, &mut b)?;
@@ -102,5 +121,12 @@ impl Bus for FlatRam {
         let r = self.range(addr, data.len(), true)?;
         self.mem[r].copy_from_slice(data);
         Ok(())
+    }
+    fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
+        let r = self.range(addr & !0xFFF, 0x1000, write).ok()?;
+        Some(self.mem[r].as_mut_ptr())
+    }
+    fn code_addr(&self, addr: u64) -> Option<u32> {
+        self.range(addr & !0xFFF, 0x1000, false).ok().map(|r| r.start as u32 + (addr & 0xFFF) as u32)
     }
 }

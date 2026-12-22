@@ -320,13 +320,14 @@ fn reservations() {
     assert_eq!((t.gpr[7] >> 28) & 0xF, 0b0000);
 }
 
+/// Only other processors' stores end a reservation.
 #[test]
-fn intervening_store_kills_reservation() {
+fn a_store_of_ones_own_keeps_the_reservation() {
     let mut t = thread();
     t.gpr[3] = DATA;
     t.gpr[5] = 42;
     run_prog(&mut t, &[ldarx(4, 0, 3), std(5, 3, 8), stdcx_(5, 0, 3), mfcr(6)]);
-    assert_eq!((t.gpr[6] >> 28) & 0xF, 0b0000);
+    assert_eq!((t.gpr[6] >> 28) & 0xF, 0b0010);
 }
 
 #[test]

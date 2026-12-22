@@ -5,6 +5,7 @@
 //! address no device claims stops the machine (in strict mode), so every
 //! halt names the next piece of hardware to build.
 
+pub mod code;
 pub mod display;
 pub mod edram_link;
 pub mod enet;
@@ -22,7 +23,8 @@ pub mod xsm3;
 
 use std::collections::VecDeque;
 
-use xe_cpu::{Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
+use xe_cpu::{Bus, Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
+use xe_jit::{Found, Jit, Key, Mode};
 
 pub use soc::{Soc, Watch, phys};
 pub use xe_state::State;
@@ -109,6 +111,12 @@ pub struct Machine {
     round_slices: usize,
     /// Time base ticks skipped because every thread was spin-waiting.
     pub skipped_ticks: u64,
+    /// Run code that is used a lot as host code. The results are the same
+    /// either way.
+    pub recompile: bool,
+    pub jit: Option<Jit>,
+    /// The code map's epoch and the number of hooks compiled code goes by.
+    jit_for: (u64, usize),
 }
 
 /// One recorded call.
@@ -261,6 +269,9 @@ impl Machine {
             spin_slices: 0,
             round_slices: 0,
             skipped_ticks: 0,
+            recompile: true,
+            jit: None,
+            jit_for: (0, 0),
         };
         for core in 0..THREADS / 2 {
             m.update_ctrl(core);
@@ -332,6 +343,17 @@ impl Machine {
         // A slice cut short by the caller's limit instead resumes with the
         // same thread and its reservation.
         let mut stop = None;
+        // Tools that look at every instruction need the interpreter.
+        let recompile = self.recompile
+            && self.trace_len == 0
+            && self.calls_len == 0
+            && breakpoints.is_empty()
+            && self.soc.watch.is_none();
+        if recompile {
+            self.note_stage(t);
+        }
+        // Compiled code starts where straight-line code does.
+        let mut inside = false;
         while n < q || (others && self.cpus[t].reservation.is_some() && n < left.min(q + 64)) {
             if !self.cpus[t].running {
                 break;
@@ -341,6 +363,29 @@ impl Machine {
                 stop = Some(Stop::Breakpoint(pc));
                 break;
             }
+            let mut stuck = false;
+            if recompile
+                && !inside
+                && n < q
+                && let Some(ran) = self.run_compiled(t, q - n)
+            {
+                n += ran.insns;
+                self.icount += ran.insns;
+                if let Some(h) = ran.halt {
+                    stop = Some(Stop::Halt(h));
+                    break;
+                }
+                self.after_step(t);
+                if self.end_of_spin(t, others) {
+                    spun = n < SPIN_SLICE;
+                    break;
+                }
+                stuck = ran.bail || ran.insns == 0;
+                if !stuck || n >= q || !self.cpus[t].running {
+                    continue;
+                }
+            }
+            let pc = self.cpus[t].pc;
             n += 1;
             if !self.hooks.is_empty() && hle::maybe_at(self, pc) && hle::fire(self, t, pc) {
                 continue;
@@ -383,13 +428,11 @@ impl Machine {
                 self.watch_log.push((t as u8, self.icount, pc, addr, data));
             }
             self.after_step(t);
-            if self.cpus[t].yield_hint {
-                self.cpus[t].yield_hint = false;
-                if others {
-                    spun = n < SPIN_SLICE;
-                    break;
-                }
+            if self.end_of_spin(t, others) {
+                spun = n < SPIN_SLICE;
+                break;
             }
+            inside = !stuck && self.cpus[t].pc == pc.wrapping_add(4);
         }
         if self.cpus[t].reservation.is_some() && (stop.is_some() || n == left) {
             self.next = t;
@@ -401,6 +444,67 @@ impl Machine {
             self.note_spin(spun);
         }
         stop
+    }
+
+    /// Whether thread `t` asked to let others go on.
+    fn end_of_spin(&mut self, t: usize, others: bool) -> bool {
+        std::mem::take(&mut self.cpus[t].yield_hint) && others
+    }
+
+    /// Run host code for what is at thread `t`'s pc, at most `limit`
+    /// instructions. None if the interpreter has to go on there.
+    fn run_compiled(&mut self, t: usize, limit: u64) -> Option<xe_jit::Ran> {
+        if self.cpus[t].interrupt_due() {
+            return None;
+        }
+        if !self.stages.iter().any(|s| s.1 == Stage::Hypervisor) {
+            self.note_stage(t);
+        }
+        if self.jit.is_none() {
+            match Jit::new() {
+                Ok(j) => self.jit = Some(j),
+                Err(e) => {
+                    self.hle_log.push((self.icount, format!("no recompiler: {e}")));
+                    self.recompile = false;
+                    return None;
+                }
+            }
+        }
+        let jit = self.jit.as_mut().unwrap();
+        let now = (self.soc.code.epoch, self.hooks.len());
+        if self.jit_for != now {
+            self.jit_for = now;
+            jit.clear();
+            self.soc.code.clear();
+            self.cpus.iter_mut().for_each(Thread::erat_d_flush);
+        }
+        while let Some(line) = self.soc.code.stale.pop() {
+            jit.invalidate(line);
+        }
+        let c = &mut self.cpus[t];
+        let pa = c.code_phys()?;
+        let key = Key { ea: c.pc, at: self.soc.code_addr(pa)?, mode: Mode::of(c) };
+        let code = match jit.find(key) {
+            Found::Code(code) => code,
+            Found::None { hot: false } => return None,
+            Found::None { hot: true } => {
+                let page = soc::unalias(pa) & !0xFFF;
+                let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
+                let hooks = &self.hooks;
+                let lines = jit.compile(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64))?;
+                if self.soc.code.add(key.at, lines) {
+                    // Stores to the page have to be seen from now on.
+                    for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
+                        f.write = 0;
+                    }
+                }
+                match jit.find(key) {
+                    Found::Code(code) => code,
+                    Found::None { .. } => return None,
+                }
+            }
+        };
+        Some(jit.run(code, &mut self.cpus[t], &mut self.soc, limit))
     }
 
     /// Idle fast-forward: when every running thread spends a whole round
@@ -651,7 +755,13 @@ impl Machine {
         }
     }
 
-    pub fn save_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// Forgets the cached translations first, which changes nothing but
+    /// makes equal machines equal files.
+    pub fn save_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        for c in &mut self.cpus {
+            c.mmu_changed();
+            c.insn = 0;
+        }
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
         STATE_FORMAT.save(&mut w)?;
         self.save(&mut w)?;
@@ -780,4 +890,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, jit, jit_for });

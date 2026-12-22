@@ -144,6 +144,7 @@ pub struct Soc {
     pub enet: crate::enet::Enet,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
+    pub code: crate::code::CodeMap,
 }
 
 impl Soc {
@@ -183,6 +184,7 @@ impl Soc {
             usb: Default::default(),
             enet: Default::default(),
             nand_spare: Vec::new(),
+            code: Default::default(),
         };
         s.init_status();
         s
@@ -581,6 +583,37 @@ pub fn unalias(addr: u64) -> u64 {
 }
 
 impl Bus for Soc {
+    fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
+        let at = self.code_addr(addr)? & !0xFFF;
+        if write && self.code.in_page(at) {
+            return None;
+        }
+        Some(match (at as usize).checked_sub(phys::RAM_SIZE as usize) {
+            Some(o) => self.sram[o..].as_mut_ptr(),
+            None => self.ram[at as usize..].as_mut_ptr(),
+        })
+    }
+
+    fn code_addr(&self, addr: u64) -> Option<u32> {
+        let addr = unalias(addr);
+        if addr < phys::RAM_SIZE {
+            Some(addr as u32)
+        } else {
+            let o = addr.checked_sub(phys::SRAM).filter(|&o| o < phys::SRAM_SIZE)?;
+            Some((phys::RAM_SIZE + o) as u32)
+        }
+    }
+
+    fn code_changed(&mut self, addr: u64) {
+        if let Some(at) = self.code_addr(addr) {
+            self.code.written(at, 128);
+        }
+    }
+
+    fn attention(&self) -> bool {
+        self.iic.dirty || !self.code.stale.is_empty()
+    }
+
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
         let addr = unalias(addr);
         let n = buf.len();
@@ -628,6 +661,7 @@ impl Bus for Soc {
         let n = data.len();
         if addr + n as u64 <= phys::RAM + phys::RAM_SIZE {
             self.ram[addr as usize..addr as usize + n].copy_from_slice(data);
+            self.code.written(addr as u32, n);
             if self.watch.is_some() {
                 self.check_watch(addr, data);
             }
@@ -636,6 +670,7 @@ impl Bus for Soc {
         if addr >= phys::SRAM && addr + n as u64 <= phys::SRAM + phys::SRAM_SIZE {
             let o = (addr - phys::SRAM) as usize;
             self.sram[o..o + n].copy_from_slice(data);
+            self.code.written(phys::RAM_SIZE as u32 + o as u32, n);
             return Ok(());
         }
         if addr == phys::POST && n == 8 {
@@ -651,5 +686,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, nand_spare,
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, nand_spare, code,
 } skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

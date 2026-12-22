@@ -90,7 +90,7 @@ fn main() -> eframe::Result {
         }
         i += 1;
     }
-    cfg.trace_len = 32;
+    cfg.trace_len = 0;
     if !nand_given
         && let Some(p) = xe_boot::find_default_nand(std::path::Path::new("user")) {
             cfg.nand = p;

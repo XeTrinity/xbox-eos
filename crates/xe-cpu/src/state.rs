@@ -136,6 +136,9 @@ pub struct Thread {
     /// `translate`): EA page -> real page, per translation mode.
     pub erat_i: Box<[Erat; ERAT_SIZE]>,
     pub erat_d: Box<[Erat; ERAT_SIZE]>,
+    /// Host addresses of RAM pages for recompiled code. Not part of the
+    /// thread's state: refilled on demand, dropped with the translations.
+    pub fast: Box<[Fast; FAST_SIZE]>,
     /// False while the thread is suspended (never started, or it cleared
     /// its own CTRL[TE] bit). The machine does not schedule it.
     pub running: bool,
@@ -182,6 +185,19 @@ pub mod tscr {
 }
 
 pub const ERAT_SIZE: usize = 512;
+/// A multiple of ERAT_SIZE, so one page flush covers both.
+pub const FAST_SIZE: usize = 1024;
+
+/// A page that loads and stores may reach directly. The tags are ERAT tags
+/// moved up to line up with an address: EA page << 12 | mode << 1 | valid.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(32))]
+pub struct Fast {
+    pub read: u64,
+    pub write: u64,
+    /// Host address minus effective address.
+    pub add: u64,
+}
 
 /// A cached translation: tag = EA page << 4 | mode << 1 | valid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -260,6 +276,7 @@ impl Thread {
             fetch_hrmor: 0,
             erat_i: Box::new([Erat::default(); ERAT_SIZE]),
             erat_d: Box::new([Erat::default(); ERAT_SIZE]),
+            fast: Box::new([Fast::default(); FAST_SIZE]),
             running: true,
             event: None,
             yield_hint: false,
@@ -284,11 +301,12 @@ impl Thread {
     /// HRMOR, RMOR or LPCR from outside the interpreter.
     pub fn mmu_changed(&mut self) {
         self.erat_i.fill(Erat::default());
-        self.erat_d.fill(Erat::default());
+        self.erat_d_flush();
     }
 
     pub fn erat_d_flush(&mut self) {
         self.erat_d.fill(Erat::default());
+        self.fast.fill(Fast::default());
     }
 
     /// Forget cached translations for one virtual range. Segments are
@@ -303,6 +321,9 @@ impl Thread {
         for i in (first..first + pages).map(|p| p & (ERAT_SIZE - 1)) {
             self.erat_i[i] = Erat::default();
             self.erat_d[i] = Erat::default();
+            for f in (i..FAST_SIZE).step_by(ERAT_SIZE) {
+                self.fast[f] = Fast::default();
+            }
         }
     }
 
@@ -376,4 +397,4 @@ state!(TlbEntry { ea, size, pa, slot });
 state!(Thread {
     gpr, fpr, vr, cr, lr, ctr, xer, fpscr, vscr, msr, pc, sprs, tb, reservation, icount, irq, tlb, tlb_way, slb, fetch_hrmor,
     erat_i, erat_d, running, yield_hint, insn,
-} skip { event });
+} skip { event, fast });

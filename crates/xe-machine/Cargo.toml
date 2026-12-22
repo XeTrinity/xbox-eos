@@ -9,5 +9,6 @@ license.workspace = true
 xe-crypto = { path = "../xe-crypto" }
 xe-state = { path = "../xe-state" }
 xe-cpu = { path = "../xe-cpu" }
+xe-jit = { path = "../xe-jit" }
 xe-gpu = { path = "../xe-gpu" }
 des = "0.9"

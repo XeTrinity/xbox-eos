@@ -1,0 +1,16 @@
+[package]
+name = "xe-jit"
+description = "Recompiles PowerPC blocks to host code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xe-cpu = { path = "../xe-cpu" }
+cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "unwind", "host-arch"] }
+cranelift-frontend = "0.139"
+cranelift-native = "0.139"
+region_alloc = { package = "region", version = "4" }
+
+[dev-dependencies]
+xe-state = { path = "../xe-state" }

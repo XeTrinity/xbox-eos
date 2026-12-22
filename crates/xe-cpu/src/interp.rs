@@ -105,16 +105,26 @@ impl Thread {
             return Ok(());
         }
         let pc = self.pc;
-        let result = match self.fetch(bus, pc) {
-            Ok(w) => {
-                self.insn = w;
-                self.execute(bus, pc, Insn(w))
-            }
+        match self.fetch(bus, pc) {
+            Ok(w) => self.execute_at_pc(bus, w),
             Err(e) => {
                 self.insn = 0;
-                Err(e)
+                self.finish(pc, Err(e))
             }
-        };
+        }
+    }
+
+    /// Execute `w` as the instruction at the pc.
+    pub fn execute_at_pc(&mut self, bus: &mut dyn Bus, w: u32) -> Result<(), Halt> {
+        self.insn = w;
+        let pc = self.pc;
+        let result = self.execute(bus, pc, Insn(w));
+        self.finish(pc, result)
+    }
+
+    /// Move on from the instruction at `pc`.
+    #[inline]
+    fn finish(&mut self, pc: u64, result: R<u64>) -> Result<(), Halt> {
         match result {
             Ok(next) => {
                 self.pc = next;
@@ -140,14 +150,23 @@ impl Thread {
         }
     }
 
-    fn take_pending_interrupt(&mut self) -> bool {
-        // The hypervisor decrementer is enabled by LPCR[HDICE] and fires
-        // whenever not in HV, or in HV with EE.
-        let hdice = self.sprs[spr::LPCR as usize] & 1 != 0;
-        if self.irq & irq::HDECREMENTER != 0
-            && hdice
+    /// The hypervisor decrementer is enabled by LPCR[HDICE] and fires
+    /// whenever not in HV, or in HV with EE.
+    fn hdec_due(&self) -> bool {
+        self.irq & irq::HDECREMENTER != 0
+            && self.sprs[spr::LPCR as usize] & 1 != 0
             && (self.msr & msr::HV == 0 || self.msr & msr::EE != 0)
-        {
+    }
+
+    /// Whether an interrupt will be taken before the next instruction.
+    #[inline]
+    pub fn interrupt_due(&self) -> bool {
+        self.irq != 0
+            && (self.hdec_due() || self.msr & msr::EE != 0 && self.irq & (irq::EXTERNAL | irq::DECREMENTER) != 0)
+    }
+
+    pub fn take_pending_interrupt(&mut self) -> bool {
+        if self.hdec_due() {
             self.irq &= !irq::HDECREMENTER;
             let pc = self.pc;
             self.interrupt(vector::HDECREMENTER, pc, 0, true);
@@ -203,6 +222,50 @@ impl Thread {
     /// For tracers and debuggers; has no side effects.
     pub fn fetch_phys(&self, pc: u64) -> Option<u64> {
         self.translate_slow(pc, Access::Fetch).ok()
+    }
+
+    /// Physical address the next instruction is fetched from, through the
+    /// translation cache. None if fetching it faults.
+    #[inline]
+    pub fn code_phys(&mut self) -> Option<u64> {
+        self.translate(self.pc, Access::Fetch).ok()
+    }
+
+    /// Let recompiled code reach the page of `ea` directly, if it is mapped
+    /// to memory.
+    fn fast_fill(&mut self, bus: &mut dyn Bus, ea: u64, write: bool) {
+        let Ok(pa) = self.translate(ea, Access::Read) else { return };
+        let Some(host) = bus.ram_page(pa, write) else { return };
+        let page = ea & !0xFFF;
+        let tag = page | self.fast_mode();
+        let add = (host as u64).wrapping_sub(page);
+        let e = &mut self.fast[(ea >> 12) as usize & (crate::state::FAST_SIZE - 1)];
+        // Keep the other direction's tag if it is about the same page.
+        let keep = |t: u64| if t == tag && e.add == add { t } else { 0 };
+        *e = crate::Fast {
+            read: if write { keep(e.read) } else { tag },
+            write: if write { tag } else { keep(e.write) },
+            add,
+        };
+    }
+
+    /// The physical address of a data access that is all in one page of
+    /// plain memory, for recompiled code; its page then goes into `fast`.
+    pub fn fast_access(&mut self, bus: &mut dyn Bus, ea: u64, size: usize, write: bool) -> Option<u64> {
+        if Self::page_split(ea, size).is_some() {
+            return None;
+        }
+        let pa = self.translate(ea, Access::Read).ok()?;
+        bus.code_addr(pa)?;
+        self.fast_fill(bus, ea, write);
+        Some(pa)
+    }
+
+    /// The low bits of a [`crate::Fast`] tag in the current mode.
+    pub fn fast_mode(&self) -> u64 {
+        let dr = (self.msr & msr::DR != 0) as u64;
+        let hv = (self.msr & msr::HV != 0) as u64;
+        (dr | hv << 1 | (self.sf() as u64) << 2) << 1 | 1
     }
 
     /// Physical address a data load from `ea` would use, if mapped.
@@ -318,9 +381,6 @@ impl Thread {
 
     #[inline]
     fn write_pa(&mut self, bus: &mut dyn Bus, pa: u64, data: &[u8]) -> R<()> {
-        if self.reservation == Some(pa & !127) {
-            self.reservation = None;
-        }
         bus.write(pa, data).map_err(|f| self.bus_err(f))
     }
 
@@ -1222,7 +1282,13 @@ impl Thread {
             }
             // ---- cache and sync: no cache model yet, so these are no-ops
             // except dcbz which zeroes memory.
-            54 | 86 | 246 | 278 | 982 | 598 | 854 => {} // dcbst dcbf dcbtst dcbt icbi sync eieio
+            54 | 86 | 246 | 278 | 598 | 854 => {} // dcbst dcbf dcbtst dcbt sync eieio
+            982 => {
+                // icbi
+                if let Ok(pa) = self.translate(self.ea(ea_x), Access::Read) {
+                    bus.code_changed(pa & !127);
+                }
+            }
             470 => self.priv_check()?,                  // dcbi
             1014 => {
                 // dcbz and dcbz128 (RT = 1) both clear the 128-byte line:

@@ -256,7 +256,10 @@ fn run(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd
                 Cmd::Step(n) => {
                     running = false;
                     if s.stop.is_none() {
+                        // Keeping a trace rules out recompiled code.
+                        s.m.trace_len = 32;
                         let stop = s.m.run(n, &[]);
+                        s.m.trace_len = 0;
                         note_stop(&mut s, stop);
                     }
                 }

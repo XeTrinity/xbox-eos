@@ -16,6 +16,7 @@ USAGE:
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
                       [--steps N] [--break ADDR] [--trace N] [--lax]
+                      [--interpret]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--draws FILE.txt [--draw-images DIR]]
@@ -25,7 +26,9 @@ USAGE:
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
-          --fuses user/fuses.txt  --steps 10000000  --trace 48
+          --fuses user/fuses.txt  --steps 10000000
+--trace, --calls, --watch, --break and --interpret run every instruction in the
+interpreter; otherwise code that runs a lot is recompiled. Results are the same.
 Numbers accept 0x hex.";
 
 fn main() -> ExitCode {
@@ -50,8 +53,8 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if a == "--lax" {
-                flags.push(("lax".into(), "1".into()));
+            if a == "--lax" || a == "--interpret" {
+                flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
                 flags.push((name.to_string(), v.clone()));
@@ -250,7 +253,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         keys: o.path("keys", "user/keys.toml"),
         fuses: o.path("fuses", "user/fuses.txt"),
         strict: o.get("lax").is_none(),
-        trace_len: o.num("trace", 48)? as usize,
+        trace_len: o.num("trace", 0)? as usize,
         ..Default::default()
     };
     for (name, v) in &o.flags {
@@ -272,6 +275,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     m.calls_len = o.num("calls", 0)? as usize;
+    m.recompile = o.get("interpret").is_none();
     if o.get("draws").is_some() {
         m.soc.gpu.capture = Some(Vec::new());
         m.soc.gpu.capture_images = o.get("draw-images").is_some();
@@ -359,6 +363,17 @@ fn boot(o: &Opts) -> Result<(), String> {
         dt,
         ran as f64 / dt.as_secs_f64().max(1e-9) / 1e6
     );
+    if let Some(j) = &m.jit {
+        let s = &j.stats;
+        println!(
+            "recompiled {} blocks: {} instructions into {} KB in {:.0} ms, {} dropped",
+            s.compiled,
+            s.insns,
+            s.host_bytes / 1024,
+            s.nanos as f64 / 1e6,
+            s.dropped
+        );
+    }
     match &stop {
         Stop::Halt(h) => println!("STOPPED: {h}"),
         Stop::Limit => println!("STOPPED: step limit"),
@@ -519,7 +534,9 @@ fn boot(o: &Opts) -> Result<(), String> {
             );
         }
     }
-    println!("\n-- last instructions\n{}", m.trace_dump());
+    if m.trace_len > 0 {
+        println!("\n-- last instructions\n{}", m.trace_dump());
+    }
     for (name, v) in &o.flags {
         if name == "peek" {
             let a = parse_num(v)?;
