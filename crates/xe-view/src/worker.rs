@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::input::Controls;
 use xe_boot::BootConfig;
 use xe_machine::{Machine, Stage, Stop};
 
@@ -16,6 +17,9 @@ pub enum Cmd {
     Reset,
     Save(PathBuf),
     Load(PathBuf),
+    /// Plug the controller in or pull it out.
+    Plug(bool),
+    Controls(Controls),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,7 @@ pub struct Snapshot {
     pub message: String,
     pub threads: Vec<ThreadView>,
     pub uart: String,
+    pub plugged: bool,
 }
 
 #[derive(Clone)]
@@ -129,6 +134,7 @@ impl Default for Snapshot {
             message: String::new(),
             threads: Vec::new(),
             uart: String::new(),
+            plugged: false,
         }
     }
 }
@@ -164,7 +170,8 @@ struct Session {
 }
 
 fn start(cfg: &BootConfig) -> Result<Session, String> {
-    let p = xe_boot::prepare(cfg)?;
+    let mut p = xe_boot::prepare(cfg)?;
+    p.machine.soc.plug_pad(true);
     Ok(Session {
         m: p.machine,
         chain: p.chain,
@@ -273,6 +280,8 @@ fn run(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd
                     }
                     frames = (Instant::now(), s.m.soc.gpu.swaps);
                 }
+                Cmd::Plug(on) => s.m.soc.plug_pad(on),
+                Cmd::Controls(c) => s.m.soc.usb.pad.set(c.buttons, c.triggers, c.sticks),
             }
         }
 
@@ -422,5 +431,6 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             .map(|(t, c)| ThreadView { running: c.running, pc: c.pc, stage: Stage::of(c.pc, m.ifetch_phys(t, c.pc), c.msr), icount: c.icount })
             .collect(),
         uart: String::from_utf8_lossy(&m.soc.uart_out[m.soc.uart_out.len().saturating_sub(2000)..]).into_owned(),
+        plugged: m.soc.usb.plugged(),
     }
 }

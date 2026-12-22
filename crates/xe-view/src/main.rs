@@ -9,7 +9,11 @@
 //! Space runs/pauses, Tab switches between the screen and the machine's
 //! insides, F shows nothing but the screen, F5 saves and F9 loads. S steps
 //! one instruction, N steps 1000, R resets.
+//!
+//! A gamepad on this computer works as the console's controller. So do the
+//! keys listed under the picture; P pulls the controller out or plugs it in.
 
+mod input;
 mod worker;
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
@@ -105,7 +109,7 @@ fn main() -> eframe::Result {
             style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let worker = worker::spawn(cfg, resume, autorun, move || ctx.request_repaint());
-            Ok(Box::new(Viewer { worker, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, tab: Tab::Screen, only_screen: false }))
+            Ok(Box::new(Viewer { worker, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))
         }),
     )
 }
@@ -145,6 +149,8 @@ struct Viewer {
     texture: Option<(egui::TextureHandle, std::sync::Arc<worker::Screen>)>,
     tab: Tab,
     only_screen: bool,
+    input: input::Input,
+    controls: input::Controls,
 }
 
 impl Viewer {
@@ -179,6 +185,16 @@ impl eframe::App for Viewer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let s = self.worker.snap.lock().unwrap().clone();
         self.screenshot(ui);
+        // Arrows and Enter belong to the console, not to a focused button.
+        ui.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
+        let controls = self.input.read(ui.ctx());
+        if controls != self.controls {
+            self.controls = controls;
+            self.send(Cmd::Controls(controls));
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::P)) {
+            self.send(Cmd::Plug(!s.plugged));
+        }
 
         // Keyboard.
         let (space, step, step_k, reset) = ui.input(|i| {
@@ -269,11 +285,16 @@ impl eframe::App for Viewer {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Screen, "Screen");
                 ui.selectable_value(&mut self.tab, Tab::Machine, "Machine");
+                let (word, col) = if s.plugged { ("controller plugged in", TEAL) } else { ("no controller", DIM) };
+                ui.label(RichText::new(format!("{word} (P)")).size(11.0).color(col));
                 ui.label(RichText::new("Tab switches, F shows only the screen").size(11.0).color(DIM));
             });
             ui.add_space(6.0);
             match self.tab {
-                Tab::Screen => self.screen(ui, &s),
+                Tab::Screen => {
+                    ui.label(RichText::new(input::HELP).size(11.0).color(DIM));
+                    self.screen(ui, &s);
+                }
                 Tab::Machine => {
                     egui::ScrollArea::vertical().id_salt("center").show(ui, |ui| {
                         threads(ui, &s);
