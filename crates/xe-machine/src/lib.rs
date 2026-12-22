@@ -6,12 +6,14 @@
 //! halt names the next piece of hardware to build.
 
 pub mod fuses;
+pub mod gpu;
 pub mod smc;
 pub mod hle;
 pub mod iic;
 pub mod pci;
 pub mod sfcx;
 pub mod soc;
+pub mod usb;
 
 use std::collections::VecDeque;
 
@@ -37,6 +39,9 @@ const SPIN_SLICE: u64 = 64;
 const SPIN_SKIP: u64 = 10_000;
 /// The PCI bridge interrupt the clock uses.
 pub const CLOCK_IRQ: u64 = 0;
+/// Time-base ticks between retries of a GPU command processor parked
+/// on a wait packet.
+const GPU_POLL: u64 = 5_000;
 
 /// The six CPU threads wired to the SoC, plus a trace of recent
 /// instructions.
@@ -70,6 +75,7 @@ pub struct Machine {
     next: usize,
     time_acc: u64,
     clock_acc: u64,
+    gpu_acc: u64,
     /// Instructions in this address range are left out of the trace (an
     /// idle loop, say), so the trace keeps the last real work.
     pub trace_skip: Vec<(u64, u64)>,
@@ -226,6 +232,7 @@ impl Machine {
             next: 0,
             time_acc: 0,
             clock_acc: 0,
+            gpu_acc: 0,
             bp_thread: None,
             trace_skip: Vec::new(),
             calls: VecDeque::new(),
@@ -493,6 +500,14 @@ impl Machine {
             self.check_dec_wake(t);
         }
         self.clock(ticks);
+        self.gpu_acc += ticks;
+        if self.gpu_acc >= GPU_POLL {
+            self.gpu_acc = 0;
+            self.soc.gpu_poll();
+            if self.soc.iic.dirty {
+                self.sync_irq_lines();
+            }
+        }
     }
 
     /// The 1 ms clock: a bridge interrupt while the kernel has it armed.

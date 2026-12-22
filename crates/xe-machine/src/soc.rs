@@ -130,6 +130,8 @@ pub struct Soc {
     pub uart_out: Vec<u8>,
     pub pci: crate::pci::Pci,
     pub sfcx: crate::sfcx::Sfcx,
+    pub gpu: crate::gpu::Gpu,
+    pub usb: crate::usb::Usb,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
 }
@@ -195,6 +197,8 @@ impl Soc {
             uart_out: Vec::new(),
             pci: crate::pci::Pci::new(crate::pci::gpu_id::SLIM),
             sfcx: Default::default(),
+            gpu: Default::default(),
+            usb: Default::default(),
             nand_spare: Vec::new(),
         };
         s.init_status();
@@ -233,6 +237,27 @@ impl Soc {
             }
         }
         true
+    }
+
+    /// Deliver a pending GPU interrupt: IIC priority 0x58 on the
+    /// threads in the request's CPU mask (thread 0 when empty).
+    pub fn gpu_irq(&mut self) {
+        if let Some(mask) = self.gpu.irq_request.take() {
+            let mask = if mask & 0x3F == 0 { 1 } else { mask & 0x3F };
+            for t in 0..crate::iic::THREADS {
+                if mask & (1 << t) != 0 {
+                    self.iic.raise(t, crate::iic::prio::GRAPHICS);
+                }
+            }
+        }
+    }
+
+    /// Let a parked command processor retry its wait.
+    pub fn gpu_poll(&mut self) {
+        if self.gpu.stalled {
+            self.gpu.run(&mut self.ram);
+            self.gpu_irq();
+        }
     }
 
     /// Whether the kernel has the clock interrupt armed.
@@ -338,6 +363,33 @@ impl Soc {
                 self.sfcx.irq_request = false;
                 self.bridge_irq(crate::sfcx::IRQ);
             }
+            return Ok(());
+        }
+        if crate::usb::Usb::handles(addr) && size == 4 {
+            let value = if write {
+                let v = u32::from_le_bytes(data.try_into().unwrap());
+                self.usb.write(addr, v);
+                v
+            } else {
+                let v = self.usb.read(addr);
+                buf.copy_from_slice(&v.to_le_bytes());
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            return Ok(());
+        }
+        if crate::gpu::Gpu::handles(addr) && size == 4 {
+            let value = if write {
+                let v = u32::from_be_bytes(data.try_into().unwrap());
+                self.gpu.write(addr, v, &mut self.ram);
+                v
+            } else {
+                let v = self.gpu.read(addr);
+                buf.copy_from_slice(&v.to_be_bytes());
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            self.gpu_irq();
             return Ok(());
         }
         if crate::pci::Pci::handles(addr) {

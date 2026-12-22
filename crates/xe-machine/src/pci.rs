@@ -78,6 +78,14 @@ pub struct Pci {
     pub funcs: Vec<Function>,
 }
 
+impl Function {
+    /// BAR n as programmed (memory BARs: address bits only).
+    pub fn bar(&self, n: usize) -> u32 {
+        let o = 0x10 + 4 * n;
+        u32::from_le_bytes(self.cfg[o..o + 4].try_into().unwrap()) & !0xF
+    }
+}
+
 impl Pci {
     pub fn new(gpu: u16) -> Self {
         let funcs = devices(gpu)

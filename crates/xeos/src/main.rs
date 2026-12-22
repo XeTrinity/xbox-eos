@@ -362,8 +362,29 @@ fn boot(o: &Opts) -> Result<(), String> {
             "\n-- flash controller: {} commands, {} bytes by DMA",
             m.soc.sfcx.commands, m.soc.sfcx.dma_bytes
         );
-        for (c, a) in m.soc.sfcx.log.iter().take(40) {
+        for (c, a) in m.soc.sfcx.log.iter().take(8) {
             println!("  cmd {c:#04x} at {a:#x}");
+        }
+    }
+    let g = &m.soc.gpu;
+    if !g.reg_writes.is_empty() || !g.reg_reads.is_empty() {
+        println!(
+            "\n-- GPU: {} draws, {} display address writes, command processor {}",
+            g.draws,
+            g.swaps,
+            if g.stalled { "parked on a wait" } else { "idle" }
+        );
+        for (o, n) in &g.packet_counts {
+            println!("  PM4 {:<22} x{n}", xe_machine::gpu::op::name(*o));
+        }
+        for l in &g.log {
+            println!("  {l}");
+        }
+        for l in g.register_report() {
+            println!("{l}");
+        }
+        for d in &g.last_draws {
+            println!("  draw prim {} count {} {}", d.prim, d.count, if d.indexed { "indexed" } else { "auto" });
         }
     }
     if !m.hle_log.is_empty() {
@@ -406,6 +427,30 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
         for t in &c.tlb {
             println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
+        }
+    }
+    // --dis EA[:COUNT] (comma-separated list): disassemble through the
+    // current thread's translation.
+    if let Some(list) = o.get("dis") {
+        for item in list.split(',') {
+            let (ea, n) = match item.split_once(':') {
+                Some((a, n)) => (parse_num(a)?, parse_num(n)?),
+                None => (parse_num(item)?, 32),
+            };
+            println!("\n-- disassembly at {ea:#x} (thread {})", m.cur);
+            for k in 0..n {
+                let pc = ea + 4 * k;
+                match c.data_phys(pc).and_then(|pa| m.soc.peek_u32(pa)) {
+                    Some(w) => println!("  {pc:016x}: {w:08x}  {}", xe_cpu::disasm::disasm(pc, w)),
+                    None => println!("  {pc:016x}: (unmapped)"),
+                }
+            }
+        }
+    }
+    if o.get("show-pci").is_some() {
+        println!("\n-- PCI BARs");
+        for f in &m.soc.pci.funcs {
+            println!("  {}:{}.{} {:<40} BAR0 {:#010x} BAR1 {:#010x}", f.desc.bus, f.desc.dev, f.desc.func, f.desc.name, f.bar(0), f.bar(1));
         }
     }
     if o.get("show-latches").is_some() {
