@@ -5,6 +5,10 @@ use crate::insn::{Insn, mask64};
 use crate::state::{Event, Thread, Xer, irq, msr, spr};
 use crate::Halt;
 
+mod fpu;
+mod vmx;
+
+
 /// Interrupt vector offsets.
 #[allow(dead_code)]
 pub mod vector {
@@ -188,15 +192,36 @@ impl Thread {
     /// Physical address instruction fetch would use for `pc`, if mapped.
     /// For tracers and debuggers; has no side effects.
     pub fn fetch_phys(&self, pc: u64) -> Option<u64> {
-        self.translate(pc, Access::Fetch).ok()
+        self.translate_slow(pc, Access::Fetch).ok()
     }
 
     /// Physical address a data load from `ea` would use, if mapped.
     pub fn data_phys(&self, ea: u64) -> Option<u64> {
-        self.translate(self.ea(ea), Access::Read).ok()
+        self.translate_slow(self.ea(ea), Access::Read).ok()
     }
 
-    fn translate(&self, ea: u64, access: Access) -> R<u64> {
+    /// Translate through the per-thread cache (the ERAT): successful
+    /// translations are remembered per 4 KB page until the MMU state
+    /// changes (see [`Thread::mmu_changed`]).
+    #[inline]
+    fn translate(&mut self, ea: u64, access: Access) -> R<u64> {
+        let fetch = matches!(access, Access::Fetch);
+        let relocate = if fetch { self.msr & msr::IR != 0 } else { self.msr & msr::DR != 0 };
+        let mode = (relocate as u64) | (((self.msr & msr::HV != 0) as u64) << 1) | ((self.sf() as u64) << 2);
+        let page = ea >> 12;
+        let tag = (page << 4) | (mode << 1) | 1;
+        let idx = (page as usize) & (crate::state::ERAT_SIZE - 1);
+        let e = if fetch { self.erat_i[idx] } else { self.erat_d[idx] };
+        if e.tag == tag {
+            return Ok(e.pa | (ea & 0xFFF));
+        }
+        let pa = self.translate_slow(ea, access)?;
+        let ent = crate::state::Erat { tag, pa: pa & !0xFFF };
+        if fetch { self.erat_i[idx] = ent } else { self.erat_d[idx] = ent }
+        Ok(pa)
+    }
+
+    fn translate_slow(&self, ea: u64, access: Access) -> R<u64> {
         let relocate = match access {
             Access::Fetch => self.msr & msr::IR != 0,
             Access::Read | Access::Write => self.msr & msr::DR != 0,
@@ -385,6 +410,12 @@ impl Thread {
                 // starts or suspends threads and keeps them up to date.
                 self.event = Some(Event::Ctrl(v));
             }
+            spr::HRMOR | spr::RMOR | spr::LPCR => {
+                // Data translation sees these at once; instruction fetch
+                // picks HRMOR up at the next context synchronization.
+                self.sprs[n as usize] = v;
+                self.erat_d_flush();
+            }
             spr::TSCR => {
                 self.sprs[n as usize] = v;
                 self.event = Some(Event::Tscr(v));
@@ -401,12 +432,14 @@ impl Thread {
     /// Drop TLB entries covering `ea` (tlbie from this or another thread).
     pub fn tlb_invalidate(&mut self, ea: u64) {
         self.tlb.retain(|e| !(ea >= e.ea && ea - e.ea < e.size));
+        self.mmu_changed();
     }
 
     /// Resume a suspended thread: a system reset interrupt at 0x100 in
     /// hypervisor real mode, returning to where it stopped. Registers
     /// other than SRR0/SRR1, MSR and PC survive.
     pub fn wake(&mut self) {
+        self.mmu_changed();
         let pc = self.pc;
         self.interrupt(vector::SYSTEM_RESET, pc, 0, true);
         self.running = true;
@@ -450,6 +483,7 @@ impl Thread {
         let pa = rpn & !(size - 1) & 0x0FFF_FFFF_FFFF_FFFF;
         self.tlb.retain(|e| !(ea < e.ea + e.size && e.ea < ea + size));
         self.tlb.push(crate::TlbEntry { ea, size, pa });
+        self.mmu_changed();
     }
 
     /// Effective to virtual address through the SLB (identity when no
@@ -647,8 +681,10 @@ impl Thread {
                     _ => return Err(program(srr1::ILLEGAL)),
                 }
             }
-            4 | 5 | 6 => return Err(self.unimpl(pc, i, "VMX / VMX128")),
-            59 | 63 => return Err(self.unimpl(pc, i, "floating point arithmetic")),
+            4 => self.op4(bus, i)?,
+            5 => self.op5(i)?,
+            6 => self.op6(i)?,
+            59 | 63 => self.op59_63(i)?,
             0 => {
                 // The Xenon has no opcode 0; 0x00000000 is the classic
                 // "ran into zeroed memory" signal, so report it as such.
@@ -1119,6 +1155,7 @@ impl Thread {
             370 => {
                 self.priv_check()?; // tlbia
                 self.tlb.clear();
+                self.mmu_changed();
             }
             402 => {
                 // slbmte: RS = VSID and flags, RB = ESID | V (0x0800_0000) | slot.
@@ -1131,17 +1168,20 @@ impl Thread {
                     self.slb.retain(|s| s.esid != esid);
                     self.slb.push(crate::SlbEntry { index, esid, vsid: rs >> 12, flags: rs & 0xFFF });
                 }
+                self.mmu_changed();
             }
             434 => {
                 // slbie: drop the entry for RB's segment.
                 self.priv_check()?;
                 let esid = self.gpr[rb] >> 28;
                 self.slb.retain(|s| s.esid != esid);
+                self.mmu_changed();
             }
             498 => {
                 // slbia: keeps slot 0, as the architecture specifies.
                 self.priv_check()?;
                 self.slb.retain(|s| s.index == 0);
+                self.mmu_changed();
             }
             851 | 915 => {
                 // slbmfev / slbmfee: read back slot RB.
@@ -1155,7 +1195,11 @@ impl Thread {
                 };
             }
             566 => self.priv_check()?, // tlbsync
-            _ => return Err(self.unimpl(pc, i, &format!("opcode 31 xo {x}"))),
+            _ => {
+                if !self.op31_vmx(bus, x, rt, ea_x)? {
+                    return Err(self.unimpl(pc, i, &format!("opcode 31 xo {x}")));
+                }
+            }
         }
         Ok(next)
     }

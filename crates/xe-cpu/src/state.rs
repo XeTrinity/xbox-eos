@@ -131,6 +131,10 @@ pub struct Thread {
     /// hrfid, interrupt). Boot code relies on this: it writes HRMOR and
     /// executes the following rfid from the old mapping.
     pub fetch_hrmor: u64,
+    /// Translation caches for instruction fetch and data (see
+    /// `translate`): EA page -> real page, per translation mode.
+    pub erat_i: Box<[Erat; ERAT_SIZE]>,
+    pub erat_d: Box<[Erat; ERAT_SIZE]>,
     /// False while the thread is suspended (never started, or it cleared
     /// its own CTRL[TE] bit). The machine does not schedule it.
     pub running: bool,
@@ -172,6 +176,15 @@ pub mod tscr {
     pub const WDEC0: u64 = 0x0040_0000;
     pub const WDEC1: u64 = 0x0020_0000;
     pub const WEXT: u64 = 0x0010_0000;
+}
+
+pub const ERAT_SIZE: usize = 512;
+
+/// A cached translation: tag = EA page << 4 | mode << 1 | valid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Erat {
+    pub tag: u64,
+    pub pa: u64,
 }
 
 /// One valid SLB slot: 256 MB effective segment `esid` (EA >> 28) maps
@@ -219,7 +232,8 @@ impl Thread {
             ctr: 0,
             xer: Xer::default(),
             fpscr: 0,
-            vscr: 0,
+            // Non-Java mode (denormals flush to zero) out of reset.
+            vscr: 0x1_0000,
             msr: msr::SF | msr::HV | msr::ME,
             pc: 0x100,
             sprs: Box::new([0; 1024]),
@@ -230,6 +244,8 @@ impl Thread {
             tlb: Vec::new(),
             slb: Vec::new(),
             fetch_hrmor: 0,
+            erat_i: Box::new([Erat::default(); ERAT_SIZE]),
+            erat_d: Box::new([Erat::default(); ERAT_SIZE]),
             running: true,
             event: None,
             yield_hint: false,
@@ -243,7 +259,21 @@ impl Thread {
 
     /// Context synchronization: instruction fetch picks up the current HRMOR.
     pub fn context_sync(&mut self) {
-        self.fetch_hrmor = self.sprs[spr::HRMOR as usize];
+        if self.fetch_hrmor != self.sprs[spr::HRMOR as usize] {
+            self.fetch_hrmor = self.sprs[spr::HRMOR as usize];
+            self.erat_i.fill(Erat::default());
+        }
+    }
+
+    /// Forget cached translations. Call after changing the TLB, SLB,
+    /// HRMOR, RMOR or LPCR from outside the interpreter.
+    pub fn mmu_changed(&mut self) {
+        self.erat_i.fill(Erat::default());
+        self.erat_d.fill(Erat::default());
+    }
+
+    pub fn erat_d_flush(&mut self) {
+        self.erat_d.fill(Erat::default());
     }
 
     #[inline]

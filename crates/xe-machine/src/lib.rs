@@ -422,6 +422,8 @@ impl Machine {
                 if v & own_bit == 0 {
                     self.cpus[t].running = false;
                     self.thread_log.push((self.icount, format!("thread {t} suspended itself")));
+                    // An interrupt already pending wakes it straight back up.
+                    self.soc.iic.dirty = true;
                 }
                 self.update_ctrl(t / 2);
             }

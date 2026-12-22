@@ -128,7 +128,7 @@ impl Iic {
 
     /// Raise interrupt priority `p` on thread `t`.
     pub fn raise(&mut self, t: usize, p: u8) {
-        if t >= THREADS || p >= prio::NONE {
+        if t >= THREADS || p > prio::NONE {
             return;
         }
         self.threads[t].pending |= 1 << (p >> 2);

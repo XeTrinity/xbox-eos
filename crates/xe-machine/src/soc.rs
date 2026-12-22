@@ -78,6 +78,9 @@ pub mod phys {
     /// Clock interrupt control: the kernel's 1 ms tick handler writes 1
     /// here to acknowledge and re-arm the clock.
     pub const CLOCK_CTRL: u64 = 0x200_EA00_106C;
+    /// CPU clock generator: control/status and the PLL setting.
+    pub const PLL_STATUS: u64 = 0x200_0005_6020;
+    pub const PLL_CONFIG: u64 = 0x200_0006_1188;
     /// Southbridge / PCI device registers (SMC, NAND controller, ...).
     pub const SOUTHBRIDGE: u64 = 0x200_EA00_0000;
     pub const SOUTHBRIDGE_SIZE: u64 = 0x0100_0000;
@@ -417,7 +420,26 @@ impl Soc {
             let value = if write {
                 let mut b = [0u8; 8];
                 b[8 - size..].copy_from_slice(data);
-                let v = u64::from_be_bytes(b);
+                let mut v = u64::from_be_bytes(b);
+                // Clock generator: writing the control register at
+                // 0x5_6020 drops the "locked" status bit (0x2000) while
+                // the PLL is reprogrammed; a new setting written to
+                // 0x6_1188 relocks it at once. The hypervisor waits for
+                // the bit to clear, then to come back.
+                if addr == phys::PLL_STATUS {
+                    v &= !PLL_LOCKED;
+                } else if addr == phys::PLL_CONFIG {
+                    let st = self.latches.entry(phys::PLL_STATUS).or_insert(0);
+                    *st |= PLL_LOCKED;
+                    // With 0x1_0000 set in the control register the relock
+                    // also raises an interrupt, priority in the low byte.
+                    // The hypervisor uses it to wake thread 0 from the
+                    // sleep it enters while the clock changes.
+                    if *st & PLL_IRQ_EN != 0 {
+                        let prio = (*st & 0x7C) as u8;
+                        self.iic.raise(0, prio);
+                    }
+                }
                 self.latches.insert(addr, v);
                 v
             } else {
@@ -453,6 +475,11 @@ impl Soc {
         Ok(())
     }
 }
+
+/// PLL_STATUS bit: the clock generator is locked.
+const PLL_LOCKED: u64 = 0x2000;
+/// PLL_STATUS bit: interrupt when the PLL relocks.
+const PLL_IRQ_EN: u64 = 0x1_0000;
 
 /// The backing address of a physical address: DRAM views collapse to
 /// DRAM, the SRAM alias to SRAM, unprefixed I/O gains the SoC prefix.
