@@ -252,6 +252,23 @@ impl Soc {
         self.gpu_irq();
     }
 
+    pub fn usb_tick(&mut self, ticks: u64) {
+        self.usb.tick(ticks, &mut self.ram);
+        self.usb_irq();
+    }
+
+    /// Plug the controller in or pull it out.
+    pub fn plug_pad(&mut self, on: bool) {
+        self.usb.plug(on);
+        self.usb_irq();
+    }
+
+    fn usb_irq(&mut self) {
+        for irq in self.usb.take_irqs().into_iter().flatten() {
+            self.bridge_irq(irq);
+        }
+    }
+
     /// Let a parked command processor retry its wait.
     pub fn gpu_poll(&mut self) {
         if self.gpu.stalled {
@@ -364,6 +381,7 @@ impl Soc {
             let value = if write {
                 let v = u32::from_le_bytes(data.try_into().unwrap());
                 self.usb.write(addr, v);
+                self.usb_irq();
                 v
             } else {
                 let v = self.usb.read(addr);

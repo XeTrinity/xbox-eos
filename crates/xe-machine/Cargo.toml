@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+xe-crypto = { path = "../xe-crypto" }
 xe-state = { path = "../xe-state" }
 xe-cpu = { path = "../xe-cpu" }
 xe-gpu = { path = "../xe-gpu" }
+des = "0.9"

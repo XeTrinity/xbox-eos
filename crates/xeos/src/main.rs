@@ -19,7 +19,7 @@ USAGE:
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--draws FILE.txt [--draw-images DIR]]
-                      [--blind FROM-TO]
+                      [--blind FROM-TO] [--pad COUNT:plug|pull|BUTTON,...]
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX]
                       run the NAND boot chain from CB until it stops
@@ -299,15 +299,16 @@ fn boot(o: &Opts) -> Result<(), String> {
     let stop = match o.get("log-pc").map(parse_num).transpose()? {
         None => {
             let mut stop = Stop::Limit;
-            if let Some(r) = o.get("blind") {
-                let (from, to) = r.split_once('-').ok_or("--blind wants FROM-TO (instruction counts)")?;
-                for (at, blind) in [(parse_num(from)?, false), (parse_num(to)?, true)] {
-                    m.soc.gpu.blind = blind;
-                    if matches!(stop, Stop::Limit) {
-                        stop = m.run(at.min(steps).saturating_sub(m.icount), &bps);
-                    }
+            for (at, event) in timeline(&o)? {
+                stop = m.run(at.min(steps).saturating_sub(m.icount), &bps);
+                if !matches!(stop, Stop::Limit) || at > steps {
+                    break;
                 }
-                m.soc.gpu.blind = false;
+                match event {
+                    Do::Blind(on) => m.soc.gpu.blind = on,
+                    Do::Plug(on) => m.soc.plug_pad(on),
+                    Do::Press(button, down) => m.soc.usb.pad.press(button, down),
+                }
             }
             if matches!(stop, Stop::Limit) { m.run(steps.saturating_sub(m.icount), &bps) } else { stop }
         }
@@ -387,6 +388,12 @@ fn boot(o: &Opts) -> Result<(), String> {
         let text = String::from_utf8_lossy(&m.soc.uart_out);
         for line in text.lines() {
             println!("  | {}", line.trim_end_matches('\r'));
+        }
+    }
+    if !m.soc.usb.pad.log.is_empty() {
+        println!("\n-- controller requests");
+        for (r, ok) in &m.soc.usb.pad.log {
+            println!("  {}{}", r.map(|b| format!("{b:02x} ")).concat(), if *ok { "" } else { " refused" });
         }
     }
     if m.soc.sfcx.commands > 0 {
@@ -561,6 +568,38 @@ fn boot(o: &Opts) -> Result<(), String> {
         println!("wrote DRAM to {p}");
     }
     Ok(())
+}
+
+/// Something to do at a certain instruction count.
+enum Do {
+    Blind(bool),
+    Plug(bool),
+    Press(u16, bool),
+}
+
+/// The events of `--blind` and `--pad`, in order. A pad event is
+/// `plug`, `pull` or a button, which is held for five million instructions.
+fn timeline(o: &Opts) -> Result<Vec<(u64, Do)>, String> {
+    let mut out = Vec::new();
+    if let Some(r) = o.get("blind") {
+        let (from, to) = r.split_once('-').ok_or("--blind wants FROM-TO (instruction counts)")?;
+        out.push((parse_num(from)?, Do::Blind(true)));
+        out.push((parse_num(to)?, Do::Blind(false)));
+    }
+    for e in o.get("pad").iter().flat_map(|p| p.split(',')) {
+        let (at, what) = e.split_once(':').ok_or("--pad wants COUNT:EVENT,...")?;
+        let at = parse_num(at)?;
+        match what {
+            "plug" | "pull" => out.push((at, Do::Plug(what == "plug"))),
+            _ => {
+                let button = xe_machine::pad::NAMES.iter().find(|n| n.0 == what).ok_or(format!("--pad: no button {what}"))?.1;
+                out.push((at, Do::Press(button, true)));
+                out.push((at + 5_000_000, Do::Press(button, false)));
+            }
+        }
+    }
+    out.sort_by_key(|e| e.0);
+    Ok(out)
 }
 
 /// The state of each captured draw as text: what changed in the registers

@@ -13,10 +13,12 @@ pub mod gpu;
 pub mod smc;
 pub mod hle;
 pub mod iic;
+pub mod pad;
 pub mod pci;
 pub mod sfcx;
 pub mod soc;
 pub mod usb;
+pub mod xsm3;
 
 use std::collections::VecDeque;
 
@@ -24,6 +26,10 @@ use xe_cpu::{Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
 
 pub use soc::{Soc, Watch, phys};
 pub use xe_state::State;
+
+/// Identifies save states. Change the last digits whenever what a state holds
+/// changes.
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0003;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -436,6 +442,9 @@ impl Machine {
         if let Some(n) = self.soc.gpu.next_display_event() {
             soonest = soonest.min(n);
         }
+        if let Some(n) = self.soc.usb.next_event() {
+            soonest = soonest.min(n);
+        }
         for t in 0..THREADS {
             let dec = self.cpus[t].sprs[spr::DEC as usize] as u32 as i32;
             if dec >= 0 && (self.cpus[t].running || self.wakes_on_dec(t)) {
@@ -453,6 +462,7 @@ impl Machine {
         }
         self.clock(ticks);
         self.soc.display_tick(ticks);
+        self.soc.usb_tick(ticks);
         self.gpu_acc += ticks;
         if self.gpu_acc >= GPU_POLL {
             self.gpu_acc = 0;
@@ -608,7 +618,7 @@ impl Machine {
             .filter(|&d| d >= 0)
             .map(|d| d as u64 + 1)
             .min();
-        let mut waits: Vec<u64> = [clock, gpu, display, dec].into_iter().flatten().collect();
+        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), dec].into_iter().flatten().collect();
         waits.sort();
         let mut gone = 0;
         for w in waits {
@@ -643,6 +653,7 @@ impl Machine {
 
     pub fn save_file(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+        STATE_FORMAT.save(&mut w)?;
         self.save(&mut w)?;
         std::io::Write::flush(&mut w)
     }
@@ -650,7 +661,13 @@ impl Machine {
     /// Resume from a saved state. On an error the machine is part old and
     /// part new, so it must not be run.
     pub fn load_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        self.load(&mut std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
+        let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let mut format = 0;
+        format.load(&mut r)?;
+        if format != STATE_FORMAT {
+            return Err(xe_state::bad("made by another version"));
+        }
+        self.load(&mut r)
     }
 
     /// The physical address of an instruction fetch on thread `t`.

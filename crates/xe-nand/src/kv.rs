@@ -23,11 +23,21 @@ pub fn encrypt(dec: &[u8], cpu_key: &[u8; 16]) -> Vec<u8> {
     decrypt(dec, cpu_key)
 }
 
+/// Where the keys that controllers authenticate with are kept: the pair all
+/// devices share, then the pair for wired controllers.
+pub const DEVICE_KEYS: [usize; 2] = [0x138, 0x148];
+pub const WIRED_CONTROLLER_KEYS: [usize; 2] = [0x198, 0x1A8];
+
 impl Keyvault {
     pub fn open(enc: &[u8], cpu_key: &[u8; 16], dvd_key: Option<&[u8; 16]>) -> Self {
         let data = decrypt(enc, cpu_key);
         let dvd_key_at = dvd_key.and_then(|k| data.windows(16).position(|w| w == k));
         Keyvault { data, dvd_key_at }
+    }
+
+    /// The 16 byte key at a fixed offset.
+    pub fn key(&self, at: usize) -> Option<[u8; 16]> {
+        self.data.get(at..at + 16)?.try_into().ok()
     }
 
     /// The console serial: the first run of 12 ASCII digits.

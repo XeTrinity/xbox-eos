@@ -113,6 +113,12 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     for &(a, v) in &cfg.stub_regs {
         soc.stub_regs.insert(a | 0x200_0000_0000, v);
     }
+    if let Some(Ok(kv)) = &n.keyvault {
+        use xe_nand::kv::{DEVICE_KEYS, WIRED_CONTROLLER_KEYS};
+        let pair = |at: [usize; 2]| Some([kv.key(at[0])?, kv.key(at[1])?]);
+        soc.usb.pad.security.keys =
+            pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
+    }
     let mut m = Machine::new(soc);
     m.trace_len = cfg.trace_len;
     let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
