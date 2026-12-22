@@ -62,3 +62,5 @@ impl Edram {
         }
     }
 }
+
+xe_state::state!(Edram { words });

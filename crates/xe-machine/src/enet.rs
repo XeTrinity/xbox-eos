@@ -59,6 +59,8 @@ impl Enet {
     }
 }
 
+xe_state::state!(Enet { mdio, phy });
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -122,8 +122,6 @@ pub struct Soc {
     /// For on-die blocks whose function is not known yet.
     pub latch_regions: Vec<(u64, u64, &'static str)>,
     pub latches: BTreeMap<u64, u64>,
-    /// Sparse memory regions: (base, size, name, 4 KB pages).
-    pub sparse: Vec<Sparse>,
     pub smc: crate::smc::Smc,
     pub iic: crate::iic::Iic,
     /// Everything written to the serial port.
@@ -135,35 +133,6 @@ pub struct Soc {
     pub enet: crate::enet::Enet,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
-}
-
-/// Memory that exists only where written (reads elsewhere return 0).
-pub struct Sparse {
-    pub base: u64,
-    pub size: u64,
-    pub name: &'static str,
-    pub pages: std::collections::HashMap<u64, Box<[u8; 4096]>>,
-}
-
-impl Sparse {
-    pub fn new(base: u64, size: u64, name: &'static str) -> Self {
-        Sparse { base, size, name, pages: Default::default() }
-    }
-    fn contains(&self, addr: u64, n: usize) -> bool {
-        addr >= self.base && addr + n as u64 <= self.base + self.size
-    }
-    fn read(&self, addr: u64, buf: &mut [u8]) {
-        for (i, b) in buf.iter_mut().enumerate() {
-            let a = addr + i as u64 - self.base;
-            *b = self.pages.get(&(a >> 12)).map_or(0, |p| p[(a & 0xFFF) as usize]);
-        }
-    }
-    fn write(&mut self, addr: u64, data: &[u8]) {
-        for (i, b) in data.iter().enumerate() {
-            let a = addr + i as u64 - self.base;
-            self.pages.entry(a >> 12).or_insert_with(|| Box::new([0; 4096]))[(a & 0xFFF) as usize] = *b;
-        }
-    }
 }
 
 impl Soc {
@@ -192,7 +161,6 @@ impl Soc {
                 (phys::SOC_PREFIX | phys::IO_LOW, phys::IO_SIZE, "I/O space"),
             ],
             latches: BTreeMap::new(),
-            sparse: Vec::new(),
             smc: Default::default(),
             iic: Default::default(),
             uart_out: Vec::new(),
@@ -276,11 +244,6 @@ impl Soc {
     /// Read without side effects (for traces and debuggers).
     pub fn peek_u32(&self, addr: u64) -> Option<u32> {
         let addr = unalias(addr);
-        if let Some(sp) = self.sparse.iter().find(|sp| sp.contains(addr, 4)) {
-            let mut b = [0u8; 4];
-            sp.read(addr, &mut b);
-            return Some(u32::from_be_bytes(b));
-        }
         if (phys::ROM..phys::ROM + phys::ROM_SIZE).contains(&addr) {
             let o = (addr - phys::ROM) as usize;
             return self.rom.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
@@ -589,10 +552,6 @@ impl Bus for Soc {
             buf.copy_from_slice(&self.sram[o..o + n]);
             return Ok(());
         }
-        if let Some(sp) = self.sparse.iter().find(|sp| sp.contains(addr, n)) {
-            sp.read(addr, buf);
-            return Ok(());
-        }
         if addr >= phys::ROM && addr + n as u64 <= phys::ROM + phys::ROM_SIZE {
             let o = (addr - phys::ROM) as usize;
             buf.copy_from_slice(&self.rom[o..o + n]);
@@ -634,10 +593,6 @@ impl Bus for Soc {
             self.sram[o..o + n].copy_from_slice(data);
             return Ok(());
         }
-        if let Some(sp) = self.sparse.iter_mut().find(|sp| sp.contains(addr, n)) {
-            sp.write(addr, data);
-            return Ok(());
-        }
         if addr == phys::POST && n == 8 {
             self.post.push(data[0]);
             return Ok(());
@@ -649,3 +604,7 @@ impl Bus for Soc {
         self.mmio(addr, &mut [], true, data)
     }
 }
+
+xe_state::state!(Soc {
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, nand_spare,
+} skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions });

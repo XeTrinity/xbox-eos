@@ -27,7 +27,7 @@ pub const IRQ: u64 = 3;
 const READY: u32 = 0x4;
 
 /// One exchanged message, for logs and the viewer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SmcMessage {
     pub to_smc: bool,
     pub bytes: [u8; 16],
@@ -62,6 +62,7 @@ pub fn command_name(id: u8) -> &'static str {
         0x8D => "set audio mute",
         0x95 => "set IR address",
         0x98 => "set DVD tray secure",
+        0x90 => "radio module",
         0x99 => "set ring LEDs",
         0x9A => "report boot/error code",
         _ => "unknown",
@@ -190,6 +191,10 @@ impl Smc {
             0x12 => self.reply(&[0x12, 0x41, 0x02, 0x03]),
             0x16 => self.reply(&[0x16, 0x0F]),
             0x17 => self.reply(&[0x17, 0x00]),
+            // The radio module's self test: event 0x44 carries the result
+            // (no fault bits). The kernel waits for it before it starts
+            // the first title.
+            0x90 => self.reply(&[0x83, 0x44, 0x00, 0x00]),
             0x82 => self.power_request = Some(msg),
             id if id & 0x80 != 0 => {} // settings: no reply
             id => self.reply(&[id]),
@@ -207,6 +212,9 @@ fn rtc_now() -> [u8; 8] {
         .unwrap_or(0);
     now.saturating_sub(EPOCH_2001_11_15 * 1000).to_le_bytes()
 }
+
+xe_state::state!(SmcMessage { to_smc, bytes });
+xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more });
 
 #[cfg(test)]
 mod tests {
@@ -262,6 +270,15 @@ mod tests {
         assert_eq!(recv(&mut s).unwrap()[0], 0x12);
         s.write32(INT_ACK, INT_REPLY);
         assert!(!s.irq_request && s.int_status == 0);
+    }
+
+    #[test]
+    fn the_radio_self_test_answers_with_an_event() {
+        let mut s = Smc::default();
+        let mut q = [0u8; 16];
+        q[..2].copy_from_slice(&[0x90, 0x81]);
+        send(&mut s, q);
+        assert_eq!(recv(&mut s).unwrap()[..4], [0x83, 0x44, 0, 0]);
     }
 
     #[test]

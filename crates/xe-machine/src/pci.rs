@@ -158,6 +158,17 @@ impl Pci {
     }
 }
 
+xe_state::state!(Function { cfg } skip { desc });
+
+impl xe_state::State for Pci {
+    fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        Function::save_slice(&self.funcs, w)
+    }
+    fn load(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
+        Function::load_slice(&mut self.funcs, r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

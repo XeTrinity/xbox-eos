@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 use xe_cpu::{Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
 
 pub use soc::{Soc, phys};
+pub use xe_state::State;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -734,3 +735,10 @@ pub fn post_name(code: u8) -> &'static str {
         _ => "",
     }
 }
+
+// Stages are skipped on purpose: the first hypervisor entry after a load is
+// noted again, which puts its hooks back.
+xe_state::state!(Machine {
+    cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
+    round_slices, skipped_ticks,
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, bp_thread });

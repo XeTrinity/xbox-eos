@@ -4175,6 +4175,9 @@ dependencies = [
 [[package]]
 name = "xe-cpu"
 version = "0.1.0"
+dependencies = [
+ "xe-state",
+]
 
 [[package]]
 name = "xe-crypto"
@@ -4186,6 +4189,9 @@ dependencies = [
 [[package]]
 name = "xe-gpu"
 version = "0.1.0"
+dependencies = [
+ "xe-state",
+]
 
 [[package]]
 name = "xe-machine"
@@ -4193,6 +4199,7 @@ version = "0.1.0"
 dependencies = [
  "xe-cpu",
  "xe-gpu",
+ "xe-state",
 ]
 
 [[package]]
@@ -4202,6 +4209,10 @@ dependencies = [
  "xe-cpu",
  "xe-crypto",
 ]
+
+[[package]]
+name = "xe-state"
+version = "0.1.0"
 
 [[package]]
 name = "xe-view"

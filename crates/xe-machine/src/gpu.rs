@@ -168,7 +168,7 @@ const ME_HALT: u32 = 0x1000_0000;
 const RAM_MASK: u32 = 0x1FFF_FFFF;
 
 /// Where the command processor is reading.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Frame {
     /// Base address (bytes) and size (dwords) of the buffer.
     base: u32,
@@ -214,6 +214,9 @@ pub struct Gpu {
     pub last_draws: VecDeque<Draw>,
     pub renderer: Renderer,
     link: Link,
+    /// Leave draws and resolves out: much faster, and nothing on screen
+    /// changes. For looking at what the CPUs do later on.
+    pub blind: bool,
     /// Records the state of every draw when set.
     pub capture: Option<Vec<DrawState>>,
     /// Interrupts to deliver: threads the command processor asked for, and
@@ -248,6 +251,7 @@ impl Default for Gpu {
             last_draws: VecDeque::new(),
             renderer: Renderer::default(),
             link: Link::default(),
+            blind: false,
             capture: None,
             cp_irq: 0,
             display_irq: false,
@@ -765,6 +769,9 @@ impl Gpu {
                     self.last_draws.pop_front();
                 }
                 self.last_draws.push_back(Draw { prim: init & 0x3F, count: init >> 16, indexed: (init >> 6) & 3 == 0 });
+                if self.blind {
+                    return true;
+                }
                 let indices = draw_indices(args, ram);
                 self.renderer.draw(&self.regs, &self.shaders, init & 0x3F, indices, ram);
             }
@@ -801,6 +808,12 @@ impl Gpu {
             .collect()
     }
 }
+
+xe_state::state!(Frame { base, size, pos, ring });
+xe_state::state!(Gpu {
+    regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
+    cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
+} skip { last_draws, blind, capture });
 
 #[cfg(test)]
 mod tests {

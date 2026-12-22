@@ -1029,3 +1029,5 @@ fn bounds(v: &[Screen; 3], clip: &[i32; 4]) -> Option<[i32; 4]> {
     ];
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
+
+xe_state::state!(Renderer { edram, hash } skip { shaders, notes });

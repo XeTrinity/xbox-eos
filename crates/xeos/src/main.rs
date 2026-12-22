@@ -18,7 +18,8 @@ USAGE:
                       [--steps N] [--break ADDR] [--trace N] [--lax]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
-                      [--frame FILE.png] [--draws FILE.txt]
+                      [--frame FILE.png] [--draws FILE.txt] [--blind FROM-TO]
+                      [--save FILE.state] [--load FILE.state]
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -237,7 +238,7 @@ fn disasm(o: &Opts, file: &str) -> Result<(), String> {
 }
 
 fn boot(o: &Opts) -> Result<(), String> {
-    use xe_machine::Stop;
+    use xe_machine::{State, Stop};
 
     let mut cfg = xe_boot::BootConfig {
         nand: match o.get("nand") {
@@ -274,11 +275,31 @@ fn boot(o: &Opts) -> Result<(), String> {
     }
     m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
 
+    if let Some(p) = o.get("load") {
+        let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
+        m.load(&mut std::io::BufReader::with_capacity(1 << 20, f)).map_err(|e| format!("{p}: {e}"))?;
+        println!("resumed {p} at instruction {}", m.icount);
+    }
+    let resumed_at = m.icount;
+
     let steps = o.num("steps", 10_000_000)?;
     let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
     let t0 = std::time::Instant::now();
     let stop = match o.get("log-pc").map(parse_num).transpose()? {
-        None => m.run(steps, &bps),
+        None => {
+            let mut stop = Stop::Limit;
+            if let Some(r) = o.get("blind") {
+                let (from, to) = r.split_once('-').ok_or("--blind wants FROM-TO (instruction counts)")?;
+                for (at, blind) in [(parse_num(from)?, false), (parse_num(to)?, true)] {
+                    m.soc.gpu.blind = blind;
+                    if matches!(stop, Stop::Limit) {
+                        stop = m.run(at.min(steps).saturating_sub(m.icount), &bps);
+                    }
+                }
+                m.soc.gpu.blind = false;
+            }
+            if matches!(stop, Stop::Limit) { m.run(steps.saturating_sub(m.icount), &bps) } else { stop }
+        }
         Some(at) => {
             // Stop at `at` repeatedly, print chosen registers, continue.
             let regs: Vec<usize> = o
@@ -320,7 +341,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     };
     let dt = t0.elapsed();
-    let ran = m.icount;
+    let ran = m.icount - resumed_at;
     println!(
         "ran {ran} instructions in {:.2?} ({:.1} MIPS)",
         dt,
@@ -500,6 +521,12 @@ fn boot(o: &Opts) -> Result<(), String> {
             }
             None => println!("no front buffer yet"),
         }
+    }
+    if let Some(p) = o.get("save") {
+        let f = std::fs::File::create(p).map_err(|e| format!("{p}: {e}"))?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+        m.save(&mut w).and_then(|_| std::io::Write::flush(&mut w)).map_err(|e| format!("{p}: {e}"))?;
+        println!("saved the machine to {p} at instruction {}", m.icount);
     }
     if let Some(p) = o.get("dump-sram") {
         std::fs::write(p, &m.soc.sram).map_err(|e| format!("{p}: {e}"))?;

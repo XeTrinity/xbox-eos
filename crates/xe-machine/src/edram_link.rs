@@ -55,3 +55,5 @@ impl Link {
         (word, port == Port::GpuIn && n == 5)
     }
 }
+
+xe_state::state!(Link { pos });

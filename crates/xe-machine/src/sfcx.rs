@@ -231,6 +231,8 @@ impl Sfcx {
     }
 }
 
+xe_state::state!(Sfcx { config, status, address, logical, physical, dphys, mphys, data, buf, log, commands, dma_bytes, irq_request });
+
 #[cfg(test)]
 mod tests {
     use super::*;

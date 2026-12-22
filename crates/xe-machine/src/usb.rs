@@ -207,3 +207,7 @@ impl Usb {
         }
     }
 }
+
+xe_state::state!(Ohci { regs, frame });
+xe_state::state!(Ehci { regs, frame });
+xe_state::state!(Usb { ohci, ehci });

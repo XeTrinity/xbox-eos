@@ -2,7 +2,7 @@
 
 use xe_cpu::asm::*;
 use xe_cpu::{Bus, irq, spr, tscr};
-use xe_machine::{CLOCK_IRQ, Machine, Soc, Stop, phys};
+use xe_machine::{CLOCK_IRQ, Machine, Soc, State, Stop, phys};
 
 const CODE: u64 = 0x1000;
 
@@ -97,4 +97,27 @@ fn a_decrementer_that_already_fired_wakes_a_sleeping_machine() {
     m.cpus[0].sprs[spr::DEC as usize] = 0xFFFF_FFF0;
     m.cpus[0].irq = irq::DECREMENTER;
     assert!(matches!(m.run(10, &[]), Stop::Limit));
+}
+
+#[test]
+fn a_restored_machine_runs_on_identically() {
+    // A counter in memory, stopped in the middle of its reservation.
+    let prog = [lwarx(4, 0, 3), addi(4, 4, 1), stwcx_(4, 0, 3), b(-12)];
+    let start = || {
+        let mut m = machine(&prog);
+        m.cpus[0].gpr[3] = 0x8000;
+        m
+    };
+    let mut a = start();
+    a.run(5002, &[]);
+    let mut file = Vec::new();
+    a.save(&mut file).unwrap();
+    let mut b = start();
+    b.load(&mut &file[..]).unwrap();
+    for m in [&mut a, &mut b] {
+        m.run(3000, &[]);
+    }
+    let seen = |m: &Machine| (m.icount, m.cpus[0].pc, m.cpus[0].tb, m.cpus[0].gpr, m.soc.peek_u32(0x8000));
+    assert_eq!(seen(&a), seen(&b));
+    assert!(seen(&a).4 > Some(1900));
 }

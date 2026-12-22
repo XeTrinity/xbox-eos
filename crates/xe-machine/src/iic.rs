@@ -197,6 +197,9 @@ impl Iic {
     }
 }
 
+xe_state::state!(IicThread { whoami, task_pri, spurious, pending, in_service });
+xe_state::state!(Iic { threads, dirty, raised, raised_count });
+
 #[cfg(test)]
 mod tests {
     use super::*;

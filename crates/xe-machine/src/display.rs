@@ -93,6 +93,8 @@ impl Display {
     }
 }
 
+xe_state::state!(Display { pos, status, line, frames });
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,3 +3,6 @@ name = "xe-gpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+xe-state = { path = "../xe-state" }

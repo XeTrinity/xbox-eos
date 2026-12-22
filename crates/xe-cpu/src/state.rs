@@ -1,5 +1,7 @@
 //! Architectural state of one Xenon hardware thread.
 
+use xe_state::state;
+
 /// MSR bits (64-bit register, PowerPC bit `n` is `1 << (63 - n)`).
 pub mod msr {
     pub const SF: u64 = 1 << 63; // 64-bit mode
@@ -190,7 +192,7 @@ pub struct Erat {
 
 /// One valid SLB slot: 256 MB effective segment `esid` (EA >> 28) maps
 /// to virtual segment `vsid`; `flags` keeps Ks/Kp/N/L/C/LP as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlbEntry {
     pub index: u32,
     pub esid: u64,
@@ -201,7 +203,7 @@ pub struct SlbEntry {
 /// One translation: `size` bytes at virtual `ea` map to real `pa`. With
 /// no SLB entry for a segment the virtual address is the effective
 /// address, which is how harness windows (and real-mode lookups) use it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TlbEntry {
     pub ea: u64,
     pub size: u64,
@@ -366,3 +368,12 @@ impl Thread {
         s
     }
 }
+
+state!(Xer { so, ov, ca, bc });
+state!(Erat { tag, pa });
+state!(SlbEntry { index, esid, vsid, flags });
+state!(TlbEntry { ea, size, pa, slot });
+state!(Thread {
+    gpr, fpr, vr, cr, lr, ctr, xer, fpscr, vscr, msr, pc, sprs, tb, reservation, icount, irq, tlb, tlb_way, slb, fetch_hrmor,
+    erat_i, erat_d, running, yield_hint, insn,
+} skip { event });
