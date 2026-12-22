@@ -1,15 +1,21 @@
 //! Xenos shader microcode: decoder and interpreter.
 //!
 //! A shader is a list of 48-bit control flow instructions (two per three
-//! dwords) followed by 96-bit ALU and fetch instructions. Four invocations
-//! run together (a pixel quad, or four vertices) so texture fetches can take
-//! derivatives; each lane has its own position in the control flow and the
-//! lanes that are furthest behind run first, which brings them back together
-//! after a branch.
+//! dwords) followed by 96-bit ALU and fetch instructions. Sixteen
+//! invocations run together: four pixel quads, so texture fetches can take
+//! derivatives, or sixteen vertices. Each lane has its own position in the
+//! control flow and the lanes that are furthest behind run first, which
+//! brings them back together after a branch.
 
-use crate::fetch::{TexFetch, Texture, VertexFetch};
+use std::sync::Arc;
 
-pub const LANES: usize = 4;
+use crate::fetch::{Image, TexFetch, VertexFetch};
+
+pub const LANES: usize = 16;
+/// Lanes of a pixel quad: left to right, then top to bottom.
+pub const QUAD: usize = 4;
+/// A bit per lane.
+pub type Mask = u16;
 /// One component across the lanes.
 pub type V = [f32; LANES];
 /// One vec4 register across the lanes.
@@ -265,16 +271,13 @@ impl Shader {
 pub struct Env<'a> {
     pub regs: &'a [u32],
     pub ram: &'a [u8],
-    /// Decoded texture fetch constants, by slot.
-    pub textures: &'a [Option<Texture>],
+    /// Textures by fetch constant slot.
+    pub textures: &'a [Option<Arc<Image>>],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Lane {
     pc: u16,
-    done: bool,
-    pred: bool,
-    a0: i32,
     depth: u8,
     calls: u8,
     /// Iteration number and aL of each open loop.
@@ -290,7 +293,11 @@ pub struct State {
     pub misc: Reg,
     pub depth: V,
     ps: V,
-    pub killed: u8,
+    pub killed: Mask,
+    /// Lanes still running, and their predicate bits.
+    live: Mask,
+    pred: Mask,
+    a0: [i32; LANES],
     lanes: [Lane; LANES],
     pub(crate) lod: V,
     pub(crate) grad: [Reg; 2],
@@ -306,6 +313,9 @@ impl Default for State {
             depth: [0.0; LANES],
             ps: [0.0; LANES],
             killed: 0,
+            live: 0,
+            pred: 0,
+            a0: [0; LANES],
             lanes: Default::default(),
             lod: [0.0; LANES],
             grad: [ZERO; 2],
@@ -322,16 +332,43 @@ fn flag(b: bool) -> f32 {
     if b { 1.0 } else { 0.0 }
 }
 
+/// `a` in the lanes of `mask`, `b` in the others.
+pub(crate) fn select(mask: Mask, a: V, b: V) -> V {
+    let mut out = [0.0; LANES];
+    for i in 0..LANES {
+        out[i] = if mask & 1 << i != 0 { a[i] } else { b[i] };
+    }
+    out
+}
+
+fn map(a: V, f: impl Fn(f32) -> f32) -> V {
+    let mut out = [0.0; LANES];
+    for i in 0..LANES {
+        out[i] = f(a[i]);
+    }
+    out
+}
+
 fn map2(a: V, b: V, f: impl Fn(f32, f32) -> f32) -> V {
-    std::array::from_fn(|i| f(a[i], b[i]))
+    let mut out = [0.0; LANES];
+    for i in 0..LANES {
+        out[i] = f(a[i], b[i]);
+    }
+    out
 }
 
 fn each(a: &Reg, b: &Reg, f: impl Fn(f32, f32) -> f32) -> Reg {
-    std::array::from_fn(|c| map2(a[c], b[c], &f))
+    [map2(a[0], b[0], &f), map2(a[1], b[1], &f), map2(a[2], b[2], &f), map2(a[3], b[3], &f)]
 }
 
 fn each3(a: &Reg, b: &Reg, d: &Reg, f: impl Fn(f32, f32, f32) -> f32) -> Reg {
-    std::array::from_fn(|c| std::array::from_fn(|i| f(a[c][i], b[c][i], d[c][i])))
+    let mut out = ZERO;
+    for c in 0..4 {
+        for i in 0..LANES {
+            out[c][i] = f(a[c][i], b[c][i], d[c][i]);
+        }
+    }
+    out
 }
 
 fn dot(a: &Reg, b: &Reg, n: usize) -> V {
@@ -342,6 +379,18 @@ fn dot(a: &Reg, b: &Reg, n: usize) -> V {
         }
     }
     s
+}
+
+/// The lanes for which `f` holds.
+fn lanes(f: impl Fn(usize) -> bool) -> Mask {
+    (0..LANES).fold(0, |m, i| m | (f(i) as Mask) << i)
+}
+
+/// What an instruction changes besides its result.
+struct Side {
+    pred: Option<Mask>,
+    a0: Option<[i32; LANES]>,
+    kill: Mask,
 }
 
 fn to_a0(v: f32) -> i32 {
@@ -360,27 +409,41 @@ fn flush_inf(v: f32) -> f32 {
 
 impl State {
     /// Reset everything but the registers and run to the end.
-    pub fn run(&mut self, sh: &Shader, env: &Env, live: u8) {
+    pub fn run(&mut self, sh: &Shader, env: &Env, live: Mask) {
         self.killed = 0;
+        self.live = live;
+        self.pred = 0;
+        self.a0 = [0; LANES];
         self.ps = [0.0; LANES];
         self.lod = [0.0; LANES];
-        for (i, l) in self.lanes.iter_mut().enumerate() {
-            *l = Lane { done: live >> i & 1 == 0, ..Default::default() };
-        }
+        self.lanes = Default::default();
         for _ in 0..100_000 {
-            let Some(pc) = self.lanes.iter().filter(|l| !l.done).map(|l| l.pc).min() else { return };
-            let mut mask = 0u8;
-            for (i, l) in self.lanes.iter().enumerate() {
-                mask |= ((!l.done && l.pc == pc) as u8) << i;
+            if self.live == 0 {
+                return;
             }
+            let mut pc = u16::MAX;
+            self.on_live(|l| pc = pc.min(l.pc));
+            let mut mask = 0;
+            for i in 0..LANES {
+                mask |= ((self.lanes[i].pc == pc) as Mask) << i;
+            }
+            mask &= self.live;
             match sh.cf.get(pc as usize) {
                 Some(cf) => self.control(*cf, sh, env, mask),
-                None => self.on(mask, |l| l.done = true),
+                None => self.live &= !mask,
             }
         }
     }
 
-    fn on(&mut self, mask: u8, mut f: impl FnMut(&mut Lane)) {
+    fn on_live(&self, mut f: impl FnMut(&Lane)) {
+        for (i, l) in self.lanes.iter().enumerate() {
+            if self.live >> i & 1 != 0 {
+                f(l);
+            }
+        }
+    }
+
+    fn on(&mut self, mask: Mask, mut f: impl FnMut(&mut Lane)) {
         for (i, l) in self.lanes.iter_mut().enumerate() {
             if mask >> i & 1 != 0 {
                 f(l);
@@ -389,7 +452,7 @@ impl State {
     }
 
     /// Lanes of `mask` for which the condition holds.
-    fn holds(&self, cond: Cond, env: &Env, mask: u8) -> u8 {
+    fn holds(&self, cond: Cond, env: &Env, mask: Mask) -> Mask {
         match cond {
             Cond::Always => mask,
             Cond::Bool(b, want) => {
@@ -400,11 +463,11 @@ impl State {
         }
     }
 
-    fn predicated(&self, want: bool) -> u8 {
-        self.lanes.iter().enumerate().map(|(i, l)| ((l.pred == want) as u8) << i).sum()
+    fn predicated(&self, want: bool) -> Mask {
+        if want { self.pred } else { !self.pred }
     }
 
-    fn control(&mut self, cf: Cf, sh: &Shader, env: &Env, mask: u8) {
+    fn control(&mut self, cf: Cf, sh: &Shader, env: &Env, mask: Mask) {
         self.on(mask, |l| l.pc += 1);
         match cf {
             Cf::Nop => {}
@@ -426,7 +489,7 @@ impl State {
                         }
                     }
                     if end {
-                        self.on(run, |l| l.done = true);
+                        self.live &= !run;
                     }
                 }
             }
@@ -446,19 +509,20 @@ impl State {
             Cf::LoopEnd { body, id, brk } => {
                 let c = env.regs[sreg::LOOP + id as usize];
                 let (count, step) = ((c & 0xFF) as u16, (c >> 16) as u8 as i8 as i32);
-                self.on(mask, |l| {
-                    if l.depth == 0 {
-                        return;
+                let leave = brk.map_or(0, |b| self.predicated(b));
+                for (i, l) in self.lanes.iter_mut().enumerate() {
+                    if mask >> i & 1 == 0 || l.depth == 0 {
+                        continue;
                     }
                     let top = &mut l.loops[l.depth as usize - 1];
                     top.0 += 1;
                     top.1 += step;
-                    if top.0 >= count || brk == Some(l.pred) {
+                    if top.0 >= count || leave >> i & 1 != 0 {
                         l.depth -= 1;
                     } else {
                         l.pc = body;
                     }
-                });
+                }
             }
             Cf::Call { to, cond } => {
                 let run = self.holds(cond, env, mask);
@@ -502,10 +566,15 @@ impl State {
         out
     }
 
-    pub(crate) fn set_temp(&mut self, index: u8, rel: bool, comp: usize, v: V, mask: u8) {
+    pub(crate) fn set_temp(&mut self, index: u8, rel: bool, comp: usize, v: V, mask: Mask) {
+        if !rel {
+            let dst = &mut self.r[index as usize & 63][comp];
+            *dst = if mask == Mask::MAX { v } else { select(mask, v, *dst) };
+            return;
+        }
         for i in 0..LANES {
             if mask >> i & 1 != 0 {
-                let off = if rel { Self::al(&self.lanes[i]) } else { 0 };
+                let off = Self::al(&self.lanes[i]);
                 self.r[(index as i32 + off) as usize & 63][comp][i] = v[i];
             }
         }
@@ -519,55 +588,65 @@ impl State {
             if s.rel == Rel::None {
                 std::array::from_fn(|c| [word(s.index as i32, c); LANES])
             } else {
-                let off = self.lanes.map(|l| s.index as i32 + if s.rel == Rel::A0 { l.a0 } else { Self::al(&l) });
-                std::array::from_fn(|c| off.map(|n| word(n, c)))
+                let off = if s.rel == Rel::A0 { self.a0 } else { self.lanes.each_ref().map(Self::al) };
+                std::array::from_fn(|c| off.map(|n| word(s.index as i32 + n, c)))
             }
         };
-        let mut v: Reg = s.swiz.map(|c| raw[c as usize]);
-        if s.abs {
-            v = v.map(|c| c.map(f32::abs));
-        }
-        if s.neg {
-            v = v.map(|c| c.map(|x| -x));
-        }
-        v
+        let v = |c: usize| {
+            let v = raw[s.swiz[c] as usize];
+            match (s.abs, s.neg) {
+                (false, false) => v,
+                (true, false) => map(v, f32::abs),
+                (false, true) => map(v, |x| -x),
+                (true, true) => map(v, |x| -x.abs()),
+            }
+        };
+        [v(0), v(1), v(2), v(3)]
     }
 
-    fn alu(&mut self, a: &Alu, kind: Kind, env: &Env, mask: u8) {
+    fn alu(&mut self, a: &Alu, kind: Kind, env: &Env, mask: Mask) {
         let mask = a.pred.map_or(mask, |p| mask & self.predicated(p));
         if mask == 0 {
             return;
         }
         let which = if kind == Kind::Vertex { sreg::SQ_VS_CONST } else { sreg::SQ_PS_CONST };
         let base = (env.regs[which] & 0x1FF) as usize;
-        let ops: [Reg; 3] = std::array::from_fn(|n| self.src(&a.src[n], base, env));
-        let mut pred = self.lanes.map(|l| l.pred);
-        let mut a0 = self.lanes.map(|l| l.a0);
-        let mut kill = [false; LANES];
-
-        let mut v = vector(a.vop, &ops, &mut pred, &mut a0, &mut kill);
-        if a.vclamp {
-            v = v.map(|c| c.map(|x| x.clamp(0.0, 1.0)));
+        let mut side = Side { pred: None, a0: None, kill: 0 };
+        let third = self.src(&a.src[2], base, env);
+        let mut v = ZERO;
+        if a.vmask != 0 || (20..=27).contains(&a.vop) || a.vop == 29 {
+            let ops = [self.src(&a.src[0], base, env), self.src(&a.src[1], base, env), third];
+            v = vector(a.vop, &ops, &mut side);
+            if a.vclamp {
+                v = v.map(|c| map(c, |x| x.clamp(0.0, 1.0)));
+            }
         }
-        let x = ops[2][3];
-        let y = if (42..=47).contains(&a.sop) {
-            // The constant's modifiers cover the register too.
-            let m = |v: f32| if a.src[2].abs { v.abs() } else { v };
-            self.r[a.sreg as usize & 63][a.sreg_comp as usize].map(|v| if a.src[2].neg { -m(v) } else { m(v) })
-        } else {
-            ops[2][0]
-        };
-        let mut s = scalar(a.sop, x, y, self.ps, &mut pred, &mut a0, &mut kill);
+        // The previous scalar result carries over unchanged.
+        let mut s = self.ps;
+        if a.sop != 50 {
+            let y = if (42..=47).contains(&a.sop) {
+                // The constant's modifiers cover the register too.
+                let m = |v: f32| if a.src[2].abs { v.abs() } else { v };
+                map(self.r[a.sreg as usize & 63][a.sreg_comp as usize], |v| if a.src[2].neg { -m(v) } else { m(v) })
+            } else {
+                third[0]
+            };
+            s = scalar(a.sop, third[3], y, self.ps, &mut side);
+        }
         if a.sclamp {
-            s = s.map(|x| x.clamp(0.0, 1.0));
+            s = map(s, |x| x.clamp(0.0, 1.0));
         }
 
-        for i in 0..LANES {
-            if mask >> i & 1 != 0 {
-                self.ps[i] = s[i];
-                self.lanes[i].pred = pred[i];
-                self.lanes[i].a0 = a0[i];
-                self.killed |= (kill[i] as u8) << i;
+        self.ps = select(mask, s, self.ps);
+        self.killed |= side.kill & mask;
+        if let Some(p) = side.pred {
+            self.pred = self.pred & !mask | p & mask;
+        }
+        if let Some(n) = side.a0 {
+            for i in 0..LANES {
+                if mask >> i & 1 != 0 {
+                    self.a0[i] = n[i];
+                }
             }
         }
         for c in 0..4 {
@@ -596,7 +675,7 @@ impl State {
         }
     }
 
-    fn set_export(&mut self, index: usize, comp: usize, v: V, mask: u8) {
+    fn set_export(&mut self, index: usize, comp: usize, v: V, mask: Mask) {
         let dst = match index {
             0..16 => &mut self.out[index][comp],
             export::POSITION => &mut self.position[comp],
@@ -604,30 +683,21 @@ impl State {
             export::DEPTH if comp == 0 => &mut self.depth,
             _ => return,
         };
-        for i in 0..LANES {
-            if mask >> i & 1 != 0 {
-                dst[i] = v[i];
-            }
-        }
+        *dst = select(mask, v, *dst);
     }
 }
 
-fn vector(op: u8, s: &[Reg; 3], pred: &mut [bool; LANES], a0: &mut [i32; LANES], kill: &mut [bool; LANES]) -> Reg {
+fn vector(op: u8, s: &[Reg; 3], side: &mut Side) -> Reg {
     let [a, b, d] = s;
     let max = |x: f32, y: f32| if x >= y { x } else { y };
     let mut push = |test: fn(f32) -> bool| {
-        let mut out = [0.0; LANES];
-        for i in 0..LANES {
-            pred[i] = a[3][i] == 0.0 && test(b[3][i]);
-            out[i] = if a[0][i] == 0.0 && test(b[0][i]) { 0.0 } else { a[0][i] + 1.0 };
-        }
-        [out; 4]
+        side.pred = Some(lanes(|i| a[3][i] == 0.0 && test(b[3][i])));
+        [std::array::from_fn(|i| if a[0][i] == 0.0 && test(b[0][i]) { 0.0 } else { a[0][i] + 1.0 }); 4]
     };
     let mut killer = |test: fn(f32, f32) -> bool| {
-        for i in 0..LANES {
-            kill[i] = (0..4).any(|c| test(a[c][i], b[c][i]));
-        }
-        [kill.map(flag); 4]
+        let kill = lanes(|i| (0..4).any(|c| test(a[c][i], b[c][i])));
+        side.kill |= kill;
+        [std::array::from_fn(|i| flag(kill >> i & 1 != 0)); 4]
     };
     match op {
         0 => each(a, b, |x, y| x + y),
@@ -638,9 +708,9 @@ fn vector(op: u8, s: &[Reg; 3], pred: &mut [bool; LANES], a0: &mut [i32; LANES],
         5 => each(a, b, |x, y| flag(x > y)),
         6 => each(a, b, |x, y| flag(x >= y)),
         7 => each(a, b, |x, y| flag(x != y)),
-        8 => a.map(|c| c.map(|x| x - x.floor())),
-        9 => a.map(|c| c.map(f32::trunc)),
-        10 => a.map(|c| c.map(f32::floor)),
+        8 => a.map(|c| map(c, |x| x - x.floor())),
+        9 => a.map(|c| map(c, f32::trunc)),
+        10 => a.map(|c| map(c, f32::floor)),
         11 => each3(a, b, d, |x, y, z| mul(x, y) + z),
         12 => each3(a, b, d, |x, y, z| if x == 0.0 { y } else { z }),
         13 => each3(a, b, d, |x, y, z| if x >= 0.0 { y } else { z }),
@@ -660,9 +730,7 @@ fn vector(op: u8, s: &[Reg; 3], pred: &mut [bool; LANES], a0: &mut [i32; LANES],
         27 => killer(|x, y| x != y),
         28 => [[1.0; LANES], map2(a[1], b[1], mul), a[2], b[3]],
         29 => {
-            for i in 0..LANES {
-                a0[i] = to_a0((a[3][i] + 0.5).floor());
-            }
+            side.a0 = Some(a[3].map(|x| to_a0((x + 0.5).floor())));
             each(a, b, max)
         }
         _ => ZERO,
@@ -690,73 +758,71 @@ fn cube(a: &Reg) -> Reg {
     out
 }
 
-fn scalar(op: u8, a: V, b: V, ps: V, pred: &mut [bool; LANES], a0: &mut [i32; LANES], kill: &mut [bool; LANES]) -> V {
+fn scalar(op: u8, a: V, b: V, p: V, side: &mut Side) -> V {
     let max = |x: f32, y: f32| if x >= y { x } else { y };
-    let mut out = [0.0; LANES];
-    for i in 0..LANES {
-        let (x, y, p) = (a[i], b[i], ps[i]);
-        let mut set = |ok: bool, other: f32| {
-            pred[i] = ok;
-            if ok { 0.0 } else { other }
-        };
-        let mut killer = |hit: bool| {
-            kill[i] |= hit;
-            flag(hit)
-        };
-        out[i] = match op {
-            0 | 44 | 45 => x + y,
-            1 => x + p,
-            2 | 42 | 43 => mul(x, y),
-            3 => mul(x, p),
-            4 => {
-                if p == -f32::MAX || !p.is_finite() || !y.is_finite() || y <= 0.0 { -f32::MAX } else { mul(x, p) }
-            }
-            5 => max(x, y),
-            6 => if x < y { x } else { y },
-            7 => flag(x == 0.0),
-            8 => flag(x > 0.0),
-            9 => flag(x >= 0.0),
-            10 => flag(x != 0.0),
-            11 => x - x.floor(),
-            12 => x.trunc(),
-            13 => x.floor(),
-            14 => x.exp2(),
-            15 => finite(x.log2()),
-            16 => x.log2(),
-            17 => finite(1.0 / x),
-            18 => flush_inf(1.0 / x),
-            19 => 1.0 / x,
-            20 => finite(1.0 / x.sqrt()),
-            21 => flush_inf(1.0 / x.sqrt()),
-            22 => 1.0 / x.sqrt(),
-            23 => {
-                a0[i] = to_a0((x + 0.5).floor());
-                max(x, y)
-            }
-            24 => {
-                a0[i] = to_a0(x.floor());
-                max(x, y)
-            }
-            25 | 46 | 47 => x - y,
-            26 => x - p,
-            27 => set(x == 0.0, 1.0),
-            28 => set(x != 0.0, 1.0),
-            29 => set(x > 0.0, 1.0),
-            30 => set(x >= 0.0, 1.0),
-            31 => set(x == 1.0, if x == 0.0 { 1.0 } else { x }),
-            32 => set(x - 1.0 <= 0.0, x - 1.0),
-            33 => set(false, f32::MAX),
-            34 => set(x == 0.0, x),
-            35 => killer(x == 0.0),
-            36 => killer(x > 0.0),
-            37 => killer(x >= 0.0),
-            38 => killer(x != 0.0),
-            39 => killer(x == 1.0),
-            40 => x.sqrt(),
-            48 => x.sin(),
-            49 => x.cos(),
-            _ => p,
-        };
+    // Predicate setters give 0 where they hold and `other` elsewhere.
+    let mut set = |ok: fn(f32) -> bool, other: fn(f32) -> f32| {
+        let pred = lanes(|i| ok(a[i]));
+        side.pred = Some(pred);
+        map(a, |x| if ok(x) { 0.0 } else { other(x) })
+    };
+    let mut killer = |hit: fn(f32) -> bool| {
+        side.kill |= lanes(|i| hit(a[i]));
+        map(a, |x| flag(hit(x)))
+    };
+    match op {
+        0 | 44 | 45 => map2(a, b, |x, y| x + y),
+        1 => map2(a, p, |x, p| x + p),
+        2 | 42 | 43 => map2(a, b, mul),
+        3 => map2(a, p, mul),
+        4 => std::array::from_fn(|i| {
+            let (y, p) = (b[i], p[i]);
+            if p == -f32::MAX || !p.is_finite() || !y.is_finite() || y <= 0.0 { -f32::MAX } else { mul(a[i], p) }
+        }),
+        5 => map2(a, b, max),
+        6 => map2(a, b, |x, y| if x < y { x } else { y }),
+        7 => map(a, |x| flag(x == 0.0)),
+        8 => map(a, |x| flag(x > 0.0)),
+        9 => map(a, |x| flag(x >= 0.0)),
+        10 => map(a, |x| flag(x != 0.0)),
+        11 => map(a, |x| x - x.floor()),
+        12 => map(a, f32::trunc),
+        13 => map(a, f32::floor),
+        14 => map(a, f32::exp2),
+        15 => map(a, |x| finite(x.log2())),
+        16 => map(a, f32::log2),
+        17 => map(a, |x| finite(1.0 / x)),
+        18 => map(a, |x| flush_inf(1.0 / x)),
+        19 => map(a, |x| 1.0 / x),
+        20 => map(a, |x| finite(1.0 / x.sqrt())),
+        21 => map(a, |x| flush_inf(1.0 / x.sqrt())),
+        22 => map(a, |x| 1.0 / x.sqrt()),
+        23 => {
+            side.a0 = Some(a.map(|x| to_a0((x + 0.5).floor())));
+            map2(a, b, max)
+        }
+        24 => {
+            side.a0 = Some(a.map(|x| to_a0(x.floor())));
+            map2(a, b, max)
+        }
+        25 | 46 | 47 => map2(a, b, |x, y| x - y),
+        26 => map2(a, p, |x, p| x - p),
+        27 => set(|x| x == 0.0, |_| 1.0),
+        28 => set(|x| x != 0.0, |_| 1.0),
+        29 => set(|x| x > 0.0, |_| 1.0),
+        30 => set(|x| x >= 0.0, |_| 1.0),
+        31 => set(|x| x == 1.0, |x| if x == 0.0 { 1.0 } else { x }),
+        32 => set(|x| x - 1.0 <= 0.0, |x| x - 1.0),
+        33 => set(|_| false, |_| f32::MAX),
+        34 => set(|x| x == 0.0, |x| x),
+        35 => killer(|x| x == 0.0),
+        36 => killer(|x| x > 0.0),
+        37 => killer(|x| x >= 0.0),
+        38 => killer(|x| x != 0.0),
+        39 => killer(|x| x == 1.0),
+        40 => map(a, f32::sqrt),
+        48 => map(a, f32::sin),
+        49 => map(a, f32::cos),
+        _ => p,
     }
-    out
 }

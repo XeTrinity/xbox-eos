@@ -1,8 +1,10 @@
 //! Vertex and texture fetches: instruction decoding, fetch constants,
 //! memory layouts and sampling.
 
+use std::sync::OnceLock;
+
 use crate::format::{self, Endian, half};
-use crate::shader::{Env, LANES, Reg, State, V};
+use crate::shader::{Env, LANES, Mask, QUAD, Reg, State, V};
 
 const FETCH: usize = 0x4800;
 
@@ -116,7 +118,7 @@ impl VertexFetch {
 
 /// Write a fetch result through its destination swizzle (0-3 a component,
 /// 4 zero, 5 one, 7 leaves the register alone).
-fn write_back(s: &mut State, dst: u8, rel: bool, swiz: u32, v: &Reg, mask: u8) {
+fn write_back(s: &mut State, dst: u8, rel: bool, swiz: u32, v: &Reg, mask: Mask) {
     for c in 0..4 {
         let value = match swiz >> (3 * c) & 7 {
             n @ 0..=3 => v[n as usize],
@@ -129,7 +131,7 @@ fn write_back(s: &mut State, dst: u8, rel: bool, swiz: u32, v: &Reg, mask: u8) {
 }
 
 impl State {
-    pub(crate) fn vertex_fetch(&mut self, v: &VertexFetch, env: &Env, mask: u8) {
+    pub(crate) fn vertex_fetch(&mut self, v: &VertexFetch, env: &Env, mask: Mask) {
         let k = FETCH + v.constant as usize * 2;
         let (base, endian) = (env.regs[k] & !3, Endian::new(env.regs[k + 1] & 3));
         let index = self.temp(v.src, v.src_rel)[v.src_comp as usize];
@@ -146,7 +148,7 @@ impl State {
         write_back(self, v.dst, v.dst_rel, v.dst_swiz, &out, mask);
     }
 
-    pub(crate) fn texture_fetch(&mut self, t: &TexFetch, env: &Env, mask: u8) {
+    pub(crate) fn texture_fetch(&mut self, t: &TexFetch, env: &Env, mask: Mask) {
         let src = self.temp(t.src, t.src_rel);
         let coord: [V; 3] = t.src_swiz.map(|c| src[c as usize]);
         match t.op {
@@ -164,7 +166,8 @@ impl State {
             }
             _ => {}
         }
-        let Some(tex) = env.textures.get(t.slot as usize).and_then(|t| t.as_ref()) else { return };
+        let Some(image) = env.textures.get(t.slot as usize).and_then(|t| t.as_ref()) else { return };
+        let tex = &image.texture;
         let out = match t.op {
             TexOp::Sample => {
                 let grad = t.register_gradients.then_some(&self.grad);
@@ -175,7 +178,7 @@ impl State {
                         continue;
                     }
                     let extra = if t.register_lod { self.lod[i] } else { 0.0 };
-                    let r = tex.sample(env.ram, t, [coord[0][i], coord[1][i], coord[2][i]], lod[i] + extra + t.lod_bias);
+                    let r = image.sample(env.ram, t, [coord[0][i], coord[1][i], coord[2][i]], lod[i] + extra + t.lod_bias);
                     for c in 0..4 {
                         out[c][i] = r[c];
                     }
@@ -184,9 +187,12 @@ impl State {
             }
             TexOp::Lod => [tex.lod(t, &coord, None); 4],
             TexOp::Gradients => {
-                let d = |v: V, a: usize, b: usize| v[b] - v[a];
-                let all = |x: f32| [x; LANES];
-                [all(d(coord[0], 0, 1)), all(d(coord[0], 0, 2)), all(d(coord[1], 0, 1)), all(d(coord[1], 0, 2))]
+                [(0, 1), (0, 2), (1, 1), (1, 2)].map(|(c, to)| {
+                    std::array::from_fn(|i| {
+                        let first = i & !(QUAD - 1);
+                        coord[c][first + to] - coord[c][first]
+                    })
+                })
             }
             TexOp::Weights => {
                 let size = tex.size.map(|n| n as f32);
@@ -303,6 +309,9 @@ pub fn tiled_3d(x: u32, y: u32, z: u32, pitch: u32, height: u32, log2: u32) -> u
     out + (at & 63)
 }
 
+/// Base address, pitch and height in blocks, position in a packed tail.
+type Place = (u32, u32, u32, (u32, u32));
+
 /// A decoded texture fetch constant.
 #[derive(Debug, Clone)]
 pub struct Texture {
@@ -389,7 +398,10 @@ impl Texture {
                 let scale = if t.unnormalized { 1.0 } else { self.size[c] as f32 };
                 let (h, v) = match grad {
                     Some(g) => (g[0][c][i], g[1][c][i]),
-                    None => (coord[c][1] - coord[c][0], coord[c][2] - coord[c][0]),
+                    None => {
+                        let first = i & !(QUAD - 1);
+                        (coord[c][first + 1] - coord[c][first], coord[c][first + 2] - coord[c][first])
+                    }
                 };
                 len[0] += (h * scale).powi(2);
                 len[1] += (v * scale).powi(2);
@@ -401,7 +413,7 @@ impl Texture {
 
     /// Where a level's texels are: base address, pitch and height in
     /// blocks, and the position inside a packed mip tail.
-    fn level(&self, level: u32) -> (u32, u32, u32, (u32, u32)) {
+    fn level(&self, level: u32) -> Place {
         let b = &self.block;
         let slices = if self.dimension == 3 { 6 } else { self.size[2] };
         let blocks = |l: u32| {
@@ -447,7 +459,7 @@ impl Texture {
         if wide == (n < 3) { (0, off) } else { (off, 0) }
     }
 
-    fn texel(&self, ram: &[u8], place: &(u32, u32, u32, (u32, u32)), x: u32, y: u32, z: u32) -> [f32; 4] {
+    fn texel(&self, ram: &[u8], place: &Place, x: u32, y: u32, z: u32) -> [f32; 4] {
         let (base, pitch, height, tail) = *place;
         let b = &self.block;
         let (x, y) = (x + tail.0, y + tail.1);
@@ -495,59 +507,6 @@ impl Texture {
         Some(v as u32)
     }
 
-    fn sample_level(&self, ram: &[u8], t: &TexFetch, coord: [f32; 3], level: u32, linear: bool) -> [f32; 4] {
-        let ext = self.extent(level);
-        let place = self.level(level);
-        let shrink = if t.unnormalized { 1.0 / (1u32 << level) as f32 } else { 1.0 };
-        let planes = match self.dimension {
-            0 => 1,
-            2 => 3,
-            _ => 2,
-        };
-        let mut lo = [0i32; 3];
-        let mut frac = [0f32; 3];
-        for c in 0..planes {
-            let mut v = coord[c];
-            if self.dimension == 3 {
-                // Cube coordinates arrive in 1..2.
-                v -= 1.0;
-            }
-            let v = if t.unnormalized { v * shrink } else { v * ext[c] as f32 } + t.offset[c];
-            let v = if linear { v - 0.5 } else { v };
-            let f = v.floor();
-            lo[c] = f as i32;
-            frac[c] = if linear { v - f } else { 0.0 };
-        }
-        if planes == 2 {
-            let z = if t.unnormalized || self.dimension == 3 { coord[2] } else { coord[2] * ext[2] as f32 };
-            let last = if self.dimension == 3 { 5 } else { ext[2] as i32 - 1 };
-            lo[2] = if self.dimension == 1 && ext[2] == 1 { 0 } else { (z + 0.5).floor() as i32 }.clamp(0, last);
-        }
-        let mut out = [0.0; 4];
-        for n in 0..1usize << planes {
-            let mut weight = 1.0;
-            let mut at = [0u32, 0, lo[2] as u32];
-            let mut inside = true;
-            for c in 0..planes {
-                let far = n >> c & 1;
-                weight *= if far == 1 { frac[c] } else { 1.0 - frac[c] };
-                let mode = if self.dimension == 3 { 2 } else { self.clamp[c] };
-                match Self::wrap(mode, lo[c].saturating_add(far as i32), ext[c] as i32) {
-                    Some(v) => at[c] = v,
-                    None => inside = false,
-                }
-            }
-            if weight == 0.0 {
-                continue;
-            }
-            let v = if inside { self.convert(self.texel(ram, &place, at[0], at[1], at[2])) } else { self.border };
-            for c in 0..4 {
-                out[c] += v[c] * weight;
-            }
-        }
-        out
-    }
-
     /// Apply the per-component sign modes to a decoded texel.
     fn convert(&self, v: [f32; 4]) -> [f32; 4] {
         if self.signs == [0; 4] && !self.integer {
@@ -586,16 +545,159 @@ impl Texture {
         })
     }
 
+    /// Mip levels a sampler can reach.
+    fn levels(&self) -> u32 {
+        if self.mip_range.1 == 0 || self.mips == 0 { 1 } else { self.size[0].max(self.size[1]).ilog2().min(self.mip_range.1) + 1 }
+    }
+
+    /// Bytes from a level's base address to its end.
+    fn span(&self, place: &Place) -> usize {
+        let (_, pitch, height, _) = *place;
+        let (row, slices) = match (self.tiled, self.dimension) {
+            (_, 3) => (pitch * self.block.bytes, 6),
+            (true, 2) => (pitch * self.block.bytes, self.size[2].next_multiple_of(4)),
+            _ => (pitch * self.block.bytes, self.size[2]),
+        };
+        let row = if self.tiled { row } else { row.next_multiple_of(256) };
+        (row as usize * height as usize).next_multiple_of(4096) * slices as usize
+    }
+}
+
+const TILE: u32 = 32;
+type Tile = [[f32; 4]; (TILE * TILE) as usize];
+
+/// One mip level, decoded in 32x32 tiles as they are first sampled.
+struct Level {
+    place: Place,
+    size: [u32; 3],
+    /// Tiles across and down.
+    across: u32,
+    down: u32,
+    tiles: Box<[OnceLock<Box<Tile>>]>,
+}
+
+/// A texture with the texels decoded so far. Only good while the memory
+/// behind it stays the same.
+pub struct Image {
+    pub texture: Texture,
+    levels: Vec<Level>,
+}
+
+impl Image {
+    pub fn new(texture: Texture) -> Image {
+        let levels = (0..texture.levels())
+            .map(|n| {
+                let size = texture.extent(n);
+                let (across, down) = (size[0].div_ceil(TILE), size[1].div_ceil(TILE));
+                let slices = if texture.dimension == 3 { 6 } else { size[2] };
+                let tiles = (0..across * down * slices).map(|_| OnceLock::new()).collect();
+                Level { place: texture.level(n), size, across, down, tiles }
+            })
+            .collect();
+        Image { texture, levels }
+    }
+
+    pub fn texels(&self) -> usize {
+        self.levels.iter().map(|l| l.tiles.len() * (TILE * TILE) as usize).sum()
+    }
+
+    /// Hash of the memory the texture is made of.
+    pub fn source(&self, ram: &[u8]) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = [1u64, 2, 3, 4];
+        for l in &self.levels {
+            let at = (l.place.0 & 0x1FFF_FFFF) as usize;
+            let end = (at + self.texture.span(&l.place)).min(ram.len());
+            for block in ram.get(at..end).unwrap_or(&[]).as_chunks::<32>().0 {
+                for (h, w) in h.iter_mut().zip(block.as_chunks::<8>().0) {
+                    *h = (*h ^ u64::from_ne_bytes(*w)).wrapping_mul(K).rotate_left(29);
+                }
+            }
+        }
+        h.iter().fold(0, |a, &b| (a ^ b).wrapping_mul(K).rotate_left(31))
+    }
+
+    fn texel(&self, ram: &[u8], l: &Level, x: u32, y: u32, z: u32) -> [f32; 4] {
+        let tile = &l.tiles[((z * l.down + y / TILE) * l.across + x / TILE) as usize];
+        let tile = tile.get_or_init(|| {
+            let (x0, y0) = (x & !(TILE - 1), y & !(TILE - 1));
+            let mut t: Box<Tile> = Box::new([[0.0; 4]; (TILE * TILE) as usize]);
+            for (n, t) in t.iter_mut().enumerate() {
+                let (x, y) = (x0 + n as u32 % TILE, y0 + n as u32 / TILE);
+                if x < l.size[0] && y < l.size[1] {
+                    *t = self.texture.convert(self.texture.texel(ram, &l.place, x, y, z));
+                }
+            }
+            t
+        });
+        tile[(y % TILE * TILE + x % TILE) as usize]
+    }
+
+    fn sample_level(&self, ram: &[u8], t: &TexFetch, coord: [f32; 3], level: u32, linear: bool) -> [f32; 4] {
+        let tex = &self.texture;
+        let l = &self.levels[level as usize];
+        let ext = l.size;
+        let shrink = if t.unnormalized { 1.0 / (1u32 << level) as f32 } else { 1.0 };
+        let planes = match tex.dimension {
+            0 => 1,
+            2 => 3,
+            _ => 2,
+        };
+        // The nearer and farther texel on each axis, and their weights.
+        let mut at = [[Some(0u32); 2]; 3];
+        let mut weight = [[1.0f32, 0.0]; 3];
+        for c in 0..planes {
+            let mut v = coord[c];
+            if tex.dimension == 3 {
+                // Cube coordinates arrive in 1..2.
+                v -= 1.0;
+            }
+            let v = if t.unnormalized { v * shrink } else { v * ext[c] as f32 } + t.offset[c];
+            let v = if linear { v - 0.5 } else { v };
+            let f = v.floor();
+            let mode = if tex.dimension == 3 { 2 } else { tex.clamp[c] };
+            let n = ext[c] as i32;
+            at[c][0] = Texture::wrap(mode, f as i32, n);
+            if linear {
+                at[c][1] = Texture::wrap(mode, (f as i32).saturating_add(1), n);
+                weight[c] = [1.0 - (v - f), v - f];
+            }
+        }
+        if planes == 2 {
+            let z = if t.unnormalized || tex.dimension == 3 { coord[2] } else { coord[2] * ext[2] as f32 };
+            let last = if tex.dimension == 3 { 5 } else { ext[2] as i32 - 1 };
+            let z = if tex.dimension == 1 && ext[2] == 1 { 0 } else { (z + 0.5).floor() as i32 }.clamp(0, last);
+            at[2][0] = Some(z as u32);
+        }
+        let mut out = [0.0; 4];
+        for n in 0..1usize << planes {
+            let far = [n & 1, n >> 1 & 1, n >> 2];
+            let w = weight[0][far[0]] * weight[1][far[1]] * weight[2][far[2]];
+            if w == 0.0 {
+                continue;
+            }
+            let v = match (at[0][far[0]], at[1][far[1]], at[2][far[2]]) {
+                (Some(x), Some(y), Some(z)) => self.texel(ram, l, x, y, z),
+                _ => tex.border,
+            };
+            for c in 0..4 {
+                out[c] += v[c] * w;
+            }
+        }
+        out
+    }
+
     fn sample(&self, ram: &[u8], t: &TexFetch, coord: [f32; 3], lod: f32) -> [f32; 4] {
+        let tex = &self.texture;
         let pick = |a: u8, b: u8| if a == 3 { b } else { a };
-        let lod = lod + self.lod_bias;
-        let filter = if lod > 0.0 { pick(t.min, self.min) } else { pick(t.mag, self.mag) };
-        let mip = pick(t.mip, self.mip);
-        let texel = if mip == 2 || self.mip_range.1 == 0 || self.mips == 0 {
+        let lod = lod + tex.lod_bias;
+        let filter = if lod > 0.0 { pick(t.min, tex.min) } else { pick(t.mag, tex.mag) };
+        let mip = pick(t.mip, tex.mip);
+        let last = self.levels.len() as u32 - 1;
+        let texel = if mip == 2 || last == 0 {
             self.sample_level(ram, t, coord, 0, filter == 1)
         } else {
-            let last = self.size[0].max(self.size[1]).ilog2().min(self.mip_range.1);
-            let lod = lod.clamp(self.mip_range.0.min(last) as f32, last as f32);
+            let lod = lod.clamp(tex.mip_range.0.min(last) as f32, last as f32);
             if mip == 0 {
                 self.sample_level(ram, t, coord, (lod + 0.5) as u32, filter == 1)
             } else {
@@ -609,22 +711,10 @@ impl Texture {
                 }
             }
         };
-        std::array::from_fn(|c| match self.swizzle >> (3 * c) & 7 {
-            n @ 0..=3 => texel[n as usize] * self.scale,
+        std::array::from_fn(|c| match tex.swizzle >> (3 * c) & 7 {
+            n @ 0..=3 => texel[n as usize] * tex.scale,
             5 => 1.0,
             _ => 0.0,
         })
-    }
-
-    /// The whole base level as RGBA, for tests and debugging.
-    pub fn read_all(&self, ram: &[u8]) -> Vec<[f32; 4]> {
-        let place = self.level(0);
-        let mut out = Vec::new();
-        for y in 0..self.size[1] {
-            for x in 0..self.size[0] {
-                out.push(self.texel(ram, &place, x, y, 0));
-            }
-        }
-        out
     }
 }

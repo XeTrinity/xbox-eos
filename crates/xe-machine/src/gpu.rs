@@ -536,6 +536,8 @@ impl Gpu {
         }
         self.stack[0].base = self.regs[reg::CP_RB_BASE as usize];
         self.stalled = false;
+        // The CPUs may have written anything since the last run.
+        self.renderer.memory_changed();
         let mut budget = 1_000_000u32;
         loop {
             budget -= 1;
@@ -660,6 +662,9 @@ impl Gpu {
 
     fn type3(&mut self, opc: u8, d: &[u32], ram: &mut [u8]) -> bool {
         let at = |i: usize| d.get(i).copied().unwrap_or(0);
+        if matches!(opc, op::MEM_WRITE | op::REG_TO_MEM | op::COND_WRITE | op::EVENT_WRITE_SHD | op::EVENT_WRITE_EXT) {
+            self.renderer.memory_changed();
+        }
         match opc {
             op::ME_INIT | op::NOP | op::INVALIDATE_STATE | op::WAIT_FOR_IDLE | op::CONTEXT_UPDATE
             | op::WAIT_UNTIL_READ | op::WAIT_IB_PFD_COMPLETE | op::SET_SHADER_BASES | op::VIZ_QUERY | op::SET_STATE => {}

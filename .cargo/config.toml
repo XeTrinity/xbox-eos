@@ -1,0 +1,4 @@
+# AVX2, BMI and FMA (any x86-64 CPU since about 2015): the renderer works on
+# sixteen pixels at a time and the CPU needs real fused multiply-adds.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

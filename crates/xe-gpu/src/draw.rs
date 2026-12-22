@@ -2,11 +2,14 @@
 //! and resolves from embedded DRAM to memory.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use rayon::prelude::*;
 
 use crate::edram::{Edram, Surface};
-use crate::fetch::{Texture, tiled_2d, tiled_3d};
+use crate::fetch::{Image, Texture, tiled_2d, tiled_3d};
 use crate::format::{self, Endian, target};
-use crate::shader::{Env, Kind, LANES, Shader, State, export};
+use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, V, export};
 
 mod reg {
     pub const SCREEN_SCISSOR_TL: usize = 0x200E;
@@ -101,20 +104,86 @@ struct Triangle {
     sprite: bool,
 }
 
-#[derive(Default)]
+/// A texture kept from one draw to the next.
+struct Cached {
+    image: Arc<Image>,
+    source: u64,
+    /// The epoch in which `source` was last known to be right.
+    epoch: u64,
+}
+
+/// Most texels to keep decoded, at 16 bytes each.
+const CACHE: usize = 32 << 20;
+
 pub struct Renderer {
     pub edram: Edram,
-    shaders: HashMap<(bool, Vec<u32>), std::sync::Arc<Shader>>,
+    shaders: HashMap<(bool, Vec<u32>), Arc<Shader>>,
+    /// Textures by fetch constant.
+    images: HashMap<[u32; 6], Cached>,
+    /// Counts the times memory may have changed under the textures.
+    epoch: u64,
+    pool: rayon::ThreadPool,
     /// Hash of every pixel resolves read since it was last cleared.
     pub hash: u64,
     /// Things games asked for that are not implemented, each once.
     pub notes: Vec<String>,
 }
 
+impl Default for Renderer {
+    fn default() -> Self {
+        // One thread per core and some left over: shading gains little from
+        // the second hardware thread of a core.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).max(1);
+        Renderer {
+            edram: Edram::default(),
+            shaders: HashMap::new(),
+            images: HashMap::new(),
+            epoch: 0,
+            pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("render threads"),
+            hash: 0,
+            notes: Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Renderer({} shaders)", self.shaders.len())
     }
+}
+
+/// A triangle's edge functions, in 1/256 pixels.
+struct Shape<'a> {
+    t: &'a Triangle,
+    edges: [(i64, i64, i64); 3],
+    inv: f64,
+    /// Sample positions relative to the pixel centre.
+    offsets: [(i64, i64); 4],
+}
+
+impl Shape<'_> {
+    /// Barycentric weights at each pixel centre plus an offset.
+    fn weights(&self, x: &[i32; LANES], y: &[i32; LANES], off: (i64, i64)) -> [[f64; LANES]; 3] {
+        let mut out = [[0.0; LANES]; 3];
+        for (out, e) in out.iter_mut().zip(&self.edges) {
+            let (a, b, c) = (e.0 as f64, e.1 as f64, e.2 as f64);
+            for i in 0..LANES {
+                let (x, y) = (x[i] as f64 * 256.0 + off.0 as f64, y[i] as f64 * 256.0 + off.1 as f64);
+                out[i] = (a * x + b * y + c) * self.inv;
+            }
+        }
+        out
+    }
+}
+
+/// Quads of one triangle waiting to be shaded together.
+#[derive(Default)]
+struct Batch {
+    len: usize,
+    x: [i32; LANES],
+    y: [i32; LANES],
+    /// Samples covered, a bit each.
+    cover: [u8; LANES],
 }
 
 /// Rendering state decoded from the register file for one draw.
@@ -167,17 +236,50 @@ impl Renderer {
         }
     }
 
-    fn shader(&mut self, kind: Kind, words: &[u32]) -> std::sync::Arc<Shader> {
+    fn shader(&mut self, kind: Kind, words: &[u32]) -> Arc<Shader> {
         let key = (kind == Kind::Vertex, words.to_vec());
         if let Some(s) = self.shaders.get(&key) {
             return s.clone();
         }
-        let s = std::sync::Arc::new(Shader::new(kind, words));
+        let s = Arc::new(Shader::new(kind, words));
         for u in &s.unsupported {
             self.note(format!("shader: {u}"));
         }
         self.shaders.insert(key, s.clone());
         s
+    }
+
+    /// Memory may have been written since the last draw.
+    pub fn memory_changed(&mut self) {
+        self.epoch += 1;
+    }
+
+    fn image(&mut self, constant: &[u32], ram: &[u8]) -> Option<Arc<Image>> {
+        let key: [u32; 6] = constant.try_into().unwrap();
+        if let Some(c) = self.images.get_mut(&key) {
+            if c.epoch == self.epoch {
+                return Some(c.image.clone());
+            }
+            c.epoch = self.epoch;
+            let source = c.image.source(ram);
+            if c.source != source {
+                c.source = source;
+                c.image = Arc::new(Image::new(c.image.texture.clone()));
+            }
+            return Some(c.image.clone());
+        }
+        let image = Arc::new(Image::new(Texture::new(constant)?));
+        let mut room = CACHE.saturating_sub(image.texels());
+        let mut old: Vec<_> = self.images.iter().map(|(k, c)| (c.epoch, *k, c.image.texels())).collect();
+        old.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
+        for (_, k, texels) in old {
+            if texels > room {
+                self.images.remove(&k);
+            }
+            room = room.saturating_sub(texels);
+        }
+        self.images.insert(key, Cached { image: image.clone(), source: image.source(ram), epoch: self.epoch });
+        Some(image)
     }
 
     /// Carry out one draw. `code` holds the vertex and pixel microcode.
@@ -188,20 +290,12 @@ impl Renderer {
         }
         let vs = self.shader(Kind::Vertex, &code[0]);
         let ps = self.shader(Kind::Pixel, &code[1]);
-        let textures = |used: Vec<u8>| -> Vec<Option<Texture>> {
-            let mut t: Vec<Option<Texture>> = vec![None; 32];
-            for n in used {
-                let at = reg::FETCH + 6 * n as usize;
-                t[n as usize] = Texture::new(&regs[at..at + 6]);
-            }
-            t
-        };
         let color_only = mode == 4;
         let wants_pixels = mode == 6 || self.writes(regs, color_only);
         if !wants_pixels {
             return;
         }
-        let vtex = textures(vs.textures().collect());
+        let vtex = self.textures(regs, &vs, ram);
         let list = match indices {
             Indices::Auto(n) => (0..n).collect(),
             Indices::List(l) => l,
@@ -221,7 +315,7 @@ impl Renderer {
             self.note(format!("primitive type {prim}"));
             return;
         };
-        let ptex = textures(ps.textures().collect());
+        let ptex = self.textures(regs, &ps, ram);
         let scissor = scissor(regs);
         let msaa = msaa(regs);
         let mut s = Setup {
@@ -249,6 +343,15 @@ impl Renderer {
         self.raster(&s, &tris);
     }
 
+    fn textures(&mut self, regs: &[u32], shader: &Shader, ram: &[u8]) -> Vec<Option<Arc<Image>>> {
+        let mut out = vec![None; 32];
+        for n in shader.textures() {
+            let at = reg::FETCH + 6 * n as usize;
+            out[n as usize] = self.image(&regs[at..at + 6], ram);
+        }
+        out
+    }
+
     /// Can this draw change anything in embedded DRAM?
     fn writes(&self, regs: &[u32], color: bool) -> bool {
         color && regs[reg::COLOR_MASK] & 0xFFFF != 0 || regs[reg::DEPTHCONTROL] & 3 != 0
@@ -266,34 +369,24 @@ impl Renderer {
         if top >= bottom {
             return;
         }
-        let band = |lo: i32, hi: i32| {
-            let mut state = Box::new(State::default());
+        let band = |state: &mut Box<State>, lo: i32, hi: i32| {
             for t in tris {
-                self.triangle(s, t, lo, hi, &mut state);
+                self.triangle(s, t, lo, hi, state);
             }
         };
         // Rows of 16 samples never share an EDRAM tile, so bands that are
         // multiples of that can run at the same time.
-        let rows = (bottom - (top & !15) + 15) / 16;
-        let threads = if area < 20_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 16) as i32 };
-        if threads == 1 || rows == 1 {
-            band(top, bottom);
+        let first = top & !15;
+        let rows = (bottom - first + 15) / 16;
+        if area < 4096 || rows == 1 {
+            band(&mut Default::default(), top, bottom);
             return;
         }
-        let next = std::sync::atomic::AtomicI32::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..threads.min(rows) {
-                scope.spawn(|| {
-                    loop {
-                        let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if n >= rows {
-                            break;
-                        }
-                        let lo = (top & !15) + 16 * n;
-                        band(lo.max(top), (lo + 16).min(bottom));
-                    }
-                });
-            }
+        self.pool.install(|| {
+            (0..rows).into_par_iter().with_max_len(1).for_each_init(Box::<State>::default, |state, n| {
+                let lo = first + 16 * n;
+                band(state, lo.max(top), (lo + 16).min(bottom));
+            });
         });
     }
 
@@ -314,144 +407,252 @@ impl Renderer {
         }
         let sign = area.signum();
         // Edge n is opposite vertex n: value = a*x + b*y + c, positive inside.
-        let edges: [(i64, i64, i64, i64); 3] = std::array::from_fn(|n| {
+        let edges: [(i64, i64, i64); 3] = std::array::from_fn(|n| {
             let (q, r) = (p[(n + 1) % 3], p[(n + 2) % 3]);
             let (dx, dy) = ((r.0 - q.0) * sign, (r.1 - q.1) * sign);
-            // Top edges and left edges own the samples that fall on them.
-            let owns = dy < 0 || dy == 0 && dx > 0;
-            (-dy, dx, dy * q.0 - dx * q.1, if owns { 0 } else { 1 })
+            (-dy, dx, dy * q.0 - dx * q.1)
         });
+        // Top edges and left edges own the samples that fall on them.
+        let least = edges.map(|(a, b, _)| if a > 0 || a == 0 && b > 0 { 0 } else { 1 });
         let samples = 1usize << (s.msaa.0 + s.msaa.1);
-        let at = |n: usize| -> (i64, i64) {
+        let offsets: [(i64, i64); 4] = std::array::from_fn(|n| {
             let (x, y) = (n as i64 & ((1 << s.msaa.0) - 1), n as i64 >> s.msaa.0);
             let off = |i: i64, log: u32| if log == 0 { 0 } else { (2 * i - 1) * ONE / 4 };
             (off(x, s.msaa.0), off(y, s.msaa.1))
-        };
-        let inv = 1.0 / area.abs() as f64;
+        });
+        // What each sample of a quad adds to the edge values at its first
+        // pixel, and the range those span.
+        let steps: [[[i64; 4]; QUAD]; 3] = edges.map(|(a, b, _)| {
+            std::array::from_fn(|i| {
+                std::array::from_fn(|n| {
+                    let (ox, oy) = offsets[n % samples];
+                    a * ((i as i64 & 1) * ONE + ox) + b * ((i as i64 >> 1) * ONE + oy)
+                })
+            })
+        });
+        let low = steps.map(|e| e.into_iter().flatten().min().unwrap());
+        let high = steps.map(|e| e.into_iter().flatten().max().unwrap());
+        let all = (1u8 << samples) - 1;
+        let shape = Shape { t, edges, inv: 1.0 / area.abs() as f64, offsets };
+        let mut batch = Batch::default();
         for qy in (b[1] & !1..b[3]).step_by(2) {
-            for qx in (b[0] & !1..b[2]).step_by(2) {
-                // Coverage: four bits of samples per pixel of the quad.
-                let mut cover = [0u8; LANES];
-                let mut any = 0;
+            // The quads of this row that every edge might let through.
+            let (mut from, mut to) = ((b[0] >> 1) as i64, ((b[2] + 1) >> 1) as i64);
+            for n in 0..3 {
+                let (step, room) = (2 * ONE * edges[n].0, edges[n].1 * qy as i64 * ONE + edges[n].2 + high[n] - least[n]);
+                match step.signum() {
+                    1 => from = from.max(-room.div_euclid(step)),
+                    -1 => to = to.min(room.div_euclid(-step) + 1),
+                    _ if room < 0 => to = from,
+                    _ => {}
+                }
+            }
+            for qx in from..to {
+                let qx = 2 * qx as i32;
+                let at: [i64; 3] =
+                    std::array::from_fn(|n| edges[n].0 * qx as i64 * ONE + edges[n].1 * qy as i64 * ONE + edges[n].2 - least[n]);
+                let mut cover = [all; QUAD];
+                if (0..3).any(|n| at[n] + low[n] < 0) {
+                    for (i, c) in cover.iter_mut().enumerate() {
+                        *c = (0..samples).fold(0, |m, k| m | ((0..3).all(|n| at[n] + steps[n][i][k] >= 0) as u8) << k);
+                    }
+                }
                 for (i, c) in cover.iter_mut().enumerate() {
                     let (x, y) = (qx + (i as i32 & 1), qy + (i as i32 >> 1));
                     if x < b[0] || x >= b[2] || y < b[1] || y >= b[3] {
-                        continue;
+                        *c = 0;
                     }
-                    for n in 0..samples {
-                        let (ox, oy) = at(n);
-                        let (px, py) = (x as i64 * ONE + ox, y as i64 * ONE + oy);
-                        if edges.iter().all(|e| e.0 * px + e.1 * py + e.2 >= e.3) {
-                            *c |= 1 << n;
-                        }
-                    }
-                    any |= *c;
                 }
-                if any == 0 {
+                if cover == [0; QUAD] {
                     continue;
                 }
-                let weights = |x: f64, y: f64| -> [f64; 3] {
-                    std::array::from_fn(|n| {
-                        let e = edges[n];
-                        (e.0 as f64 * x * ONE as f64 + e.1 as f64 * y * ONE as f64 + e.2 as f64) * inv
-                    })
-                };
-                let z_at = |x: f64, y: f64| {
-                    let w = weights(x, y);
-                    (t.v[0].z as f64 * w[0] + t.v[1].z as f64 * w[1] + t.v[2].z as f64 * w[2]) as f32
-                };
-                let mut z = [[0f32; 4]; LANES];
-                for i in 0..LANES {
-                    for (n, z) in z[i].iter_mut().enumerate().take(samples) {
-                        let (ox, oy) = at(n);
-                        let x = (qx + (i as i32 & 1)) as f64 + ox as f64 / ONE as f64;
-                        let y = (qy + (i as i32 >> 1)) as f64 + oy as f64 / ONE as f64;
-                        *z = z_at(x, y);
-                    }
+                for (i, &c) in cover.iter().enumerate() {
+                    batch.x[batch.len + i] = qx + (i as i32 & 1);
+                    batch.y[batch.len + i] = qy + (i as i32 >> 1);
+                    batch.cover[batch.len + i] = c;
                 }
-                self.quad(s, t, qx, qy, &mut cover, &mut z, weights, state);
+                batch.len += QUAD;
+                if batch.len == LANES {
+                    self.shade(s, &shape, &mut batch, state);
+                }
             }
+        }
+        if batch.len > 0 {
+            self.shade(s, &shape, &mut batch, state);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn quad(
-        &self,
-        s: &Setup,
-        t: &Triangle,
-        qx: i32,
-        qy: i32,
-        cover: &mut [u8; LANES],
-        z: &mut [[f32; 4]; LANES],
-        weights: impl Fn(f64, f64) -> [f64; 3],
-        state: &mut State,
-    ) {
+    /// Shade the pixels collected in `batch` and merge them into the targets.
+    fn shade(&self, s: &Setup, shape: &Shape, batch: &mut Batch, state: &mut State) {
+        let live = ((1u32 << batch.len) - 1) as Mask;
+        let (t, cover) = (shape.t, &mut batch.cover);
+        let mut depth = None;
         if let Some(ps) = s.ps {
+            let w = shape.weights(&batch.x, &batch.y, (0, 0));
+            let mut persp = [[0f32; LANES]; 3];
+            let mut sum = [0f32; LANES];
             for i in 0..LANES {
-                let (x, y) = (qx + (i as i32 & 1), qy + (i as i32 >> 1));
-                let w = weights(x as f64, y as f64);
-                let persp: [f32; 3] = std::array::from_fn(|n| w[n] as f32 * t.v[n].rhw);
-                let sum = 1.0 / (persp[0] + persp[1] + persp[2]);
-                for n in 0..s.interps.min(INTERPS) {
-                    for c in 0..4 {
-                        state.r[n][c][i] = if s.flat >> n & 1 != 0 {
-                            t.v[0].v[n][c]
-                        } else {
-                            (t.v[0].v[n][c] * persp[0] + t.v[1].v[n][c] * persp[1] + t.v[2].v[n][c] * persp[2]) * sum
-                        };
+                for n in 0..3 {
+                    persp[n][i] = w[n][i] as f32 * t.v[n].rhw;
+                }
+                sum[i] = 1.0 / (persp[0][i] + persp[1][i] + persp[2][i]);
+            }
+            for n in 0..s.interps.min(INTERPS) {
+                for c in 0..4 {
+                    let v = t.v.each_ref().map(|v| v.v[n][c]);
+                    let out = &mut state.r[n][c];
+                    if s.flat >> n & 1 != 0 {
+                        *out = [v[0]; LANES];
+                        continue;
+                    }
+                    for i in 0..LANES {
+                        out[i] = (v[0] * persp[0][i] + v[1] * persp[1][i] + v[2] * persp[2][i]) * sum[i];
                     }
                 }
-                if let Some(n) = s.param_gen {
-                    // Position with the facing and point flags in the signs.
-                    let st = if t.sprite { [w[1] as f32 + w[2] as f32, w[2] as f32] } else { [0.0; 2] };
-                    state.r[n][0][i] = if t.back { -(x as f32) } else { x as f32 };
-                    state.r[n][1][i] = if t.sprite { -(y as f32) } else { y as f32 };
-                    state.r[n][2][i] = st[0];
-                    state.r[n][3][i] = st[1];
+            }
+            if let Some(n) = s.param_gen {
+                // Position with the facing and point flags in the signs.
+                for i in 0..LANES {
+                    let (x, y) = (batch.x[i] as f32, batch.y[i] as f32);
+                    let st = if t.sprite { [w[1][i] as f32 + w[2][i] as f32, w[2][i] as f32] } else { [0.0; 2] };
+                    let v = [if t.back { -x } else { x }, if t.sprite { -y } else { y }, st[0], st[1]];
+                    for c in 0..4 {
+                        state.r[n][c][i] = v[c];
+                    }
                 }
             }
-            state.run(ps, &s.env, 15);
-            for i in 0..LANES {
+            state.run(ps, &s.env, live);
+            for i in 0..batch.len {
                 if state.killed >> i & 1 != 0 {
                     cover[i] = 0;
                 }
                 if let Some((func, r)) = s.alpha_test
-                    && !compare(func, state.out[0][3][i], r) {
-                        cover[i] = 0;
-                    }
+                    && !compare(func, state.out[0][3][i], r)
+                {
+                    cover[i] = 0;
+                }
                 if s.alpha_to_mask {
                     let samples = 1u32 << (s.msaa.0 + s.msaa.1);
                     let n = (state.out[0][3][i].clamp(0.0, 1.0) * samples as f32 + 0.5) as u32;
                     cover[i] &= (1u32 << n).wrapping_sub(1) as u8;
                 }
-                if ps.exports >> export::DEPTH & 1 != 0 {
-                    z[i] = [state.depth[i]; 4];
-                }
             }
+            depth = (ps.exports >> export::DEPTH & 1 != 0).then_some(state.depth);
         }
-        let samples = 1usize << (s.msaa.0 + s.msaa.1);
-        for i in 0..LANES {
-            if cover[i] == 0 {
+        for n in 0..1usize << (s.msaa.0 + s.msaa.1) {
+            let mut mask: Mask = 0;
+            for i in 0..batch.len {
+                mask |= ((cover[i] >> n & 1) as Mask) << i;
+            }
+            if mask == 0 {
                 continue;
             }
-            let (x, y) = ((qx + (i as i32 & 1)) as u32, (qy + (i as i32 >> 1)) as u32);
-            for n in 0..samples {
-                if cover[i] >> n & 1 == 0 {
+            let (mut x, mut y) = ([0u32; LANES], [0u32; LANES]);
+            for i in 0..LANES {
+                x[i] = ((batch.x[i] as u32) << s.msaa.0) + (n as u32 & ((1 << s.msaa.0) - 1));
+                y[i] = ((batch.y[i] as u32) << s.msaa.1) + (n as u32 >> s.msaa.0);
+            }
+            if let Some(d) = &s.depth {
+                let z = depth.unwrap_or_else(|| {
+                    let w = shape.weights(&batch.x, &batch.y, shape.offsets[n]);
+                    let z = t.v.each_ref().map(|v| v.z as f64);
+                    std::array::from_fn(|i| (z[0] * w[0][i] + z[1] * w[1][i] + z[2] * w[2][i]) as f32)
+                });
+                for i in 0..batch.len {
+                    if mask >> i & 1 != 0 && !self.depth_test(d, x[i], y[i], z[i], t.back) {
+                        mask &= !(1 << i);
+                    }
+                }
+            }
+            for (c, out) in s.colors.iter().zip(&state.out) {
+                let Some(c) = c else { continue };
+                if c.format == 0 {
+                    self.blend_8888(c, &x, &y, mask, out);
                     continue;
                 }
-                let sx = (x << s.msaa.0) + (n as u32 & ((1 << s.msaa.0) - 1));
-                let sy = (y << s.msaa.1) + (n as u32 >> s.msaa.0);
-                if let Some(d) = &s.depth
-                    && !self.depth_test(d, sx, sy, z[i][n], t.back) {
-                        continue;
-                    }
-                for (c, out) in s.colors.iter().zip(&state.out) {
-                    if let Some(c) = c {
-                        self.blend(c, sx, sy, std::array::from_fn(|k| out[k][i] * c.scale));
+                for i in 0..batch.len {
+                    if mask >> i & 1 != 0 {
+                        self.blend(c, x[i], y[i], std::array::from_fn(|k| out[k][i] * c.scale));
                     }
                 }
             }
         }
+        batch.len = 0;
+    }
+
+    /// [`Self::blend`] for a batch of pixels in the most common format.
+    fn blend_8888(&self, c: &Color, x: &[u32; LANES], y: &[u32; LANES], mask: Mask, src: &Reg) {
+        if !c.write || mask == 0 {
+            return;
+        }
+        let at = c.surface.indices(x, y);
+        let clamp = |v: &V| -> V {
+            let mut out = [0.0; LANES];
+            for i in 0..LANES {
+                out[i] = (v[i] * c.scale).clamp(0.0, 1.0);
+            }
+            out
+        };
+        let s: Reg = src.each_ref().map(clamp);
+        let mut old = [0u32; LANES];
+        let mut out = s;
+        let plain = c.blend & 0x1FFF_1FFF == 0x0001_0001;
+        if !plain || c.keep != 0 || mask != Mask::MAX {
+            old = self.edram.gather(&at);
+        }
+        if !plain {
+            let mut d: Reg = [[0.0; LANES]; 4];
+            for (n, d) in d.iter_mut().enumerate() {
+                for i in 0..LANES {
+                    d[i] = (old[i] >> (8 * n) & 0xFF) as f32 / 255.0;
+                }
+            }
+            for n in 0..4 {
+                let b = if n == 3 { c.blend >> 16 } else { c.blend };
+                let k = |n: usize| c.constant[n].clamp(0.0, 1.0);
+                let factor = |f: u32, v: &V| -> V {
+                    let (f, not) = match f {
+                        0 | 1 => (&[1.0; LANES], f == 0),
+                        4 | 5 => (&s[n], f == 5),
+                        6 | 7 => (&s[3], f == 7),
+                        8 | 9 => (&d[n], f == 9),
+                        10 | 11 => (&d[3], f == 11),
+                        12 | 13 => (&[k(n); LANES], f == 13),
+                        14 | 15 => (&[k(3); LANES], f == 15),
+                        16 if n == 3 => (&[1.0; LANES], false),
+                        16 => (&std::array::from_fn(|i| s[3][i].min(1.0 - d[3][i])), false),
+                        _ => (&[0.0; LANES], false),
+                    };
+                    let mut out = [0.0; LANES];
+                    for i in 0..LANES {
+                        out[i] = v[i] * if not { 1.0 - f[i] } else { f[i] };
+                    }
+                    out
+                };
+                let (p, q) = (factor(bits(b, 0, 5), &s[n]), factor(bits(b, 8, 5), &d[n]));
+                let op = bits(b, 5, 3);
+                for i in 0..LANES {
+                    out[n][i] = match op {
+                        1 => p[i] - q[i],
+                        2 => s[n][i].min(d[n][i]),
+                        3 => s[n][i].max(d[n][i]),
+                        4 => q[i] - p[i],
+                        _ => p[i] + q[i],
+                    };
+                }
+            }
+        }
+        let mut new = [0u32; LANES];
+        for (n, out) in out.iter().enumerate() {
+            for i in 0..LANES {
+                new[i] |= ((out[i].clamp(0.0, 1.0) as f64 * 255.0 + 0.5) as u32) << (8 * n);
+            }
+        }
+        let keep = c.keep as u32;
+        for i in 0..LANES {
+            new[i] = if mask >> i & 1 != 0 { old[i] & keep | new[i] & !keep } else { old[i] };
+        }
+        self.edram.scatter(&at, mask, &new);
     }
 
     fn depth_test(&self, d: &Depth, x: u32, y: u32, z: f32, back: bool) -> bool {
@@ -630,9 +831,10 @@ impl Renderer {
             };
             let scale = (sbits(info, 16, 6) as f32).exp2();
             let swap = info >> 24 & 1 != 0;
-            let mut unknown = false;
-            let mut hash = self.hash;
-            for y in y0..y1 {
+            let unknown = std::sync::atomic::AtomicBool::new(false);
+            let memory = Memory(ram.as_mut_ptr(), ram.len());
+            let row = |y: i32| -> u64 {
+                let mut hash = y as u64;
                 for x in x0..x1 {
                     let (value, size) = if let Some((surface, f, bias)) = color {
                         let mut v = [0f32; 4];
@@ -653,8 +855,8 @@ impl Renderer {
                         match format::encode(format, v) {
                             Some(e) => e,
                             None => {
-                                unknown = true;
-                                continue;
+                                unknown.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return hash;
                             }
                         }
                     } else {
@@ -668,13 +870,20 @@ impl Renderer {
                         }
                     };
                     if command != 3 {
-                        dest.write(ram, x as u32, y as u32, value, size);
+                        // SAFETY: tiled addresses are distinct for distinct
+                        // pixels, and pixels sharing a dword share a row, so
+                        // no other row's task touches these bytes.
+                        unsafe { dest.write(&memory, x as u32, y as u32, value, size) };
                     }
                     let v = value as u64 ^ (value >> 64) as u64;
                     hash = (hash ^ v).wrapping_mul(0x100_0000_01B3).rotate_left(23);
                 }
-            }
-            self.hash = hash;
+                hash
+            };
+            let rows: Vec<u64> = self.pool.install(|| (y0..y1).into_par_iter().with_min_len(8).map(row).collect());
+            self.hash = rows.iter().fold(self.hash, |h, v| (h ^ v).wrapping_mul(0x100_0000_01B3).rotate_left(23));
+            self.epoch += 1;
+            let unknown = unknown.into_inner();
             if unknown {
                 self.note(format!("resolve to texture format {format}"));
             }
@@ -705,8 +914,14 @@ struct Dest {
     endian: Endian,
 }
 
+/// Memory the rows of a resolve write to at the same time.
+struct Memory(*mut u8, usize);
+unsafe impl Sync for Memory {}
+
 impl Dest {
-    fn write(&self, ram: &mut [u8], x: u32, y: u32, value: u128, size: u32) {
+    /// # Safety
+    /// No other thread may touch the dwords the pixel lies in.
+    unsafe fn write(&self, ram: &Memory, x: u32, y: u32, value: u128, size: u32) {
         let log2 = size.trailing_zeros();
         let at = if self.volume {
             tiled_3d(x, y, self.slice, self.pitch, self.height, log2)
@@ -714,22 +929,22 @@ impl Dest {
             tiled_2d(x, y, self.pitch, log2)
         };
         let at = (self.base.wrapping_add(at) & 0x1FFF_FFFF) as usize;
-        let mut b = value.to_le_bytes();
         let n = size as usize;
-        if n < 4 {
-            // The swap covers the whole dword the pixel lies in.
-            let word = at & !3;
-            if let Some(w) = ram.get_mut(word..word + 4) {
-                self.endian.apply(w);
-                w[at & 3..(at & 3) + n].copy_from_slice(&b[..n]);
-                self.endian.apply(w);
-            }
+        // The swap covers the whole dword a small pixel lies in.
+        let (start, len) = (at & !3, n.max(4));
+        if start + len > ram.1 {
             return;
         }
-        self.endian.apply(&mut b[..n]);
-        if let Some(d) = ram.get_mut(at..at + n) {
-            d.copy_from_slice(&b[..n]);
+        // SAFETY: in bounds as just checked; exclusive by the contract.
+        let mem = unsafe { std::slice::from_raw_parts_mut(ram.0.add(start), len) };
+        let b = value.to_le_bytes();
+        if n < 4 {
+            self.endian.apply(mem);
+            mem[at & 3..(at & 3) + n].copy_from_slice(&b[..n]);
+        } else {
+            mem.copy_from_slice(&b[..n]);
         }
+        self.endian.apply(mem);
     }
 }
 
@@ -820,7 +1035,7 @@ fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> H
         for (i, &n) in group.iter().enumerate() {
             s.r[0][0][i] = (n.wrapping_add(offset) & 0xFF_FFFF) as f32;
         }
-        s.run(vs, env, (1 << group.len()) - 1);
+        s.run(vs, env, ((1u32 << group.len()) - 1) as Mask);
         for (i, &n) in group.iter().enumerate() {
             out.insert(
                 n,
@@ -1046,4 +1261,4 @@ fn bounds(v: &[Screen; 3], clip: &[i32; 4]) -> Option<[i32; 4]> {
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
-xe_state::state!(Renderer { edram, hash } skip { shaders, notes });
+xe_state::state!(Renderer { edram, hash } skip { shaders, images, epoch, pool, notes });
