@@ -241,17 +241,23 @@ impl Soc {
         true
     }
 
-    /// Deliver a pending GPU interrupt: IIC priority 0x58 on the
-    /// threads in the request's CPU mask (thread 0 when empty).
+    /// Deliver pending GPU interrupts: the command processor's to each
+    /// thread in the packet's mask, the display's to its fixed thread.
     pub fn gpu_irq(&mut self) {
-        if let Some(mask) = self.gpu.irq_request.take() {
-            let mask = if mask & 0x3F == 0 { 1 } else { mask & 0x3F };
-            for t in 0..crate::iic::THREADS {
-                if mask & (1 << t) != 0 {
-                    self.iic.raise(t, crate::iic::prio::GRAPHICS);
-                }
+        let mask = std::mem::take(&mut self.gpu.cp_irq);
+        for t in 0..crate::iic::THREADS {
+            if mask >> t & 1 != 0 {
+                self.iic.raise(t, crate::iic::prio::GPU_CP);
             }
         }
+        if std::mem::take(&mut self.gpu.display_irq) {
+            self.iic.raise(crate::display::IRQ_THREAD, crate::iic::prio::DISPLAY);
+        }
+    }
+
+    pub fn display_tick(&mut self, ticks: u64) {
+        self.gpu.display_tick(ticks);
+        self.gpu_irq();
     }
 
     /// Let a parked command processor retry its wait.

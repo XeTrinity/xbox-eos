@@ -8,7 +8,7 @@
 //! non-Java mode the console runs in when VSCR[NJ] is set: denormal
 //! inputs and results become zero.
 
-use super::{Exc, R, program, srr1, vector};
+use super::{Exc, R, d3d, program, srr1, vector};
 use crate::bus::Bus;
 use crate::insn::Insn;
 use crate::state::{Thread, msr};
@@ -31,10 +31,10 @@ fn halves(v: u128) -> [u16; 8] {
 fn from_halves(h: [u16; 8]) -> u128 {
     h.iter().fold(0u128, |a, &x| (a << 16) | x as u128)
 }
-fn words(v: u128) -> [u32; 4] {
+pub(super) fn words(v: u128) -> [u32; 4] {
     std::array::from_fn(|i| (v >> (96 - 32 * i)) as u32)
 }
-fn from_words(w: [u32; 4]) -> u128 {
+pub(super) fn from_words(w: [u32; 4]) -> u128 {
     w.iter().fold(0u128, |a, &x| (a << 32) | x as u128)
 }
 
@@ -722,6 +722,10 @@ impl Thread {
         Ok(())
     }
 
+    fn no_format(&self, insn: u32, what: &str) -> Exc {
+        Exc::Halt(crate::Halt::Unimplemented { pc: self.pc, insn, what: format!("{what} format") })
+    }
+
     // ---- opcode 6: VMX128 compares, conversions, permutes -----------------
 
     pub(super) fn op6(&mut self, i: Insn) -> R<()> {
@@ -746,7 +750,7 @@ impl Thread {
                 0x6F0 => self.fmap([vb], |f| f[0].log2()),
                 0x730 => splat(vb, 4, imm as usize & 3), // vspltw128
                 0x770 => from_words([(((imm as i32) << 27) >> 27) as u32; 4]), // vspltisw128
-                0x7F0 => return Err(Exc::Halt(crate::Halt::Unimplemented { pc: self.pc, insn: w, what: "vupkd3d128".into() })),
+                0x7F0 => d3d::unpack(imm >> 2, vb).ok_or_else(|| self.no_format(w, "vupkd3d128"))?,
                 _ => return Err(program(srr1::ILLEGAL)),
             }
         } else if w & 0x10 != 0 {
@@ -771,7 +775,7 @@ impl Thread {
                 let old = words(vd);
                 from_words(std::array::from_fn(|k| if imm & (8 >> k) != 0 { rot[k] } else { old[k] }))
             } else if w & 0x730 == 0x610 {
-                return Err(Exc::Halt(crate::Halt::Unimplemented { pc: self.pc, insn: w, what: "vpkd3d128".into() }));
+                d3d::pack(imm >> 2, w >> 6 & 3, imm as usize & 3, vd, vb).ok_or_else(|| self.no_format(w, "vpkd3d128"))?
             } else {
                 return Err(program(srr1::ILLEGAL));
             }

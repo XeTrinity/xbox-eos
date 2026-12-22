@@ -235,3 +235,33 @@ fn vmx_float_edge_cases() {
     assert_eq!((t.vr[12], t.vr[13]), (nz, nz));
     assert_eq!(t.vr[14], splat(0x7FC0_0001));
 }
+
+#[test]
+fn direct3d_unpack_and_pack() {
+    let unpack = |d: u32, b: u32, kind: u32| 6 << 26 | d << 21 | kind << 18 | b << 11 | 0x7F0;
+    let pack = |d: u32, b: u32, kind: u32, size: u32, shift: u32| 6 << 26 | d << 21 | (kind << 2 | shift) << 16 | b << 11 | 0x610 | size << 6;
+    let mut t = thread();
+    t.vr[1] = 0x0000_0000_0000_0000_7FFF_8000_80FF_0102;
+    let kinds = [0, 1, 2, 3, 4];
+    run(&mut t, &kinds.map(|k| unpack(10 + k, 1, k)));
+    // Colour is stored ARGB and comes out RGBA.
+    assert_eq!(t.vr[10], vwords([0x3F80_00FF, 0x3F80_0001, 0x3F80_0002, 0x3F80_0080]));
+    assert_eq!(t.vr[11], vwords([0x403F_80FF, 0x4040_0102, 0, 0x3F80_0000]));
+    assert_eq!(t.vr[12], vwords([0x4040_0102, 0x403F_FFC0, 0x4040_000F, 0x3F80_0002]));
+    assert_eq!(t.vr[14], vwords([0x4040_7FFF, 0x7FC0_0000, 0x403F_80FF, 0x4040_0102]));
+
+    let mut t = thread();
+    t.vr[1] = vwords([0x4040_0010, 0x4040_0020, 0x4100_0000, 0x3F80_0000]);
+    t.vr[2] = vwords([0x3F80_0000, 0xC000_0000, 0x477F_E000, 0x7F80_0000]);
+    let old = vwords([0xA, 0xB, 0xC, 0xD]);
+    for n in 3..8 {
+        t.vr[n] = old;
+    }
+    run(&mut t, &[pack(3, 1, 0, 1, 0), pack(4, 1, 0, 1, 3), pack(5, 1, 4, 2, 1), pack(6, 2, 5, 2, 0), pack(7, 2, 5, 3, 3)]);
+    // Values off either end saturate: blue to 255, alpha to 0.
+    assert_eq!(t.vr[3], vwords([0xA, 0xB, 0xC, 0x0010_20FF]));
+    assert_eq!(t.vr[4], vwords([0x0010_20FF, 0xB, 0xC, 0xD]));
+    assert_eq!(t.vr[5], vwords([0xA, 0x0010_0020, 0x7FFF_8001, 0xD]));
+    assert_eq!(t.vr[6], vwords([0xA, 0xB, 0x3C00_C000, 0x7BFF_7FFF]));
+    assert_eq!(t.vr[7], vwords([0xA, 0xB, 0xC, 0x3C00_C000]));
+}

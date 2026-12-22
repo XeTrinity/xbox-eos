@@ -4184,10 +4184,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xe-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "xe-machine"
 version = "0.1.0"
 dependencies = [
  "xe-cpu",
+ "xe-gpu",
 ]
 
 [[package]]
@@ -4213,6 +4218,7 @@ dependencies = [
 name = "xeos"
 version = "0.1.0"
 dependencies = [
+ "png",
  "xe-boot",
  "xe-cpu",
  "xe-crypto",

@@ -5,6 +5,8 @@
 //! address no device claims stops the machine (in strict mode), so every
 //! halt names the next piece of hardware to build.
 
+pub mod display;
+pub mod edram_link;
 pub mod enet;
 pub mod fuses;
 pub mod gpu;
@@ -420,6 +422,9 @@ impl Machine {
         if self.soc.gpu.stalled {
             soonest = soonest.min(GPU_POLL.saturating_sub(self.gpu_acc).max(1));
         }
+        if let Some(n) = self.soc.gpu.next_display_event() {
+            soonest = soonest.min(n);
+        }
         for t in 0..THREADS {
             let dec = self.cpus[t].sprs[spr::DEC as usize] as u32 as i32;
             if dec >= 0 && (self.cpus[t].running || self.wakes_on_dec(t)) {
@@ -436,6 +441,7 @@ impl Machine {
             self.check_dec_wake(t);
         }
         self.clock(ticks);
+        self.soc.display_tick(ticks);
         self.gpu_acc += ticks;
         if self.gpu_acc >= GPU_POLL {
             self.gpu_acc = 0;
@@ -584,13 +590,14 @@ impl Machine {
         // a parked GPU are worth waiting for.
         let clock = self.soc.clock_enabled().then(|| CLOCK_PERIOD.saturating_sub(self.clock_acc).max(1));
         let gpu = self.soc.gpu.stalled.then_some(GPU_POLL);
+        let display = self.soc.gpu.next_display_event();
         let dec = (0..THREADS)
             .filter(|&t| self.wakes_on_dec(t))
             .map(|t| self.cpus[t].sprs[spr::DEC as usize] as u32 as i32)
             .filter(|&d| d >= 0)
             .map(|d| d as u64 + 1)
             .min();
-        let mut waits: Vec<u64> = [clock, gpu, dec].into_iter().flatten().collect();
+        let mut waits: Vec<u64> = [clock, gpu, display, dec].into_iter().flatten().collect();
         waits.sort();
         let mut gone = 0;
         for w in waits {

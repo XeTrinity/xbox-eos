@@ -156,8 +156,23 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - **E77** is the Ethernet PHY. The kernel resets it through the MDIO port at
   0xEA00_1444 and accepts PHY id 1 of 0x15, 0x22, 0x4D, 0x141 or 0x143.
 - **E74** comes from the EDRAM test at 0x800C_CC00: a state machine that
-  programs the memory interface (GPU registers 0x3C04..0x3CB4), draws
-  patterns, resolves them to memory and compares.
+  programs the memory interface (GPU registers 0x3C04..0x3CB4), draws two
+  test images and reads checksums that the hardware link to the EDRAM die
+  computes while they are resolved (0x3C48, 0x3CA4, 0x3CA8).
+  **Tradeoff:** the checksum algorithm is not documented and not modelled.
+  `edram_link.rs` returns the expected checksums only when a hash of the
+  pixels this renderer produced matches the known good images, so a
+  rendering bug still ends in E74. Changing how the test images render
+  (sample positions, rounding) needs a new hash, after checking the image.
+- **Interrupts.** The command processor's INTERRUPT packet raises 0x54 on
+  the threads in its mask. The display raises 0x58 for vertical blank and
+  the programmable line. Mixing them up hangs the kernel.
+- **Gamma table.** The kernel polls bit 1 of 0x64A0 after starting a table
+  fill.
+- **Tiled rendering.** The animation renders 1280x720 with 4 samples in
+  three bands. EVENT_WRITE_EXT is packet 0x5A; the CPU reads the screen
+  extents it stores to decide which draws each band needs, so without it
+  only the first band has a picture.
 - GPU register 0x281C bit 1 follows bit 24 of 0x6028. Registers 0x7950 and
   0x7954 are the video encoder's address and data; the kernel waits for the
   address to change after a write. Both are inferred from its polling loops.

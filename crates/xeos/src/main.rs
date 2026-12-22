@@ -18,6 +18,7 @@ USAGE:
                       [--steps N] [--break ADDR] [--trace N] [--lax]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
+                      [--frame FILE.png] [--draws FILE.txt]
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -268,6 +269,9 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     m.calls_len = o.num("calls", 0)? as usize;
+    if o.get("draws").is_some() {
+        m.soc.gpu.capture = Some(Vec::new());
+    }
     m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
 
     let steps = o.num("steps", 10_000_000)?;
@@ -484,6 +488,19 @@ fn boot(o: &Opts) -> Result<(), String> {
             }
         }
     }
+    if let (Some(p), Some(draws)) = (o.get("draws"), &m.soc.gpu.capture) {
+        std::fs::write(p, draw_report(draws)).map_err(|e| format!("{p}: {e}"))?;
+        println!("wrote {} draws to {p}", draws.len());
+    }
+    if let Some(p) = o.get("frame") {
+        match m.soc.gpu.front() {
+            Some(f) => {
+                write_png(p, f.width, f.height, &f.read(&m.soc.ram))?;
+                println!("wrote the {}x{} front buffer at {:#x} to {p}", f.width, f.height, f.base);
+            }
+            None => println!("no front buffer yet"),
+        }
+    }
     if let Some(p) = o.get("dump-sram") {
         std::fs::write(p, &m.soc.sram).map_err(|e| format!("{p}: {e}"))?;
         println!("wrote SRAM to {p}");
@@ -493,4 +510,37 @@ fn boot(o: &Opts) -> Result<(), String> {
         println!("wrote DRAM to {p}");
     }
     Ok(())
+}
+
+/// The state of each captured draw as text: what changed in the registers
+/// since the draw before, and the shaders when they differ.
+fn draw_report(draws: &[xe_machine::gpu::DrawState]) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let mut last: Option<&xe_machine::gpu::DrawState> = None;
+    for (n, d) in draws.iter().enumerate() {
+        let _ = writeln!(s, "== draw {n}: prim {} count {} initiator {:#010x}", d.initiator & 0x3F, d.initiator >> 16, d.initiator);
+        for (r, &v) in d.regs.iter().enumerate().skip(0x2000) {
+            if last.map_or(0, |l| l.regs[r]) != v {
+                let _ = writeln!(s, "  {r:04x} = {v:08x}  {}", f32::from_bits(v));
+            }
+        }
+        for (k, name) in ["vertex", "pixel"].iter().enumerate() {
+            if last.is_none_or(|l| l.shaders[k] != d.shaders[k]) {
+                let _ = writeln!(s, "  {name} shader:");
+                for w in d.shaders[k].chunks(3) {
+                    let _ = writeln!(s, "    {}", w.iter().map(|x| format!("{x:08x} ")).collect::<String>());
+                }
+            }
+        }
+        last = Some(d);
+    }
+    s
+}
+
+fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut e = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    e.set_color(png::ColorType::Rgba);
+    e.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| format!("{path}: {e}"))
 }

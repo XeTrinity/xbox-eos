@@ -14,9 +14,10 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and the running findings in
 
 Today the emulator boots a real Corona NAND through the console's own
 CB_A, CB_B (hardware init), CD and hypervisor into the kernel, with all six
-hardware threads running. The kernel then tests the GPU's EDRAM by drawing
-patterns and reading them back. The GPU model does not draw yet, so that
-test fails and the console reports its own error E74.
+hardware threads running. The kernel passes its GPU memory self-test and
+starts the boot animation, which the emulated GPU renders at 1280x720 from
+the console's own shaders and geometry. It is software rendering and runs
+well below real time.
 
 ## Layout
 
@@ -25,6 +26,7 @@ test fails and the console reports its own error E74.
 | `xe-cpu` | Xenon PowerPC thread: interpreter, disassembler, tiny assembler |
 | `xe-crypto` | RC4, HMAC-SHA1 (no keys) |
 | `xe-nand` | NAND images: spare/EDC, header, keyvault, boot chain decryption |
+| `xe-gpu` | Xenos GPU: shader interpreter, textures, rasterizer, EDRAM, resolves |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
 | `xe-boot` | Builds a ready-to-boot machine from the user's files |
 | `xe-view` | Live viewer: watch the boot (egui) |
@@ -42,5 +44,6 @@ target/release/xeos nand                 # inspect and verify the dump
 target/release/xeos nand extract         # decrypted keyvault + bootloaders
 target/release/xe-view                   # watch it boot (Space run/pause, S step, R restart)
 target/release/xeos boot --steps 400000000   # same boot, headless, with a report
+target/release/xeos boot --steps 1100000000 --frame out.png   # save the screen
 target/release/xeos disasm FILE --offset 0x3e0
 ```

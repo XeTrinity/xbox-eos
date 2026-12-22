@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 xe-cpu = { path = "../xe-cpu" }
+xe-gpu = { path = "../xe-gpu" }

@@ -15,6 +15,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use xe_gpu::scanout::Front;
+use xe_gpu::{Indices, Renderer};
+
+use crate::display::{self, Display};
+use crate::edram_link::{Link, Port};
+
 pub const BASE: u64 = 0x200_EC80_0000;
 pub const SIZE: u64 = 0x2_0000;
 
@@ -41,10 +47,17 @@ pub mod reg {
     pub const SCRATCH_REG0: u32 = 0x0578;
     pub const SCRATCH_REG7: u32 = 0x057F;
     pub const RBBM_STATUS: u32 = 0x05D0;
+    /// Indirect access to the embedded DRAM die: read address, data.
+    pub const EDRAM_READ: u32 = 0x3C44 / 4;
+    pub const EDRAM_DATA: u32 = 0x3C48 / 4;
+    /// Link signatures seen by the GPU, towards the die and back.
+    pub const LINK_SIG_OUT: u32 = 0x3CA4 / 4;
+    pub const LINK_SIG_IN: u32 = 0x3CA8 / 4;
     /// Status word polled during display bring-up (meaning of the other
     /// bits unknown).
     pub const DISPLAY_STATUS: u32 = 0x0A07;
     pub const D1CRTC_6028: u32 = 0x6028 / 4;
+    pub const LUT_AUTOFILL: u32 = 0x64A0 / 4;
     /// Video encoder (ANA) indirect access: address, then data. The
     /// address register changes once a transfer completes.
     pub const ANA_ADDR: u32 = 0x7950 / 4;
@@ -91,7 +104,7 @@ pub mod op {
     pub const SET_CONSTANT2: u8 = 0x55;
     pub const SET_SHADER_CONSTANTS: u8 = 0x56;
     pub const EVENT_WRITE_SHD: u8 = 0x58;
-    pub const EVENT_WRITE_EXT: u8 = 0x59;
+    pub const EVENT_WRITE_EXT: u8 = 0x5A;
     pub const EVENT_WRITE_ZPD: u8 = 0x5B;
     pub const WAIT_UNTIL_READ: u8 = 0x5C;
     pub const WAIT_IB_PFD_COMPLETE: u8 = 0x5D;
@@ -173,7 +186,15 @@ pub struct Draw {
     pub indexed: bool,
 }
 
+/// Everything a draw depends on besides memory, kept for `--draws`.
 #[derive(Debug, Clone)]
+pub struct DrawState {
+    pub initiator: u32,
+    pub regs: Vec<u32>,
+    pub shaders: [Vec<u32>; 2],
+}
+
+#[derive(Debug)]
 pub struct Gpu {
     pub regs: Vec<u32>,
     me_ram: Vec<u32>,
@@ -191,8 +212,15 @@ pub struct Gpu {
     pub log: VecDeque<String>,
     pub draws: u64,
     pub last_draws: VecDeque<Draw>,
-    /// Interrupts to deliver: (cpu mask, source).
-    pub irq_request: Option<u32>,
+    pub renderer: Renderer,
+    link: Link,
+    /// Records the state of every draw when set.
+    pub capture: Option<Vec<DrawState>>,
+    /// Interrupts to deliver: threads the command processor asked for, and
+    /// the display's.
+    pub cp_irq: u32,
+    pub display_irq: bool,
+    pub display: Display,
     pub swaps: u64,
     /// Tile predication: packets with the predicate bit run only while
     /// these share a bit.
@@ -218,7 +246,12 @@ impl Default for Gpu {
             log: VecDeque::new(),
             draws: 0,
             last_draws: VecDeque::new(),
-            irq_request: None,
+            renderer: Renderer::default(),
+            link: Link::default(),
+            capture: None,
+            cp_irq: 0,
+            display_irq: false,
+            display: Display::default(),
             swaps: 0,
             bin_mask: !0,
             bin_select: !0,
@@ -261,6 +294,33 @@ fn rd_swapped(ram: &[u8], addr: u32) -> u32 {
     swap(u32::from_le_bytes(ram[a..a + 4].try_into().unwrap()), addr)
 }
 
+/// The vertex indices a draw initiator asks for: read from memory, carried
+/// in the packet, or counted up from zero.
+fn draw_indices(args: &[u32], ram: &[u8]) -> Indices {
+    let at = |i: usize| args.get(i).copied().unwrap_or(0);
+    let (count, wide) = (at(0) >> 16, at(0) >> 11 & 1 != 0);
+    let halves = |w: u32, n: u32| if n & 1 == 0 { w & 0xFFFF } else { w >> 16 };
+    match at(0) >> 6 & 3 {
+        0 => {
+            let (base, mode) = (at(1), at(2) >> 30);
+            Indices::List(
+                (0..count)
+                    .map(|n| {
+                        if wide {
+                            rd_swapped(ram, (base & !3).wrapping_add(4 * n) | mode)
+                        } else {
+                            let a = (base & !1).wrapping_add(2 * n);
+                            halves(rd_swapped(ram, a & !3 | mode), a >> 1)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        1 => Indices::List((0..count).map(|n| if wide { at(1 + n as usize) } else { halves(at(1 + n as usize / 2), n) }).collect()),
+        _ => Indices::Auto(count),
+    }
+}
+
 impl Gpu {
     pub fn handles(addr: u64) -> bool {
         (BASE..BASE + SIZE).contains(&addr)
@@ -287,6 +347,16 @@ impl Gpu {
                 let crtc = self.regs[reg::D1CRTC_6028 as usize];
                 self.regs[r as usize] | if crtc & 0x0100_0000 != 0 { 2 } else { 0 }
             }
+            display::INT_STATUS => self.display.status(),
+            // The gamma table fills itself at once: bit 1 is "done".
+            reg::LUT_AUTOFILL => (self.regs[r as usize] & 1) * 3,
+            reg::EDRAM_DATA => match self.regs[reg::EDRAM_READ as usize] {
+                0x0041 => self.signature(Port::DieIn),
+                0x1041 => self.signature(Port::DieOut),
+                _ => self.regs[r as usize],
+            },
+            reg::LINK_SIG_OUT => self.signature(Port::GpuOut),
+            reg::LINK_SIG_IN => self.signature(Port::GpuIn),
             reg::ANA_DATA => {
                 let a = self.regs[reg::ANA_ADDR as usize] & 0x7FFF_FFFF;
                 self.ana.get(&a).copied().unwrap_or(0)
@@ -303,6 +373,36 @@ impl Gpu {
             }
             _ => self.regs[r as usize],
         }
+    }
+
+    pub fn display_tick(&mut self, ticks: u64) {
+        self.display_irq |= self.display.tick(&self.regs, ticks);
+    }
+
+    pub fn next_display_event(&self) -> Option<u64> {
+        self.display.next_event(&self.regs)
+    }
+
+    /// The surface on screen. None before the display is set up.
+    pub fn front(&self) -> Option<Front> {
+        let r = |n: u32| self.regs[n as usize];
+        let base = r(reg::D1GRPH_PRIMARY_SURFACE_ADDRESS);
+        let f = Front {
+            base,
+            pitch: r(reg::D1GRPH_PITCH),
+            width: r(reg::D1GRPH_X_END),
+            height: r(reg::D1GRPH_Y_END),
+            deep: r(reg::D1GRPH_CONTROL) >> 8 & 7 == 1,
+        };
+        (r(reg::D1GRPH_ENABLE) & 1 != 0 && base != 0 && (1..=4096).contains(&f.width) && (1..=4096).contains(&f.height)).then_some(f)
+    }
+
+    fn signature(&mut self, port: Port) -> u32 {
+        let (word, done) = self.link.read(port, self.renderer.hash);
+        if done {
+            self.renderer.hash = 0;
+        }
+        word
     }
 
     pub fn write(&mut self, addr: u64, v: u32, ram: &mut [u8]) {
@@ -370,6 +470,7 @@ impl Gpu {
         if r == reg::D1GRPH_PRIMARY_SURFACE_ADDRESS {
             self.swaps += 1;
         }
+        self.display_irq |= self.display.write(&self.regs, r, v);
     }
 
     fn ring_size(&self) -> u32 {
@@ -654,17 +755,23 @@ impl Gpu {
             op::DRAW_INDX | op::DRAW_INDX_2 => {
                 // VGT_DRAW_INITIATOR: primitive type in bits 0-5, source
                 // select in 6-7, index count in 16-31.
-                let init = if opc == op::DRAW_INDX { at(1) } else { at(0) };
+                let args = if opc == op::DRAW_INDX { d.get(1..).unwrap_or(&[]) } else { d };
+                let init = args.first().copied().unwrap_or(0);
                 self.draws += 1;
+                if let Some(c) = &mut self.capture {
+                    c.push(DrawState { initiator: init, regs: self.regs.clone(), shaders: self.shaders.clone() });
+                }
                 if self.last_draws.len() == 32 {
                     self.last_draws.pop_front();
                 }
                 self.last_draws.push_back(Draw { prim: init & 0x3F, count: init >> 16, indexed: (init >> 6) & 3 == 0 });
+                let indices = draw_indices(args, ram);
+                self.renderer.draw(&self.regs, &self.shaders, init & 0x3F, indices, ram);
             }
             op::INTERRUPT => {
                 // Raise the graphics interrupt on the CPUs in the mask.
                 self.regs[reg::CP_INT_STATUS as usize] |= 0x8000_0000;
-                self.irq_request = Some(at(0) | self.irq_request.unwrap_or(0));
+                self.cp_irq |= at(0) & 0x3F;
             }
             op::MEM_WRITE_CNTR => {
                 wr_swapped(ram, at(0), self.swaps as u32);

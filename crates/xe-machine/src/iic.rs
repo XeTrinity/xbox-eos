@@ -38,8 +38,8 @@ pub mod prio {
     pub const XMA: u8 = 0x40;
     pub const AUDIO: u8 = 0x44;
     pub const ENET: u8 = 0x4C;
-    pub const XPS: u8 = 0x54;
-    pub const GRAPHICS: u8 = 0x58;
+    pub const GPU_CP: u8 = 0x54;
+    pub const DISPLAY: u8 = 0x58;
     pub const PROFILER: u8 = 0x60;
     pub const BIU: u8 = 0x64;
     pub const IOC: u8 = 0x68;
@@ -61,8 +61,8 @@ pub mod prio {
             XMA => "XMA audio decoder",
             AUDIO => "audio",
             ENET => "ethernet",
-            XPS => "XPS",
-            GRAPHICS => "graphics",
+            GPU_CP => "GPU commands",
+            DISPLAY => "display",
             PROFILER => "profiler",
             BIU => "BIU",
             IOC => "IOC",
