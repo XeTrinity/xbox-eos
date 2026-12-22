@@ -1,11 +1,14 @@
 //! xe-view: watch the emulated console boot from the user's own NAND.
 //!
 //! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax]
-//!                [--snap FILE.png --after SECONDS]
+//!                [--load FILE.state] [--snap FILE.png --after SECONDS]
 //!
+//! `--load` resumes a state saved here or with `xeos boot --save`.
 //! `--snap` saves a screenshot of the window after the given time and exits.
 //!
-//! Space runs/pauses, S steps one instruction, N steps 1000, R resets.
+//! Space runs/pauses, Tab switches between the screen and the machine's
+//! insides, F shows nothing but the screen, F5 saves and F9 loads. S steps
+//! one instruction, N steps 1000, R resets.
 
 mod worker;
 
@@ -34,7 +37,7 @@ const JOURNEY: [(Option<Stage>, &str, &str); 8] = [
     (Some(Stage::Cd), "CD", "4th stage: kernel loader"),
     (Some(Stage::Hypervisor), "Hypervisor", "privileged core"),
     (Some(Stage::Kernel), "Kernel", "OS kernel"),
-    (Some(Stage::Title), "Dashboard", "user mode"),
+    (Some(Stage::Title), "Programs", "animation, dashboard"),
 ];
 
 fn main() -> eframe::Result {
@@ -44,6 +47,7 @@ fn main() -> eframe::Result {
     let mut snap: Option<(String, f32)> = None;
     let mut after = 20.0f32;
     let mut nand_given = false;
+    let mut resume = None;
     let mut i = 0;
     while i < args.len() {
         let val = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
@@ -61,6 +65,10 @@ fn main() -> eframe::Result {
                 after = val(i).parse().unwrap_or(20.0);
                 i += 1;
             }
+            "--load" => {
+                resume = Some(val(i).into());
+                i += 1;
+            }
             "--keys" => {
                 cfg.keys = val(i).into();
                 i += 1;
@@ -72,7 +80,7 @@ fn main() -> eframe::Result {
             "--paused" => autorun = false,
             "--lax" => cfg.strict = false,
             other => {
-                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax]");
+                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax] [--load FILE.state]");
                 std::process::exit(2);
             }
         }
@@ -96,8 +104,8 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
-            let worker = worker::spawn(cfg, autorun, move || ctx.request_repaint());
-            Ok(Box::new(Viewer { worker, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false }))
+            let worker = worker::spawn(cfg, resume, autorun, move || ctx.request_repaint());
+            Ok(Box::new(Viewer { worker, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, tab: Tab::Screen, only_screen: false }))
         }),
     )
 }
@@ -117,6 +125,15 @@ fn style(ctx: &egui::Context) {
     ctx.set_visuals(v);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Screen,
+    Machine,
+}
+
+/// Where F5 and F9 keep their state: console data, so in the user's folder.
+const QUICK: &str = "user/out/quick.state";
+
 struct Viewer {
     worker: Worker,
     nand_name: String,
@@ -124,6 +141,10 @@ struct Viewer {
     /// Screenshot path and when to take it (seconds after start).
     snap: Option<(String, f32)>,
     snap_requested: bool,
+    /// The console's picture on the host GPU, and which frame it shows.
+    texture: Option<(egui::TextureHandle, std::sync::Arc<worker::Screen>)>,
+    tab: Tab,
+    only_screen: bool,
 }
 
 impl Viewer {
@@ -180,6 +201,31 @@ impl eframe::App for Viewer {
         if reset {
             self.send(Cmd::Reset);
         }
+        let (tab, full, save, load) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F9),
+            )
+        });
+        if tab {
+            self.tab = if self.tab == Tab::Screen { Tab::Machine } else { Tab::Screen };
+        }
+        if full {
+            self.only_screen = !self.only_screen;
+        }
+        if save {
+            self.send(Cmd::Save(QUICK.into()));
+        }
+        if load {
+            self.send(Cmd::Load(QUICK.into()));
+        }
+        self.upload(ui.ctx(), &s);
+        if self.only_screen && s.error.is_none() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| self.screen(ui, &s));
+            return;
+        }
 
         egui::Panel::top("bar")
             .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(16, 10)))
@@ -220,12 +266,65 @@ impl eframe::App for Viewer {
             });
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(12)).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("center").show(ui, |ui| cpu_view(ui, &s));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Screen, "Screen");
+                ui.selectable_value(&mut self.tab, Tab::Machine, "Machine");
+                ui.label(RichText::new("Tab switches, F shows only the screen").size(11.0).color(DIM));
+            });
+            ui.add_space(6.0);
+            match self.tab {
+                Tab::Screen => self.screen(ui, &s),
+                Tab::Machine => {
+                    egui::ScrollArea::vertical().id_salt("center").show(ui, |ui| {
+                        threads(ui, &s);
+                        cpu_view(ui, &s);
+                        if !s.uart.is_empty() {
+                            section(ui, "Serial port", "what the console prints");
+                            card(ui, |ui| ui.label(mono(&s.uart, TEXT)));
+                        }
+                    });
+                }
+            }
         });
     }
 }
 
 impl Viewer {
+    fn upload(&mut self, ctx: &egui::Context, s: &Snapshot) {
+        let Some(screen) = &s.screen else {
+            self.texture = None;
+            return;
+        };
+        if self.texture.as_ref().is_some_and(|(_, shown)| std::sync::Arc::ptr_eq(shown, screen)) {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([screen.width as usize, screen.height as usize], &screen.rgba);
+        let mut handle = match self.texture.take() {
+            Some((t, _)) => t,
+            None => ctx.load_texture("screen", egui::ColorImage::example(), egui::TextureOptions::LINEAR),
+        };
+        handle.set(image, egui::TextureOptions::LINEAR);
+        self.texture = Some((handle, screen.clone()));
+    }
+
+    /// The console's picture, as large as fits.
+    fn screen(&self, ui: &mut egui::Ui, s: &Snapshot) {
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, Color32::BLACK);
+        let Some((t, f)) = &self.texture else {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "No picture yet", FontId::proportional(16.0), DIM);
+            return;
+        };
+        let k = (rect.width() / f.width as f32).min(rect.height() / f.height as f32);
+        let at = egui::Rect::from_center_size(rect.center(), vec2(f.width as f32 * k, f.height as f32 * k));
+        p.image(t.id(), at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        if !self.only_screen {
+            let note = format!("{}x{}  {:.1} frames per second", f.width, f.height, s.fps);
+            p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, note, FontId::monospace(11.0), DIM);
+        }
+    }
+
     fn top_bar(&self, ui: &mut egui::Ui, s: &Snapshot) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("xbox-eos").size(22.0).strong().color(AMBER));
@@ -246,6 +345,12 @@ impl Viewer {
             if ui.button("Restart (R)").clicked() {
                 self.send(Cmd::Reset);
             }
+            if ui.button("Save (F5)").clicked() {
+                self.send(Cmd::Save(QUICK.into()));
+            }
+            if ui.button("Load (F9)").clicked() {
+                self.send(Cmd::Load(QUICK.into()));
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, col) = match s.state {
@@ -261,6 +366,7 @@ impl Viewer {
                 stat(ui, "MIPS", &format!("{:.1}", s.mips));
                 ui.add_space(6.0);
                 sparkline(ui, &s.mips_history);
+                ui.add(egui::Label::new(RichText::new(&s.message).size(11.0).color(DIM)).truncate());
             });
         });
     }
@@ -404,20 +510,26 @@ fn signals(ui: &mut egui::Ui, s: &Snapshot) {
         }
     });
 
-    section(ui, "POST codes", "progress the boot code reports");
+    section(ui, "POST codes", "newest first");
     card(ui, |ui| {
         if s.post.is_empty() {
             ui.label(RichText::new("none yet").color(DIM));
         }
-        for (i, (code, at, stage)) in s.post.iter().enumerate() {
-            let last = i + 1 == s.post.len();
+        for (i, (code, at, stage)) in s.post.iter().rev().enumerate() {
+            let last = i == 0;
             ui.horizontal(|ui| {
                 ui.label(mono(format!("{code:02X}"), if last { TEAL } else { AMBER }));
                 let name = xe_machine::post_name(*code);
-                let name = if name.is_empty() { format!("from {}", stage.short()) } else { name.to_string() };
+                let name = match (name, stage) {
+                    ("", Stage::Other) => String::new(),
+                    ("", _) => format!("from {}", stage.short()),
+                    _ => name.to_string(),
+                };
                 ui.label(RichText::new(name).color(if last { TEXT } else { DIM }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(mono(human(*at), DIM));
+                    if *at != 0 {
+                        ui.label(mono(human(*at), DIM));
+                    }
                 });
             });
         }
@@ -490,6 +602,23 @@ fn devices(ui: &mut egui::Ui, s: &Snapshot) {
                 ui.label(mono(format!("{:#x}", a.value), DIM));
             });
         }
+    });
+}
+
+fn threads(ui: &mut egui::Ui, s: &Snapshot) {
+    section(ui, "Hardware threads", "three cores, two each");
+    card(ui, |ui| {
+        egui::Grid::new("threads").num_columns(4).spacing(vec2(18.0, 3.0)).show(ui, |ui| {
+            for (n, t) in s.threads.iter().enumerate() {
+                let (word, col) = if t.running { ("running", TEAL) } else { ("asleep", DIM) };
+                ui.label(mono(format!("{n}"), AMBER));
+                ui.label(RichText::new(word).color(col));
+                ui.label(mono(format!("{:08x}", t.pc), if t.running { TEXT } else { DIM }));
+                ui.label(RichText::new(t.stage.name()).color(DIM));
+                ui.label(mono(human(t.icount), DIM));
+                ui.end_row();
+            }
+        });
     });
 }
 

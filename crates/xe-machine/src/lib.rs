@@ -151,7 +151,7 @@ impl Stage {
             Stage::Cd => "CD (4BL) loaded by CB_B",
             Stage::Hypervisor => "hypervisor",
             Stage::Kernel => "kernel",
-            Stage::Title => "user mode (dashboard/title)",
+            Stage::Title => "programs (boot animation, dashboard, games)",
             Stage::Rom => "boot ROM",
             Stage::Other => "elsewhere",
         }
@@ -172,8 +172,9 @@ impl Stage {
         }
     }
 
-    /// Classify a physical fetch address under the given MSR.
-    pub fn of(pa: u64, msr_bits: u64) -> Stage {
+    /// Classify a fetch from `ea`, which translates to `pa`, under the
+    /// given MSR.
+    pub fn of(ea: u64, pa: u64, msr_bits: u64) -> Stage {
         use soc::phys;
         if (phys::SRAM..phys::SRAM + phys::SRAM_SIZE).contains(&pa)
             || (phys::SRAM_ALIAS..phys::SRAM_ALIAS + phys::SRAM_SIZE).contains(&pa)
@@ -188,7 +189,9 @@ impl Stage {
             Stage::Rom
         } else if msr_bits & msr::HV != 0 && msr_bits & msr::PR == 0 {
             Stage::Hypervisor
-        } else if msr_bits & msr::PR != 0 {
+        } else if msr_bits & msr::PR != 0 || msr_bits & msr::IR != 0 && (0x8200_0000..0xA000_0000).contains(&(ea as u32)) {
+            // Programs run in supervisor mode like the kernel and its
+            // libraries, but load above them.
             Stage::Title
         } else if msr_bits & msr::IR != 0 {
             Stage::Kernel
@@ -619,7 +622,7 @@ impl Machine {
     }
 
     pub fn note_stage(&mut self, t: usize) {
-        let mut st = Stage::of(self.ifetch_phys(t, self.cpus[t].pc), self.cpus[t].msr);
+        let mut st = Stage::of(self.cpus[t].pc, self.ifetch_phys(t, self.cpus[t].pc), self.cpus[t].msr);
         // CB_A starts low in SRAM and relocates itself to +0xC000; low
         // SRAM only means CB_B once CB_A has run from there.
         if st == Stage::CbA {
@@ -636,6 +639,18 @@ impl Machine {
                 hle::trust_hv_signature_checks(self);
             }
         }
+    }
+
+    pub fn save_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+        self.save(&mut w)?;
+        std::io::Write::flush(&mut w)
+    }
+
+    /// Resume from a saved state. On an error the machine is part old and
+    /// part new, so it must not be run.
+    pub fn load_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.load(&mut std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
     }
 
     /// The physical address of an instruction fetch on thread `t`.

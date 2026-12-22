@@ -1,6 +1,7 @@
 //! The emulator thread: owns the machine, runs it in slices, and publishes
 //! a snapshot of everything the window shows after each slice.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +14,8 @@ pub enum Cmd {
     Pause,
     Step(u64),
     Reset,
+    Save(PathBuf),
+    Load(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,13 @@ pub struct Access {
     pub addr: u64,
     pub size: usize,
     pub value: u64,
+}
+
+/// What the console is sending to the television.
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Everything the UI draws, copied out of the machine.
@@ -65,6 +75,21 @@ pub struct Snapshot {
     pub code: Vec<(u64, u32, String)>,
     /// Most recent instructions executed, oldest first.
     pub flow: Vec<(u64, u32, String)>,
+    pub screen: Option<Arc<Screen>>,
+    /// Frames the console has put on the screen each second.
+    pub fps: f32,
+    /// The outcome of the last save or load.
+    pub message: String,
+    pub threads: Vec<ThreadView>,
+    pub uart: String,
+}
+
+#[derive(Clone)]
+pub struct ThreadView {
+    pub running: bool,
+    pub pc: u64,
+    pub stage: Stage,
+    pub icount: u64,
 }
 
 impl Default for Snapshot {
@@ -99,6 +124,11 @@ impl Default for Snapshot {
             slb_len: 0,
             code: Vec::new(),
             flow: Vec::new(),
+            screen: None,
+            fps: 0.0,
+            message: String::new(),
+            threads: Vec::new(),
+            uart: String::new(),
         }
     }
 }
@@ -108,13 +138,13 @@ pub struct Worker {
     pub snap: Arc<Mutex<Snapshot>>,
 }
 
-pub fn spawn(cfg: BootConfig, autorun: bool, repaint: impl Fn() + Send + 'static) -> Worker {
+pub fn spawn(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, repaint: impl Fn() + Send + 'static) -> Worker {
     let (tx, rx) = channel();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
     std::thread::Builder::new()
         .name("emulator".into())
-        .spawn(move || run(cfg, autorun, rx, shared, repaint))
+        .spawn(move || run(cfg, resume, autorun, rx, shared, repaint))
         .expect("spawn emulator thread");
     Worker { tx, snap }
 }
@@ -126,11 +156,38 @@ struct Session {
     post_seen: Vec<(u8, u64, Stage)>,
     stop: Option<String>,
     mips_history: Vec<f32>,
+    screen: Option<Arc<Screen>>,
+    /// Swaps and draws when `screen` was read.
+    drawn: (u64, u64),
+    fps: f32,
+    message: String,
 }
 
 fn start(cfg: &BootConfig) -> Result<Session, String> {
     let p = xe_boot::prepare(cfg)?;
-    Ok(Session { m: p.machine, chain: p.chain, notes: p.notes, post_seen: Vec::new(), stop: None, mips_history: Vec::new() })
+    Ok(Session {
+        m: p.machine,
+        chain: p.chain,
+        notes: p.notes,
+        post_seen: Vec::new(),
+        stop: None,
+        mips_history: Vec::new(),
+        screen: None,
+        drawn: (0, 0),
+        fps: 0.0,
+        message: String::new(),
+    })
+}
+
+/// Replace the session's machine with a saved one.
+fn resume_from(s: &mut Session, cfg: &BootConfig, path: &Path) -> Result<(), String> {
+    let mut new = start(cfg)?;
+    new.m.load_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    new.message = format!("resumed {}", path.display());
+    // Codes from before the save have no arrival time.
+    new.post_seen = new.m.soc.post.iter().map(|&c| (c, 0, Stage::Other)).collect();
+    *s = new;
+    Ok(())
 }
 
 /// Start a session. On failure show why and try again at each restart
@@ -153,9 +210,15 @@ fn start_or_wait(
     }
 }
 
-fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
+fn run(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
     let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+    if let Some(p) = resume
+        && let Err(e) = resume_from(&mut s, &cfg, &p)
+    {
+        s.message = e;
+    }
     let mut running = autorun;
+    let mut frames = (Instant::now(), s.m.soc.gpu.swaps);
     // Instructions per slice, tuned to keep each slice near 25 ms.
     let mut slice: u64 = 200_000;
     let mut mips = 0.0;
@@ -195,7 +258,20 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
                     s = new;
                     running = autorun;
                     window = (Instant::now(), 0);
+                    frames = (Instant::now(), 0);
                     mips = 0.0;
+                }
+                Cmd::Save(p) => {
+                    s.message = match s.m.save_file(&p) {
+                        Ok(()) => format!("saved {}", p.display()),
+                        Err(e) => format!("{}: {e}", p.display()),
+                    };
+                }
+                Cmd::Load(p) => {
+                    if let Err(e) = resume_from(&mut s, &cfg, &p) {
+                        s.message = e;
+                    }
+                    frames = (Instant::now(), s.m.soc.gpu.swaps);
                 }
             }
         }
@@ -215,6 +291,11 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
                     s.mips_history.remove(0);
                 }
                 window = (Instant::now(), 0);
+            }
+            if frames.0.elapsed() >= Duration::from_secs(1) {
+                let now = s.m.soc.gpu.swaps;
+                s.fps = now.saturating_sub(frames.1) as f32 / frames.0.elapsed().as_secs_f32();
+                frames = (Instant::now(), now);
             }
             note_stop(&mut s, stop);
             if s.stop.is_some() {
@@ -238,6 +319,13 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
             } else {
                 RunState::Paused
             };
+            let drawn = (s.m.soc.gpu.swaps, s.m.soc.gpu.draws);
+            if (s.screen.is_none() || drawn != s.drawn)
+                && let Some(f) = s.m.soc.gpu.front()
+            {
+                s.drawn = drawn;
+                s.screen = Some(Arc::new(Screen { width: f.width, height: f.height, rgba: f.read(&s.m.soc.ram) }));
+            }
             let snap = capture(&mut s, state, if running { mips } else { 0.0 });
             *shared.lock().unwrap() = snap;
             last_publish = Instant::now();
@@ -324,5 +412,15 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         slb_len: c.slb.len(),
         code,
         flow,
+        screen: s.screen.clone(),
+        fps: s.fps,
+        message: s.message.clone(),
+        threads: m
+            .cpus
+            .iter()
+            .enumerate()
+            .map(|(t, c)| ThreadView { running: c.running, pc: c.pc, stage: Stage::of(c.pc, m.ifetch_phys(t, c.pc), c.msr), icount: c.icount })
+            .collect(),
+        uart: String::from_utf8_lossy(&m.soc.uart_out[m.soc.uart_out.len().saturating_sub(2000)..]).into_owned(),
     }
 }

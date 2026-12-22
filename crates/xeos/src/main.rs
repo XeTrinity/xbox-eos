@@ -240,7 +240,7 @@ fn disasm(o: &Opts, file: &str) -> Result<(), String> {
 }
 
 fn boot(o: &Opts) -> Result<(), String> {
-    use xe_machine::{State, Stop, Watch};
+    use xe_machine::{Stop, Watch};
 
     let mut cfg = xe_boot::BootConfig {
         nand: match o.get("nand") {
@@ -288,8 +288,7 @@ fn boot(o: &Opts) -> Result<(), String> {
     m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
 
     if let Some(p) = o.get("load") {
-        let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
-        m.load(&mut std::io::BufReader::with_capacity(1 << 20, f)).map_err(|e| format!("{p}: {e}"))?;
+        m.load_file(p.as_ref()).map_err(|e| format!("{p}: {e}"))?;
         println!("resumed {p} at instruction {}", m.icount);
     }
     let resumed_at = m.icount;
@@ -550,9 +549,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     if let Some(p) = o.get("save") {
-        let f = std::fs::File::create(p).map_err(|e| format!("{p}: {e}"))?;
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        m.save(&mut w).and_then(|_| std::io::Write::flush(&mut w)).map_err(|e| format!("{p}: {e}"))?;
+        m.save_file(p.as_ref()).map_err(|e| format!("{p}: {e}"))?;
         println!("saved the machine to {p} at instruction {}", m.icount);
     }
     if let Some(p) = o.get("dump-sram") {
