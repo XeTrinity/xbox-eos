@@ -170,9 +170,13 @@ impl Thread {
             Access::Read | Access::Write => self.msr & msr::DR != 0,
         };
         if relocate {
+            let ea32 = if self.sf() { ea } else { ea & 0xFFFF_FFFF };
+            if let Some(e) = self.tlb.iter().find(|e| ea32 >= e.ea && ea32 - e.ea < e.size) {
+                return Ok(e.pa + (ea32 - e.ea));
+            }
             return Err(Exc::Halt(Halt::Unsupported {
                 pc: self.pc,
-                what: format!("virtual address translation ({access:?} of {ea:#018x}); MMU not built yet"),
+                what: format!("no translation for {access:?} of {ea:#018x} (page tables not modeled yet)"),
             }));
         }
         // Real mode. In hypervisor state an EA with the top bit clear is
@@ -961,8 +965,18 @@ impl Thread {
                 let ea = ea_x & !(line - 1);
                 self.write_n(bus, ea, &vec![0u8; line as usize])?;
             }
-            // ---- MMU management: nothing cached yet, so invalidations are no-ops.
-            306 | 274 | 566 | 370 => self.priv_check()?, // tlbie tlbiel tlbsync tlbia
+            // ---- MMU management.
+            306 | 274 => {
+                // tlbie / tlbiel: drop windows covering the page in RB.
+                self.priv_check()?;
+                let ea = self.gpr[rb] & !0xFFF;
+                self.tlb.retain(|e| !(ea >= e.ea && ea - e.ea < e.size));
+            }
+            370 => {
+                self.priv_check()?; // tlbia
+                self.tlb.clear();
+            }
+            566 => self.priv_check()?, // tlbsync
             _ => return Err(self.unimpl(pc, i, &format!("opcode 31 xo {x}"))),
         }
         Ok(next)

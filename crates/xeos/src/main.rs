@@ -17,6 +17,7 @@ USAGE:
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
                       [--steps N] [--break ADDR] [--trace N] [--lax]
+                      [--dump-sram FILE]
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -255,7 +256,9 @@ fn boot(o: &Opts) -> Result<(), String> {
     soc.strict = o.get("lax").is_none();
     let mut m = Machine::new(soc);
     m.trace_len = o.num("trace", 48)? as usize;
-    xe_machine::hle_1bl(&mut m, dec, cb.header.entry)?;
+    let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
+    let key = cb.key.ok_or("CB has no key")?;
+    xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     println!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpu.pc);
 
     let steps = o.num("steps", 10_000_000)?;
@@ -274,6 +277,12 @@ fn boot(o: &Opts) -> Result<(), String> {
         Stop::Limit => println!("STOPPED: step limit"),
         Stop::Breakpoint(a) => println!("STOPPED: breakpoint {a:#x}"),
     }
+    if !m.soc.post.is_empty() {
+        println!("\n-- POST codes");
+        for c in &m.soc.post {
+            println!("  {c:02X}  {}", xe_machine::post_name(*c));
+        }
+    }
     println!("\n-- registers\n{}", m.cpu.reg_summary());
     println!("srr0={:016x} srr1={:016x} hrmor={:016x}", m.cpu.sprs[26], m.cpu.sprs[27], m.cpu.sprs[313]);
     if !m.soc.mmio_log.is_empty() {
@@ -283,5 +292,9 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     println!("\n-- last instructions\n{}", m.trace_dump());
+    if let Some(p) = o.get("dump-sram") {
+        std::fs::write(p, &m.soc.sram).map_err(|e| format!("{p}: {e}"))?;
+        println!("wrote SRAM to {p}");
+    }
     Ok(())
 }

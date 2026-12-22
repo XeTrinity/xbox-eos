@@ -20,7 +20,12 @@ pub mod phys {
     pub const SRAM_SIZE: u64 = 0x1_0000;
     /// eFuse rows, one 64-bit row every 0x200 bytes.
     pub const FUSES: u64 = 0x200_0002_0000;
-    pub const FUSES_SIZE: u64 = 0x1_0000;
+    pub const FUSES_SIZE: u64 = 12 * 0x200;
+    /// Hardware random number generator: each 64-bit read returns fresh bits.
+    pub const RNG: u64 = 0x200_0002_6000;
+    pub const RNG_SIZE: u64 = 0x100;
+    /// POST code register: boot code writes progress codes in the top byte.
+    pub const POST: u64 = 0x200_0006_1010;
     /// The NAND flash, memory-mapped read-only.
     pub const NAND: u64 = 0x200_C800_0000;
     pub const NAND_WINDOW: u64 = 0x0400_0000;
@@ -50,6 +55,15 @@ pub struct Soc {
     /// (filled in as boot code reveals what it expects).
     pub stub_regs: BTreeMap<u64, u64>,
     pub mmio_log: Vec<MmioAccess>,
+    /// RNG state (xorshift; deterministic so runs are reproducible).
+    pub rng_state: u64,
+    /// Every POST code written, in order.
+    pub post: Vec<u8>,
+    /// Register blocks modeled as plain latches (writes stored, reads
+    /// return the last value written, default 0), every access logged.
+    /// For on-die blocks whose function is not known yet.
+    pub latch_regions: Vec<(u64, u64, &'static str)>,
+    pub latches: BTreeMap<u64, u64>,
 }
 
 impl Soc {
@@ -62,6 +76,17 @@ impl Soc {
             strict: true,
             stub_regs: BTreeMap::new(),
             mmio_log: Vec::new(),
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            post: Vec::new(),
+            // On-die register space above the fuses/RNG. POST is handled
+            // before this. Narrowed into real devices as their behavior is
+            // learned.
+            latch_regions: vec![(
+                phys::FUSES + phys::FUSES_SIZE,
+                0x200_0010_0000 - (phys::FUSES + phys::FUSES_SIZE),
+                "on-die registers above the fuses",
+            )],
+            latches: BTreeMap::new(),
         }
     }
 
@@ -96,9 +121,28 @@ impl Soc {
         true
     }
 
+    fn latch_region(&self, addr: u64) -> bool {
+        self.latch_regions.iter().any(|&(b, l, _)| addr >= b && addr - b < l)
+    }
+
     fn mmio(&mut self, addr: u64, buf: &mut [u8], write: bool, data: &[u8]) -> Result<(), BusFault> {
         let size = buf.len().max(data.len());
         let fault = BusFault { addr, size: size as u8, write };
+        if self.latch_region(addr) && size <= 8 {
+            let value = if write {
+                let mut b = [0u8; 8];
+                b[8 - size..].copy_from_slice(data);
+                let v = u64::from_be_bytes(b);
+                self.latches.insert(addr, v);
+                v
+            } else {
+                let v = self.latches.get(&addr).copied().unwrap_or(0);
+                buf.copy_from_slice(&v.to_be_bytes()[8 - size..]);
+                v
+            };
+            self.mmio_log.push(MmioAccess { addr, size, write, value });
+            return Ok(());
+        }
         let value = if write {
             let mut b = [0u8; 8];
             b[8 - data.len().min(8)..].copy_from_slice(&data[..data.len().min(8)]);
@@ -138,6 +182,16 @@ impl Bus for Soc {
             buf.copy_from_slice(&self.sram[o..o + n]);
             return Ok(());
         }
+        if (phys::RNG..phys::RNG + phys::RNG_SIZE).contains(&addr) {
+            let mut x = self.rng_state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.rng_state = x;
+            let b = x.to_be_bytes();
+            buf.copy_from_slice(&b[8 - n.min(8)..]);
+            return Ok(());
+        }
         if (phys::FUSES..phys::FUSES + phys::FUSES_SIZE).contains(&addr) {
             return if self.fuse_read(addr, buf) { Ok(()) } else { Err(fault) };
         }
@@ -161,6 +215,10 @@ impl Bus for Soc {
         if addr >= phys::SRAM && addr + n as u64 <= phys::SRAM + phys::SRAM_SIZE {
             let o = (addr - phys::SRAM) as usize;
             self.sram[o..o + n].copy_from_slice(data);
+            return Ok(());
+        }
+        if addr == phys::POST && n == 8 {
+            self.post.push(data[0]);
             return Ok(());
         }
         if (phys::NAND..phys::NAND + phys::NAND_WINDOW).contains(&addr) {

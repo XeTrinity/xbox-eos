@@ -573,9 +573,25 @@ fn halts_report_what_was_hit() {
     // Unmapped physical memory.
     t.pc = 0x10_0000;
     assert!(matches!(t.step(&mut ram), Err(Halt::Bus { .. })));
-    // Relocation on: no MMU yet.
+    // Relocation on with no translation for the address.
     t.pc = CODE;
     t.msr |= msr::IR;
+    assert!(matches!(t.step(&mut ram), Err(Halt::Unsupported { .. })));
+}
+
+#[test]
+fn tlb_window_translates_and_tlbiel_drops_it() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    // EA 0x0200_0000.. maps to PA 0x4000..
+    ram.load_words(0x4000, &[li(3, 1), x(31, 0, 0, 4, 274, false) /* tlbiel r4 */, nop()]);
+    let mut t = thread();
+    t.msr |= msr::IR;
+    t.tlb.push(xe_cpu::TlbEntry { ea: 0x0200_0000, size: 0x1000, pa: 0x4000 });
+    t.gpr[4] = 0x0200_0000;
+    t.pc = 0x0200_0000;
+    t.run(&mut ram, 2).unwrap();
+    assert_eq!(t.gpr[3], 1);
+    assert!(t.tlb.is_empty());
     assert!(matches!(t.step(&mut ram), Err(Halt::Unsupported { .. })));
 }
 

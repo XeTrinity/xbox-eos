@@ -107,6 +107,19 @@ pub struct Thread {
     pub icount: u64,
     /// Pending interrupt lines, see [`irq`].
     pub irq: u32,
+    /// Translations used when MSR[IR] / MSR[DR] are set. This is a
+    /// minimal stand-in for the MMU: explicit EA->PA windows, such as the
+    /// page the boot ROM sets up before entering CB. A miss stops the
+    /// machine, naming the address.
+    pub tlb: Vec<TlbEntry>,
+}
+
+/// One translation window: `size` bytes at effective `ea` map to real `pa`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlbEntry {
+    pub ea: u64,
+    pub size: u64,
+    pub pa: u64,
 }
 
 /// Interrupt lines a harness (or the decrementer) can raise.
@@ -142,6 +155,7 @@ impl Thread {
             reservation: None,
             icount: 0,
             irq: 0,
+            tlb: Vec::new(),
         };
         t.sprs[spr::PIR as usize] = pir;
         // Xenon processor version (DD2-era part). Revisions differ; the

@@ -57,6 +57,10 @@ pub enum KeySource {
     Salt { parent: String },
     /// HMAC(parent, salt || cpu_key)
     SaltCpu { parent: String },
+    /// HMAC(parent, salt || cpu_key || first 16 bytes of the parent
+    /// loader's header with its flags zeroed). Used by CB_A for CB_B
+    /// (observed in CB_A 13181).
+    SaltCpuHeader { parent: String },
 }
 
 impl std::fmt::Display for KeySource {
@@ -64,6 +68,9 @@ impl std::fmt::Display for KeySource {
         match self {
             KeySource::Salt { parent } => write!(f, "HMAC-SHA1({parent}, salt)"),
             KeySource::SaltCpu { parent } => write!(f, "HMAC-SHA1({parent}, salt || CPU key)"),
+            KeySource::SaltCpuHeader { parent } => {
+                write!(f, "HMAC-SHA1({parent}, salt || CPU key || parent header)")
+            }
         }
     }
 }
@@ -88,6 +95,18 @@ pub struct Loader {
 pub struct ParentKey {
     pub name: String,
     pub key: [u8; 16],
+    /// First 16 bytes of the loader this key decrypted (flags zeroed),
+    /// when the key came from a loader.
+    pub header: Option<[u8; 16]>,
+}
+
+/// The header context a loader mixes into its child's key: the first 16
+/// bytes of its own header with the flags field (bytes 6-7) cleared.
+pub fn header_context(raw: &[u8]) -> [u8; 16] {
+    let mut h: [u8; 16] = raw[..16].try_into().unwrap();
+    h[6] = 0;
+    h[7] = 0;
+    h
 }
 
 pub fn decrypt_with(raw: &[u8], key: &[u8; 16]) -> Vec<u8> {
@@ -150,6 +169,10 @@ pub fn try_decrypt(
         let mut variants = vec![(derive(&p.key, &header.salt, None), KeySource::Salt { parent: p.name.clone() })];
         if let Some(c) = cpu_key {
             variants.push((derive(&p.key, &header.salt, Some(c)), KeySource::SaltCpu { parent: p.name.clone() }));
+            if let Some(h) = &p.header {
+                let mac = hmac_sha1(&p.key, &[&header.salt, c, h]);
+                variants.push((mac[..16].try_into().unwrap(), KeySource::SaltCpuHeader { parent: p.name.clone() }));
+            }
         }
         for (key, src) in variants {
             let dec = decrypt_with(raw, &key);
@@ -215,11 +238,11 @@ pub fn walk_chain(
     // parent for the ones after it.
     let mut parents: Vec<ParentKey> = Vec::new();
     match onebl {
-        Some(k) => parents.push(ParentKey { name: "1BL key".into(), key: *k }),
+        Some(k) => parents.push(ParentKey { name: "1BL key".into(), key: *k, header: None }),
         None => notes.push("no 1BL key: the boot chain cannot be decrypted (see docs/KEYS.md)".into()),
     }
     if let Some(c) = cpu_key {
-        parents.push(ParentKey { name: "CPU key".into(), key: *c });
+        parents.push(ParentKey { name: "CPU key".into(), key: *c, header: None });
     }
     for (i, l) in loaders.iter_mut().enumerate() {
         if parents.is_empty() {
@@ -231,7 +254,11 @@ pub fn walk_chain(
                 l.key_source = Some(src);
                 l.decrypted = Some(dec);
                 l.score = score;
-                parents.push(ParentKey { name: format!("{}#{i} key", l.header.name()), key });
+                parents.push(ParentKey {
+                    name: format!("{}#{i} key", l.header.name()),
+                    key,
+                    header: Some(header_context(&l.raw)),
+                });
             }
             None => notes.push(format!(
                 "{} at {:#x}: no candidate key produced plausible code",
