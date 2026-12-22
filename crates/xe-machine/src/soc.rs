@@ -95,7 +95,8 @@ pub struct MmioAccess {
     pub value: u64,
 }
 
-/// Which stores to memory to report.
+/// Which accesses to report: stores to memory, and loads and stores of
+/// device registers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Watch {
     Range(u64, u64),
@@ -130,7 +131,7 @@ pub struct Soc {
     /// For on-die blocks whose function is not known yet.
     pub latch_regions: Vec<(u64, u64, &'static str)>,
     pub latches: BTreeMap<u64, u64>,
-    /// Stores to report, and the latest one that matched: address, data.
+    /// Accesses to report, and the latest one that matched: address, data.
     pub watch: Option<Watch>,
     pub watch_hit: Option<(u64, Vec<u8>)>,
     pub smc: crate::smc::Smc,
@@ -142,6 +143,7 @@ pub struct Soc {
     pub gpu: crate::gpu::Gpu,
     pub usb: crate::usb::Usb,
     pub enet: crate::enet::Enet,
+    pub audio: crate::audio::Audio,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
     pub code: crate::code::CodeMap,
@@ -183,6 +185,7 @@ impl Soc {
             gpu: Default::default(),
             usb: Default::default(),
             enet: Default::default(),
+            audio: Default::default(),
             nand_spare: Vec::new(),
             code: Default::default(),
         };
@@ -259,6 +262,17 @@ impl Soc {
         self.usb_irq();
     }
 
+    pub fn audio_tick(&mut self, ticks: u64) {
+        self.audio.tick(ticks, &self.ram);
+        self.audio_irq();
+    }
+
+    fn audio_irq(&mut self) {
+        if std::mem::take(&mut self.audio.irq_request) {
+            self.bridge_irq(crate::audio::IRQ);
+        }
+    }
+
     /// Plug the controller in or pull it out.
     pub fn plug_pad(&mut self, on: bool) {
         self.usb.plug(on);
@@ -323,6 +337,9 @@ impl Soc {
     pub const MMIO_LOG_LEN: usize = 4096;
 
     fn log_access(&mut self, a: MmioAccess) {
+        if self.watch.is_some() {
+            self.check_watch(a.addr, &a.value.to_be_bytes()[8 - a.size.min(8)..]);
+        }
         let c = self.mmio_counts.entry(a.addr & !0xFFF).or_default();
         if a.write { c.1 += 1 } else { c.0 += 1 }
         if self.mmio_log.len() == Self::MMIO_LOG_LEN {
@@ -387,6 +404,20 @@ impl Soc {
                 v
             } else {
                 let v = self.usb.read(addr);
+                buf.copy_from_slice(&v.to_le_bytes());
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            return Ok(());
+        }
+        if crate::audio::Audio::handles(addr) && size == 4 {
+            let value = if write {
+                let v = u32::from_le_bytes(data.try_into().unwrap());
+                self.audio.write(addr, v);
+                self.audio_irq();
+                v
+            } else {
+                let v = self.audio.read(addr);
                 buf.copy_from_slice(&v.to_le_bytes());
                 v
             };
@@ -686,5 +717,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, nand_spare, code,
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, nand_spare, code,
 } skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

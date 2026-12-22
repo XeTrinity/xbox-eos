@@ -19,10 +19,10 @@ USAGE:
                       [--interpret]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
-                      [--frame FILE.png] [--draws FILE.txt [--draw-images DIR]]
+                      [--frame FILE.png] [--wav FILE.wav] [--draws FILE.txt [--draw-images DIR]]
                       [--blind FROM-TO] [--pad COUNT:plug|pull|BUTTON,...]
                       [--save FILE.state] [--load FILE.state]
-                      [--watch PHYS[:LEN]] [--watch-bytes HEX]
+                      [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -280,6 +280,9 @@ fn boot(o: &Opts) -> Result<(), String> {
         m.soc.gpu.capture = Some(Vec::new());
         m.soc.gpu.capture_images = o.get("draw-images").is_some();
     }
+    if o.get("wav").is_some() {
+        m.soc.audio.out = Some(Vec::new());
+    }
     if let Some(w) = o.get("watch") {
         let (a, n) = w.split_once(':').unwrap_or((w, "4"));
         let a = parse_num(a)?;
@@ -520,8 +523,8 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     if !m.watch_log.is_empty() {
-        println!("\n-- watched stores: {}", m.watch_log.len());
-        for (t, at, pc, addr, data) in m.watch_log.iter().take(200) {
+        println!("\n-- watched accesses: {}", m.watch_log.len());
+        for (t, at, pc, addr, data) in m.watch_log.iter().take(o.num("watch-len", 200)? as usize) {
             println!("  t{t} @{at:>10} pc {pc:08x} -> {addr:08x} {}", data.iter().map(|b| format!("{b:02x}")).collect::<String>());
         }
     }
@@ -571,6 +574,10 @@ fn boot(o: &Opts) -> Result<(), String> {
             }
             None => println!("no front buffer yet"),
         }
+    }
+    if let (Some(p), Some(frames)) = (o.get("wav"), &m.soc.audio.out) {
+        std::fs::write(p, wav(frames)).map_err(|e| format!("{p}: {e}"))?;
+        println!("wrote {:.2} s of sound to {p}", frames.len() as f64 / xe_machine::audio::SAMPLE_RATE as f64);
     }
     if let Some(p) = o.get("save") {
         m.save_file(p.as_ref()).map_err(|e| format!("{p}: {e}"))?;
@@ -643,6 +650,24 @@ fn draw_report(draws: &[xe_machine::gpu::DrawState]) -> String {
         last = Some(d);
     }
     s
+}
+
+/// A 16-bit stereo WAV file.
+fn wav(frames: &[[i16; 2]]) -> Vec<u8> {
+    let rate = xe_machine::audio::SAMPLE_RATE;
+    let bytes = 4 * frames.len() as u32;
+    let mut w = Vec::with_capacity(44 + bytes as usize);
+    w.extend(b"RIFF");
+    w.extend((36 + bytes).to_le_bytes());
+    w.extend(b"WAVEfmt ");
+    w.extend(16u32.to_le_bytes());
+    w.extend([1u16, 2].map(u16::to_le_bytes).concat());
+    w.extend([rate, 4 * rate].map(u32::to_le_bytes).concat());
+    w.extend([4u16, 16].map(u16::to_le_bytes).concat());
+    w.extend(b"data");
+    w.extend(bytes.to_le_bytes());
+    w.extend(frames.iter().flatten().flat_map(|s| s.to_le_bytes()));
+    w
 }
 
 fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
