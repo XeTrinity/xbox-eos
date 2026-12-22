@@ -142,9 +142,22 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 
 ## Kernel (17502), in progress
 
-- POST 0x60-0x68 within the first ~10 M kernel instructions. The kernel
-  probes PCI configuration space through 0x7FED_xxxx and talks to the
-  interrupt controller at 0x200_0005_xxxx and the SMC.
-- **Current stop:** a spin at 0x8015_E4F4. It waits for the word at
-  0x801A_5748 to become 5. This most likely waits for the other hardware
-  threads to start (only thread 0 is emulated). Not yet confirmed.
+- **Software TLB replacement.** The refill handler takes the way to replace
+  from SPR 946. If that register always reads the same way, a code page and
+  a data page of one class evict each other forever.
+- **CPU clock change.** The hypervisor reprograms the PLL through
+  0x200_0006_1188, waits for the lock bit (0x2000) in 0x200_0005_6020 to
+  drop and return, and can sleep until the relock interrupt (0x1_0000).
+- **On-screen errors.** The routine at 0x800B_ED90 shows the console's Exx
+  errors. Its argument's low byte is the number (0x4A = E74), and it also
+  sends the code to the SMC with command 0x9A. When a boot goes wrong, break
+  there: a second thread reporting another error can crash later code and
+  hide the first cause.
+- **E77** is the Ethernet PHY. The kernel resets it through the MDIO port at
+  0xEA00_1444 and accepts PHY id 1 of 0x15, 0x22, 0x4D, 0x141 or 0x143.
+- **E74** comes from the EDRAM test at 0x800C_CC00: a state machine that
+  programs the memory interface (GPU registers 0x3C04..0x3CB4), draws
+  patterns, resolves them to memory and compares.
+- GPU register 0x281C bit 1 follows bit 24 of 0x6028. Registers 0x7950 and
+  0x7954 are the video encoder's address and data; the kernel waits for the
+  address to change after a write. Both are inferred from its polling loops.

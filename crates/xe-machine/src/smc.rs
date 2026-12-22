@@ -63,7 +63,7 @@ pub fn command_name(id: u8) -> &'static str {
         0x95 => "set IR address",
         0x98 => "set DVD tray secure",
         0x99 => "set ring LEDs",
-        0x9A => "set RTC wake",
+        0x9A => "report boot/error code",
         _ => "unknown",
     }
 }
@@ -82,6 +82,9 @@ pub struct Smc {
     /// Set when the SMC wants to interrupt the CPU; the SoC raises the
     /// bridge interrupt and clears it.
     pub irq_request: bool,
+    /// Another reply followed the one just read: announce it once the
+    /// current interrupt is acknowledged.
+    more: bool,
 }
 
 impl Smc {
@@ -129,7 +132,12 @@ impl Smc {
                 }
             }
             TX_DATA => self.tx.extend_from_slice(&v.to_be_bytes()),
-            INT_ACK => self.int_status &= !v,
+            INT_ACK => {
+                self.int_status &= !v;
+                if self.more && self.int_status & INT_REPLY == 0 {
+                    self.announce();
+                }
+            }
             RX_STATUS => {
                 if v & READY != 0 {
                     self.rx_open = true;
@@ -138,6 +146,10 @@ impl Smc {
                     self.rx_open = false;
                     self.rx.pop_front();
                     self.rx_pos = 0;
+                    self.more = !self.rx.is_empty();
+                    if self.more && self.int_status & INT_REPLY == 0 {
+                        self.announce();
+                    }
                 }
             }
             _ => {}
@@ -149,6 +161,11 @@ impl Smc {
         m[..bytes.len()].copy_from_slice(bytes);
         self.log.push(SmcMessage { to_smc: false, bytes: m });
         self.rx.push_back(m);
+        self.announce();
+    }
+
+    fn announce(&mut self) {
+        self.more = false;
         self.int_status |= INT_REPLY;
         self.irq_request = true;
     }
@@ -227,6 +244,24 @@ mod tests {
         assert_eq!(&r[..4], &[0x12, 0x41, 0x02, 0x03]);
         assert!(recv(&mut s).is_none());
         assert_eq!(s.log.len(), 2);
+    }
+
+    #[test]
+    fn a_second_queued_reply_interrupts_again() {
+        let mut s = Smc::default();
+        let mut q = [0u8; 16];
+        for id in [0x07, 0x12] {
+            q[0] = id;
+            send(&mut s, q);
+        }
+        s.irq_request = false; // both raises coalesced into one interrupt
+        assert_eq!(recv(&mut s).unwrap()[0], 0x07);
+        s.write32(INT_ACK, INT_REPLY);
+        assert!(s.irq_request && s.int_status & INT_REPLY != 0);
+        s.irq_request = false;
+        assert_eq!(recv(&mut s).unwrap()[0], 0x12);
+        s.write32(INT_ACK, INT_REPLY);
+        assert!(!s.irq_request && s.int_status == 0);
     }
 
     #[test]

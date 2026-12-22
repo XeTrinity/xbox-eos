@@ -178,3 +178,60 @@ fn vmx128_forms() {
     assert_eq!(t.vr[66], vwords([4, 3, 2, 1]));
     assert_eq!(t.vr[3], vwords([2, 0xB, 0xC, 0xD]));
 }
+
+#[test]
+fn stfs_truncates() {
+    let mut t = thread();
+    t.fpr[1] = f(1.0 + 3.0 * 2f64.powi(-25));
+    t.fpr[2] = f(2f64.powi(-140)); // a single-precision denormal
+    t.gpr[3] = 0x8000;
+    let ram = run(&mut t, &[xe_cpu::asm::stfs(1, 3, 0), xe_cpu::asm::stfs(2, 3, 4)]);
+    assert_eq!(ram.mem[0x8000..0x8004], 0x3F80_0000u32.to_be_bytes());
+    assert_eq!(ram.mem[0x8004..0x8008], 2f32.powi(-140).to_bits().to_be_bytes());
+}
+
+#[test]
+fn overflow_from_finite_operands_sets_ox() {
+    let mut t = thread();
+    t.fpr[1] = f(f64::MAX);
+    run(&mut t, &[a_form(63, 2, 1, 1, 0, 21)]);
+    assert_eq!(f64::from_bits(t.fpr[2]), f64::INFINITY);
+    assert_ne!(t.fpscr & (1 << 28), 0);
+    let mut t = thread();
+    t.fpr[1] = f(f64::INFINITY);
+    run(&mut t, &[a_form(63, 2, 1, 1, 0, 21)]);
+    assert_eq!(t.fpscr & (1 << 28), 0, "infinity in, infinity out is not an overflow");
+}
+
+#[test]
+fn vmx128_halfword_unpack() {
+    let mut t = thread();
+    t.vr[2] = 0x8000_7FFF_0000_0001_1111_2222_3333_FFFF;
+    let op6 = |d: u32, b: u32, xo: u32| (6 << 26) | (d << 21) | (b << 11) | xo;
+    run(&mut t, &[op6(3, 2, 0x7A0), op6(4, 2, 0x7E0)]);
+    assert_eq!(t.vr[3], 0xFFFF_8000_0000_7FFF_0000_0000_0000_0001);
+    assert_eq!(t.vr[4], 0x0000_1111_0000_2222_0000_3333_FFFF_FFFF);
+}
+
+#[test]
+fn vmx_float_edge_cases() {
+    let splat = |w: u32| w as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    let (pz, nz) = (splat(0), splat(0x8000_0000));
+    let mut t = thread();
+    t.vr[1] = pz;
+    t.vr[2] = nz;
+    t.vr[3] = splat(0x3F80_0000);
+    t.vr[4] = splat(0x7FC0_0001);
+    t.vr[5] = splat(0x7FC0_0002);
+    let vx = |d: u32, a: u32, b: u32, xo: u32| (4 << 26) | (d << 21) | (a << 16) | (b << 11) | xo;
+    run(&mut t, &[
+        vx(10, 1, 2, 1034), // vmaxfp(+0, -0)
+        vx(11, 2, 1, 1034),
+        vx(12, 2, 1, 1098), // vminfp(-0, +0)
+        vx(13, 1, 2, 1098),
+        vx(14, 3, 4, 46 | 5 << 6), // vmaddfp: vB's NaN wins over vC's
+    ]);
+    assert_eq!((t.vr[10], t.vr[11]), (pz, pz));
+    assert_eq!((t.vr[12], t.vr[13]), (nz, nz));
+    assert_eq!(t.vr[14], splat(0x7FC0_0001));
+}

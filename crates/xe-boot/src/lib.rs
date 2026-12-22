@@ -91,11 +91,10 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     let n = Nand::open(raw, &keys)?;
     let rows = fuses::parse(&std::fs::read_to_string(&cfg.fuses).map_err(|e| format!("{}: {e}", cfg.fuses.display()))?)?;
     let mut notes = Vec::new();
-    if let Some(cpu) = keys.cpu {
-        if fuses::cpu_key(&rows) != cpu {
+    if let Some(cpu) = keys.cpu
+        && fuses::cpu_key(&rows) != cpu {
             notes.push("warning: the CPU key in the fuses does not match keys.toml".into());
         }
-    }
     let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
     let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
     let chain = n

@@ -13,9 +13,10 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and the running findings in
 [docs/BOOT_LOG.md](docs/BOOT_LOG.md).
 
 Today the emulator boots a real Corona NAND through the console's own
-CB_A, CB_B (hardware init), CD and hypervisor. It reaches the kernel,
-which runs to POST code 0x68 (about 315 M instructions) and then waits for
-the other hardware threads.
+CB_A, CB_B (hardware init), CD and hypervisor into the kernel, with all six
+hardware threads running. The kernel then tests the GPU's EDRAM by drawing
+patterns and reading them back. The GPU model does not draw yet, so that
+test fails and the console reports its own error E74.
 
 ## Layout
 

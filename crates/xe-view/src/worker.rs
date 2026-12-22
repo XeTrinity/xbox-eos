@@ -133,15 +133,28 @@ fn start(cfg: &BootConfig) -> Result<Session, String> {
     Ok(Session { m: p.machine, chain: p.chain, notes: p.notes, post_seen: Vec::new(), stop: None, mips_history: Vec::new() })
 }
 
-fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
-    let mut s = match start(&cfg) {
-        Ok(s) => s,
-        Err(e) => {
-            shared.lock().unwrap().error = Some(e);
-            repaint();
-            return;
+/// Start a session. On failure show why and try again at each restart
+/// request; None when the window has closed.
+fn start_or_wait(
+    cfg: &BootConfig,
+    rx: &Receiver<Cmd>,
+    shared: &Mutex<Snapshot>,
+    repaint: &impl Fn(),
+) -> Option<Session> {
+    loop {
+        match start(cfg) {
+            Ok(s) => return Some(s),
+            Err(e) => {
+                shared.lock().unwrap().error = Some(e);
+                repaint();
+                while !matches!(rx.recv().ok()?, Cmd::Reset) {}
+            }
         }
-    };
+    }
+}
+
+fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
+    let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
     let mut running = autorun;
     // Instructions per slice, tuned to keep each slice near 25 ms.
     let mut slice: u64 = 200_000;
@@ -177,15 +190,13 @@ fn run(cfg: BootConfig, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snap
                         note_stop(&mut s, stop);
                     }
                 }
-                Cmd::Reset => match start(&cfg) {
-                    Ok(new) => {
-                        s = new;
-                        running = autorun;
-                        window = (Instant::now(), 0);
-                        mips = 0.0;
-                    }
-                    Err(e) => shared.lock().unwrap().error = Some(e),
-                },
+                Cmd::Reset => {
+                    let Some(new) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+                    s = new;
+                    running = autorun;
+                    window = (Instant::now(), 0);
+                    mips = 0.0;
+                }
             }
         }
 

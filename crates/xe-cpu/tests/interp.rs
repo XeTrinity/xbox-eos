@@ -330,20 +330,97 @@ fn intervening_store_kills_reservation() {
 }
 
 #[test]
-fn dcbz_zeroes() {
-    let mut ram = FlatRam::new(0, 0x10000);
-    for i in 0..256 {
-        ram.mem[DATA as usize + i] = 0xFF;
+fn dcbz_zeroes_the_whole_128_byte_line() {
+    for insn in [dcbz(0, 3), dcbz128(0, 3)] {
+        let mut ram = FlatRam::new(0, 0x10000);
+        ram.mem[DATA as usize..DATA as usize + 0x180].fill(0xFF);
+        let mut t = thread();
+        t.gpr[3] = DATA + 0x80 + 0x24;
+        ram.load_words(CODE, &[insn]);
+        t.pc = CODE;
+        t.run(&mut ram, 1).unwrap();
+        let line = |n: usize| &ram.mem[DATA as usize + 0x80 * n..DATA as usize + 0x80 * (n + 1)];
+        assert!(line(1).iter().all(|&b| b == 0));
+        assert!(line(0).iter().chain(line(2)).all(|&b| b == 0xFF));
     }
+}
+
+#[test]
+fn tlb_slots_evict_and_the_hint_rotates_ways() {
     let mut t = thread();
-    t.gpr[3] = DATA + 0x20 + 4; // misaligned: zeroes the containing block
-    t.gpr[4] = DATA + 0x80;
-    ram.load_words(CODE, &[dcbz(0, 3), dcbz128(0, 4)]);
+    // Refill one congruence class the way the hypervisor does: way from
+    // the hint, then index, real page, virtual page.
+    let refill = [mfspr(5, 946), or(5, 5, 6), mtspr(947, 5), mtspr(949, 7), mtspr(948, 8)];
+    t.gpr[6] = 0x3 << 4;
+    for n in 1..=5u64 {
+        t.gpr[7] = n << 16;
+        t.gpr[8] = n << 7 | 5; // valid, large (64 KB)
+        run_prog(&mut t, &refill);
+    }
+    let mapped: Vec<u64> = t.tlb.iter().map(|e| e.pa >> 16).collect();
+    assert_eq!(mapped, [2, 3, 4, 5], "four ways: the fifth load replaces the first");
+}
+
+/// EA 0x2000 -> 0x4000 and EA 0x3000 -> 0x9000: neighbours in effective
+/// space, apart in real memory.
+fn split_pages(t: &mut Thread) {
+    t.msr |= msr::DR;
+    t.tlb.push(xe_cpu::TlbEntry::window(0x2000, 0x1000, 0x4000));
+    t.tlb.push(xe_cpu::TlbEntry::window(0x3000, 0x1000, 0x9000));
+}
+
+#[test]
+fn accesses_crossing_a_page_translate_both_pages() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.mem[0x4FFE..0x5002].copy_from_slice(&[0x11, 0x22, 0xEE, 0xEE]);
+    ram.mem[0x9000..0x9002].copy_from_slice(&[0x33, 0x44]);
+    let mut t = thread();
+    split_pages(&mut t);
+    t.gpr[4] = 0x2FFE;
+    t.gpr[5] = 0xAABB_CCDD;
+    ram.load_words(CODE, &[lwz(3, 4, 0), stw(5, 4, 0)]);
     t.pc = CODE;
     t.run(&mut ram, 2).unwrap();
-    assert!(ram.mem[DATA as usize + 0x20..DATA as usize + 0x40].iter().all(|&b| b == 0));
-    assert_eq!(ram.mem[DATA as usize + 0x40], 0xFF);
-    assert!(ram.mem[DATA as usize + 0x80..DATA as usize + 0x100].iter().all(|&b| b == 0));
+    assert_eq!(t.gpr[3], 0x1122_3344);
+    assert_eq!(ram.mem[0x4FFE..0x5002], [0xAA, 0xBB, 0xEE, 0xEE]);
+    assert_eq!(ram.mem[0x9000..0x9002], [0xCC, 0xDD]);
+}
+
+#[test]
+fn store_faulting_on_its_second_page_writes_nothing() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    let mut t = thread();
+    split_pages(&mut t);
+    t.tlb.pop();
+    t.gpr[4] = 0x2FFE;
+    t.gpr[5] = 0xAABB_CCDD;
+    ram.load_words(CODE, &[stw(5, 4, 0)]);
+    t.pc = CODE;
+    t.run(&mut ram, 1).unwrap();
+    assert_eq!(t.pc, 0x300);
+    assert_eq!(t.sprs[spr::DAR as usize], 0x3000);
+    assert_eq!(ram.mem[0x4FFE..0x5000], [0, 0]);
+}
+
+#[test]
+fn string_loads_and_stores() {
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.mem[DATA as usize..DATA as usize + 7].copy_from_slice(b"abcdefg");
+    let mut t = thread();
+    t.gpr[4] = DATA;
+    t.gpr[6] = DATA + 0x100;
+    t.gpr[31] = u64::MAX;
+    t.xer.bc = 5;
+    // Registers wrap from r31 to r0.
+    ram.load_words(CODE, &[lswi(31, 4, 7), stswi(31, 6, 7), lswx(10, 0, 4), stswx(10, 6, 7)]);
+    t.gpr[7] = 0x10;
+    t.pc = CODE;
+    t.run(&mut ram, 4).unwrap();
+    assert_eq!(t.gpr[31], 0x6162_6364);
+    assert_eq!(t.gpr[0], 0x6566_6700);
+    assert_eq!(&ram.mem[DATA as usize + 0x100..DATA as usize + 0x108], b"abcdefg\0");
+    assert_eq!((t.gpr[10], t.gpr[11]), (0x6162_6364, 0x6500_0000));
+    assert_eq!(&ram.mem[DATA as usize + 0x110..DATA as usize + 0x116], b"abcde\0");
 }
 
 #[test]
@@ -619,7 +696,7 @@ fn software_tlb_load_and_slb_translate() {
     t.pc = CODE;
     t.run(&mut ram, 2).unwrap();
     assert_eq!(t.slb.len(), 1);
-    assert_eq!(t.tlb, vec![xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000 }]);
+    assert_eq!(t.tlb, vec![xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000, slot: t.tlb[0].slot }]);
     t.msr |= msr::DR;
     t.step(&mut ram).unwrap();
     assert_eq!(t.gpr[6], 0x1234_5678);
@@ -632,7 +709,7 @@ fn tlb_window_translates_and_tlbiel_drops_it() {
     ram.load_words(0x4000, &[li(3, 1), x(31, 0, 0, 4, 274, false) /* tlbiel r4 */, nop()]);
     let mut t = thread();
     t.msr |= msr::IR;
-    t.tlb.push(xe_cpu::TlbEntry { ea: 0x0200_0000, size: 0x1000, pa: 0x4000 });
+    t.tlb.push(xe_cpu::TlbEntry::window(0x0200_0000, 0x1000, 0x4000));
     t.gpr[4] = 0x0200_0000;
     t.pc = 0x0200_0000;
     t.run(&mut ram, 2).unwrap();

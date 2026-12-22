@@ -186,3 +186,7 @@ pub fn tw(to: u32, ra: Reg, rb: Reg) -> u32 { x(31, to, ra, rb, 4, false) }
 pub fn twi(to: u32, ra: Reg, si: i16) -> u32 { d(3, to, ra, si as u16) }
 pub fn sync() -> u32 { x(31, 0, 0, 0, 598, false) }
 pub fn isync() -> u32 { x(19, 0, 0, 0, 150, false) }
+pub fn lswi(rt: Reg, ra: Reg, nb: u32) -> u32 { x(31, rt, ra, nb, 597, false) }
+pub fn stswi(rs: Reg, ra: Reg, nb: u32) -> u32 { x(31, rs, ra, nb, 725, false) }
+pub fn lswx(rt: Reg, ra: Reg, rb: Reg) -> u32 { x(31, rt, ra, rb, 533, false) }
+pub fn stswx(rs: Reg, ra: Reg, rb: Reg) -> u32 { x(31, rs, ra, rb, 661, false) }

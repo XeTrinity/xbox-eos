@@ -79,11 +79,10 @@ fn main() -> eframe::Result {
         i += 1;
     }
     cfg.trace_len = 32;
-    if !nand_given {
-        if let Some(p) = xe_boot::find_default_nand(std::path::Path::new("user")) {
+    if !nand_given
+        && let Some(p) = xe_boot::find_default_nand(std::path::Path::new("user")) {
             cfg.nand = p;
         }
-    }
     let snap = snap.map(|(p, _)| (p, after));
     let nand_name = cfg.nand.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 

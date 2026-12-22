@@ -5,6 +5,7 @@
 //! address no device claims stops the machine (in strict mode), so every
 //! halt names the next piece of hardware to build.
 
+pub mod enet;
 pub mod fuses;
 pub mod gpu;
 pub mod smc;
@@ -30,12 +31,15 @@ pub const QUANTUM: u64 = 2048;
 
 /// Time base ticks between clock interrupts. The kernel's tick handler
 /// advances its clock by 1 ms per interrupt; the real time base runs at
-/// 50 MHz, so 1 ms is 50,000 ticks. (The emulated time base advances one
-/// tick per instruction per thread.)
+/// 50 MHz, so 1 ms is 50,000 ticks.
 pub const CLOCK_PERIOD: u64 = 50_000;
+/// Instructions each running thread executes per time base tick. A tick
+/// is 64 cycles of the 3.2 GHz CPU; this assumes about one instruction
+/// every four cycles.
+pub const INSNS_PER_TICK: u64 = 16;
 /// A slice this short that ends in a spin-wait hint counts as idle.
 const SPIN_SLICE: u64 = 64;
-/// Ticks to skip when every thread spins and the clock is off.
+/// Most ticks to skip when every thread spins and the clock is off.
 const SPIN_SKIP: u64 = 10_000;
 /// The PCI bridge interrupt the clock uses.
 pub const CLOCK_IRQ: u64 = 0;
@@ -48,8 +52,8 @@ const GPU_POLL: u64 = 5_000;
 ///
 /// Threads run round-robin in slices on one host thread, so runs are
 /// deterministic. Time is shared: after each slice every thread's time
-/// base and decrementers advance by the slice length divided by the number
-/// of running threads (they run side by side on the real chip).
+/// base and decrementers advance by the slice's share of machine time (the
+/// running threads work side by side on the real chip).
 pub struct Machine {
     pub cpus: Vec<Thread>,
     /// The thread that ran most recently (the one a halt or breakpoint is
@@ -309,13 +313,17 @@ impl Machine {
         // Finish an open lwarx/stwcx. sequence before switching away (a
         // few extra instructions), so the reservation can be dropped
         // safely at the switch: no other thread's store can land inside it.
-        while n < q || (others && self.cpus[t].reservation.is_some() && n < q + 64) {
+        // A slice cut short by the caller's limit instead resumes with the
+        // same thread and its reservation.
+        let mut stop = None;
+        while n < q || (q == QUANTUM && others && self.cpus[t].reservation.is_some() && n < q + 64) {
             if !self.cpus[t].running {
                 break;
             }
             let pc = self.cpus[t].pc;
             if breakpoints.contains(&pc) && self.bp_thread.is_none_or(|b| b == t) {
-                return Some(Stop::Breakpoint(pc));
+                stop = Some(Stop::Breakpoint(pc));
+                break;
             }
             n += 1;
             if !self.hooks.is_empty() && hle::maybe_at(self, pc) && hle::fire(self, t, pc) {
@@ -324,24 +332,25 @@ impl Machine {
             if self.icount & 0xFF == 0 || self.stages.is_empty() {
                 self.note_stage(t);
             }
-            if self.trace_len > 0 && !self.trace_skip.iter().any(|&(lo, hi)| pc >= lo && pc < hi) {
-                let w = self.soc.peek_u32(self.ifetch_phys(t, pc)).unwrap_or(0);
+            let before = self.cpus[t].icount;
+            let result = self.cpus[t].step(&mut self.soc);
+            let w = self.cpus[t].insn;
+            let ran = self.cpus[t].icount - before;
+            if self.trace_len > 0
+                && (ran != 0 || result.is_err())
+                && !self.trace_skip.iter().any(|&(lo, hi)| pc >= lo && pc < hi)
+            {
                 if self.trace.len() == self.trace_len {
                     self.trace.pop_front();
                 }
                 self.trace.push_back((t as u8, pc, w));
             }
-            let before = self.cpus[t].icount;
-            let call_word = if self.calls_len > 0 {
-                self.soc.peek_u32(self.ifetch_phys(t, pc)).filter(|&w| is_call(w))
-            } else {
-                None
-            };
-            if let Err(h) = self.cpus[t].step(&mut self.soc) {
-                return Some(Stop::Halt(h));
+            if let Err(h) = result {
+                stop = Some(Stop::Halt(h));
+                break;
             }
-            self.icount += self.cpus[t].icount - before;
-            if call_word.is_some() && self.cpus[t].icount != before {
+            self.icount += ran;
+            if self.calls_len > 0 && ran != 0 && is_call(w) {
                 let c = &self.cpus[t];
                 if self.calls.len() == self.calls_len {
                     self.calls.pop_front();
@@ -363,13 +372,16 @@ impl Machine {
                 }
             }
         }
-        if others {
+        if self.cpus[t].reservation.is_some() && (stop.is_some() || q < QUANTUM) {
+            self.next = t;
+        } else if others {
             self.cpus[t].reservation = None;
         }
-        let ran = self.icount - start;
-        self.advance_time(ran);
-        self.note_spin(spun);
-        None
+        self.advance_time(self.icount - start);
+        if stop.is_none() {
+            self.note_spin(spun);
+        }
+        stop
     }
 
     /// Idle fast-forward: when every running thread spends a whole round
@@ -390,17 +402,48 @@ impl Machine {
         if !all {
             return;
         }
-        let ticks = if self.soc.clock_enabled() {
-            CLOCK_PERIOD.saturating_sub(self.clock_acc).max(1)
-        } else {
-            SPIN_SKIP
-        };
+        let mut ticks = self.next_deadline();
+        if !self.soc.clock_enabled() {
+            ticks = ticks.min(SPIN_SKIP);
+        }
         self.skipped_ticks += ticks;
+        self.elapse(ticks);
+    }
+
+    /// Ticks until time next changes something: the clock interrupt, a
+    /// decrementer reaching zero, or a parked GPU's next poll.
+    fn next_deadline(&self) -> u64 {
+        let mut soonest = u64::MAX;
+        if self.soc.clock_enabled() {
+            soonest = CLOCK_PERIOD.saturating_sub(self.clock_acc).max(1);
+        }
+        if self.soc.gpu.stalled {
+            soonest = soonest.min(GPU_POLL.saturating_sub(self.gpu_acc).max(1));
+        }
+        for t in 0..THREADS {
+            let dec = self.cpus[t].sprs[spr::DEC as usize] as u32 as i32;
+            if dec >= 0 && (self.cpus[t].running || self.wakes_on_dec(t)) {
+                soonest = soonest.min(dec as u64 + 1);
+            }
+        }
+        soonest
+    }
+
+    /// Let `ticks` of machine time pass, delivering whatever comes due.
+    fn elapse(&mut self, ticks: u64) {
         for t in 0..THREADS {
             self.cpus[t].tick(ticks);
             self.check_dec_wake(t);
         }
         self.clock(ticks);
+        self.gpu_acc += ticks;
+        if self.gpu_acc >= GPU_POLL {
+            self.gpu_acc = 0;
+            self.soc.gpu_poll();
+        }
+        if self.soc.iic.dirty {
+            self.sync_irq_lines();
+        }
     }
 
     /// Apply the cross-thread side effects of the instruction thread `t`
@@ -490,23 +533,11 @@ impl Machine {
     fn advance_time(&mut self, ran: u64) {
         let n = self.running().max(1) as u64;
         self.time_acc += ran;
-        let ticks = self.time_acc / n;
-        self.time_acc %= n;
-        if ticks == 0 {
-            return;
-        }
-        for t in 0..THREADS {
-            self.cpus[t].tick(ticks);
-            self.check_dec_wake(t);
-        }
-        self.clock(ticks);
-        self.gpu_acc += ticks;
-        if self.gpu_acc >= GPU_POLL {
-            self.gpu_acc = 0;
-            self.soc.gpu_poll();
-            if self.soc.iic.dirty {
-                self.sync_irq_lines();
-            }
+        let per_tick = n * INSNS_PER_TICK;
+        let ticks = self.time_acc / per_tick;
+        self.time_acc %= per_tick;
+        if ticks != 0 {
+            self.elapse(ticks);
         }
     }
 
@@ -521,39 +552,49 @@ impl Machine {
             self.clock_acc %= CLOCK_PERIOD;
             if self.soc.bridge_irq(CLOCK_IRQ) {
                 self.clock_ticks += 1;
-                self.sync_irq_lines();
             }
         }
     }
 
+    fn wakes_on_dec(&self, t: usize) -> bool {
+        let wdec = if t & 1 == 0 { tscr::WDEC0 } else { tscr::WDEC1 };
+        self.cpus[t].sprs[spr::TSCR as usize] & wdec != 0
+    }
+
     fn check_dec_wake(&mut self, t: usize) {
         let c = &self.cpus[t];
-        let wdec = if t & 1 == 0 { tscr::WDEC0 } else { tscr::WDEC1 };
-        if !c.running && c.irq & irq::DECREMENTER != 0 && c.sprs[spr::TSCR as usize] & wdec != 0 {
+        if !c.running && c.irq & irq::DECREMENTER != 0 && self.wakes_on_dec(t) {
             self.cpus[t].wake();
             self.thread_log.push((self.icount, format!("thread {t} woken by its decrementer")));
             self.update_ctrl(t / 2);
         }
     }
 
-    /// Every thread is suspended: skip time ahead to the next decrementer
-    /// that can wake one. False if none can.
+    /// Every thread is suspended: skip time ahead to whatever can wake one.
+    /// False if nothing does.
     fn idle(&mut self) -> bool {
-        let mut soonest: Option<u64> = None;
-        for (t, c) in self.cpus.iter().enumerate() {
-            let wdec = if t & 1 == 0 { tscr::WDEC0 } else { tscr::WDEC1 };
-            if c.sprs[spr::TSCR as usize] & wdec != 0 {
-                let dec = c.sprs[spr::DEC as usize] as u32;
-                let until = if (dec as i32) < 0 { 1 } else { dec as u64 + 1 };
-                soonest = Some(soonest.map_or(until, |s: u64| s.min(until)));
+        // The clock recurs, so if its next interrupt wakes nobody (masked
+        // or unrouted) no later one will; after that only decrementers and
+        // a parked GPU are worth waiting for.
+        let clock = self.soc.clock_enabled().then(|| CLOCK_PERIOD.saturating_sub(self.clock_acc).max(1));
+        let gpu = self.soc.gpu.stalled.then_some(GPU_POLL);
+        let dec = (0..THREADS)
+            .filter(|&t| self.wakes_on_dec(t))
+            .map(|t| self.cpus[t].sprs[spr::DEC as usize] as u32 as i32)
+            .filter(|&d| d >= 0)
+            .map(|d| d as u64 + 1)
+            .min();
+        let mut waits: Vec<u64> = [clock, gpu, dec].into_iter().flatten().collect();
+        waits.sort();
+        let mut gone = 0;
+        for w in waits {
+            self.elapse(w - gone);
+            gone = w;
+            if self.running() > 0 {
+                return true;
             }
         }
-        let Some(ticks) = soonest else { return false };
-        for t in 0..THREADS {
-            self.cpus[t].tick(ticks);
-            self.check_dec_wake(t);
-        }
-        true
+        false
     }
 
     pub fn note_stage(&mut self, t: usize) {

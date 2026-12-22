@@ -125,7 +125,6 @@ impl Sfcx {
         (BASE..BASE + SIZE).contains(&addr)
     }
 
-    /// Read a register; `None` means "return the data register's bytes".
     pub fn read(&mut self, addr: u64) -> u32 {
         match addr - BASE {
             CONFIG => self.config,

@@ -74,7 +74,10 @@ pub fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
 /// Parse a hex string (spaces and an optional 0x prefix allowed).
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let s: String = s.trim().trim_start_matches("0x").chars().filter(|c| !c.is_whitespace()).collect();
-    if s.len() % 2 != 0 {
+    if !s.is_ascii() {
+        return Err("not hex: contains non-ASCII characters".into());
+    }
+    if !s.len().is_multiple_of(2) {
         return Err(format!("odd number of hex digits ({})", s.len()));
     }
     (0..s.len())
@@ -116,5 +119,6 @@ mod tests {
     fn hex_roundtrip() {
         assert_eq!(parse_hex("0x01 ab FF").unwrap(), vec![1, 0xab, 0xff]);
         assert!(parse_hex("abc").is_err());
+        assert!(parse_hex("a\u{e9}0").is_err());
     }
 }

@@ -132,6 +132,7 @@ pub struct Soc {
     pub sfcx: crate::sfcx::Sfcx,
     pub gpu: crate::gpu::Gpu,
     pub usb: crate::usb::Usb,
+    pub enet: crate::enet::Enet,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
 }
@@ -199,6 +200,7 @@ impl Soc {
             sfcx: Default::default(),
             gpu: Default::default(),
             usb: Default::default(),
+            enet: Default::default(),
             nand_spare: Vec::new(),
         };
         s.init_status();
@@ -378,6 +380,19 @@ impl Soc {
             self.log_access(MmioAccess { addr, size, write, value: value as u64 });
             return Ok(());
         }
+        if addr == crate::enet::MDIO && size == 4 {
+            let value = if write {
+                let v = u32::from_le_bytes(data.try_into().unwrap());
+                self.enet.write_mdio(v);
+                v
+            } else {
+                let v = self.enet.read_mdio();
+                buf.copy_from_slice(&v.to_le_bytes());
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            return Ok(());
+        }
         if crate::gpu::Gpu::handles(addr) && size == 4 {
             let value = if write {
                 let v = u32::from_be_bytes(data.try_into().unwrap());
@@ -463,7 +478,10 @@ impl Soc {
         // Fixed register values override latches (reads), writes are logged.
         if let Some(&v) = self.stub_regs.get(&addr) {
             if !write {
-                buf.copy_from_slice(&v.to_le_bytes()[..size.min(8)]);
+                let b = v.to_le_bytes();
+                for (d, s) in buf.iter_mut().zip(b.iter().chain(std::iter::repeat(&0))) {
+                    *d = *s;
+                }
             }
             self.log_access(MmioAccess { addr, size, write, value: v });
             return Ok(());
@@ -502,27 +520,18 @@ impl Soc {
             self.log_access(MmioAccess { addr, size, write, value });
             return Ok(());
         }
-        let value = if write {
-            let mut b = [0u8; 8];
-            b[8 - data.len().min(8)..].copy_from_slice(&data[..data.len().min(8)]);
-            u64::from_be_bytes(b)
-        } else {
-            match self.stub_regs.get(&addr) {
-                Some(&v) => {
-                    let b = v.to_be_bytes();
-                    buf.copy_from_slice(&b[8 - buf.len()..]);
-                    v
-                }
-                None if self.strict => return Err(fault),
-                None => {
-                    buf.fill(0);
-                    0
-                }
-            }
-        };
-        if write && self.strict && !self.stub_regs.contains_key(&addr) {
+        if self.strict {
             return Err(fault);
         }
+        let value = if write {
+            let n = data.len().min(8);
+            let mut b = [0u8; 8];
+            b[8 - n..].copy_from_slice(&data[..n]);
+            u64::from_be_bytes(b)
+        } else {
+            buf.fill(0);
+            0
+        };
         self.log_access(MmioAccess { addr, size, write, value });
         Ok(())
     }

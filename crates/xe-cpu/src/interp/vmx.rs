@@ -74,6 +74,14 @@ fn sat(v: i64, lo: i64, hi: i64, flag: &mut bool) -> i64 {
     }
 }
 
+/// Maximum and minimum with +0 above -0.
+fn fmax(f: [f32; 2]) -> f32 {
+    if f[0] > f[1] || (f[0] == f[1] && f[1].is_sign_negative()) { f[0] } else { f[1] }
+}
+fn fmin(f: [f32; 2]) -> f32 {
+    if f[0] < f[1] || (f[0] == f[1] && f[0].is_sign_negative()) { f[0] } else { f[1] }
+}
+
 fn is_nan32(w: u32) -> bool {
     w & 0x7F80_0000 == 0x7F80_0000 && w & 0x7F_FFFF != 0
 }
@@ -141,20 +149,17 @@ impl Thread {
 
     /// Element-wise float operation with VMX NaN rules: the first NaN
     /// input propagates (quieted); a NaN produced here is the default.
-    fn fmap(&self, ins: &[u128], f: impl Fn(&[f32]) -> f32) -> u128 {
-        let ws: Vec<[u32; 4]> = ins.iter().map(|&v| words(v)).collect();
-        let mut out = [0u32; 4];
-        for e in 0..4 {
-            let args: Vec<u32> = ws.iter().map(|w| self.fz(w[e])).collect();
-            out[e] = if let Some(n) = args.iter().find(|&&w| is_nan32(w)) {
-                n | 0x40_0000
-            } else {
-                let fl: Vec<f32> = args.iter().map(|&w| f32::from_bits(w)).collect();
-                let r = f(&fl).to_bits();
-                if is_nan32(r) { QNAN32 } else { self.fz(r) }
-            };
-        }
-        from_words(out)
+    #[inline]
+    fn fmap<const N: usize>(&self, ins: [u128; N], f: impl Fn([f32; N]) -> f32) -> u128 {
+        let ws = ins.map(words);
+        from_words(std::array::from_fn(|e| {
+            let args: [u32; N] = std::array::from_fn(|k| self.fz(ws[k][e]));
+            if let Some(n) = args.iter().find(|&&w| is_nan32(w)) {
+                return n | 0x40_0000;
+            }
+            let r = f(args.map(f32::from_bits)).to_bits();
+            if is_nan32(r) { QNAN32 } else { self.fz(r) }
+        }))
     }
 
     /// Float compare producing an all-ones/all-zeros mask per element.
@@ -456,8 +461,8 @@ impl Thread {
             42 => (a & !c) | (b & c), // vsel
             43 => perm(a, b, c),      // vperm
             44 => shift_concat(a, b, ((w >> 6) & 15) as usize), // vsldoi
-            46 => self.fmap(&[a, c, b], |f| f[0].mul_add(f[1], f[2])), // vmaddfp
-            47 => self.fmap(&[a, c, b], |f| -(f[0].mul_add(f[1], -f[2]))), // vnmsubfp
+            46 => self.fmap([a, b, c], |f| f[0].mul_add(f[2], f[1])), // vmaddfp
+            47 => self.fmap([a, b, c], |f| -(f[0].mul_add(f[2], -f[1]))), // vnmsubfp
             _ => return Err(program(srr1::ILLEGAL)),
         };
         self.vsat(s);
@@ -631,18 +636,18 @@ impl Thread {
                 from_words([0, 0, 0, sat(sum, i32::MIN as i64, i32::MAX as i64, &mut s) as u32])
             }
             // float
-            10 => self.fmap(&[a, b], |f| f[0] + f[1]),
-            74 => self.fmap(&[a, b], |f| f[0] - f[1]),
-            1034 => self.fmap(&[a, b], |f| if f[0] > f[1] { f[0] } else { f[1] }),
-            1098 => self.fmap(&[a, b], |f| if f[0] < f[1] { f[0] } else { f[1] }),
-            266 => self.fmap(&[b], |f| 1.0 / f[0]),
-            330 => self.fmap(&[b], |f| 1.0 / f[0].sqrt()),
-            394 => self.fmap(&[b], |f| f[0].exp2()),
-            458 => self.fmap(&[b], |f| f[0].log2()),
-            522 => self.fmap(&[b], |f| f[0].round_ties_even()),
-            586 => self.fmap(&[b], |f| f[0].trunc()),
-            650 => self.fmap(&[b], |f| f[0].ceil()),
-            714 => self.fmap(&[b], |f| f[0].floor()),
+            10 => self.fmap([a, b], |f| f[0] + f[1]),
+            74 => self.fmap([a, b], |f| f[0] - f[1]),
+            1034 => self.fmap([a, b], fmax),
+            1098 => self.fmap([a, b], fmin),
+            266 => self.fmap([b], |f| 1.0 / f[0]),
+            330 => self.fmap([b], |f| 1.0 / f[0].sqrt()),
+            394 => self.fmap([b], |f| f[0].exp2()),
+            458 => self.fmap([b], |f| f[0].log2()),
+            522 => self.fmap([b], |f| f[0].round_ties_even()),
+            586 => self.fmap([b], |f| f[0].trunc()),
+            650 => self.fmap([b], |f| f[0].ceil()),
+            714 => self.fmap([b], |f| f[0].floor()),
             778 => self.cfx(b, uimm, false),
             842 => self.cfx(b, uimm, true),
             906 => self.ctxs(b, uimm, false),
@@ -669,12 +674,12 @@ impl Thread {
             return Ok(());
         }
         let r = match w & 0x3D0 {
-            0x010 => self.fmap(&[va, vb], |f| f[0] + f[1]),
-            0x050 => self.fmap(&[va, vb], |f| f[0] - f[1]),
-            0x090 => self.fmap(&[va, vb], |f| f[0] * f[1]),
-            0x0D0 => self.fmap(&[va, vb, vd], |f| f[0].mul_add(f[1], f[2])), // vmaddfp128
-            0x110 => self.fmap(&[va, vd, vb], |f| f[0].mul_add(f[1], f[2])), // vmaddcfp128
-            0x150 => self.fmap(&[va, vb, vd], |f| -(f[0].mul_add(f[1], -f[2]))), // vnmsubfp128
+            0x010 => self.fmap([va, vb], |f| f[0] + f[1]),
+            0x050 => self.fmap([va, vb], |f| f[0] - f[1]),
+            0x090 => self.fmap([va, vb], |f| f[0] * f[1]),
+            0x0D0 => self.fmap([va, vb, vd], |f| f[0].mul_add(f[1], f[2])), // vmaddfp128
+            0x110 => self.fmap([va, vd, vb], |f| f[0].mul_add(f[1], f[2])), // vmaddcfp128
+            0x150 => self.fmap([va, vb, vd], |f| -(f[0].mul_add(f[1], -f[2]))), // vnmsubfp128
             0x190 | 0x1D0 => {
                 // vmsum3fp128, vmsum4fp128: dot product splatted
                 let n = if w & 0x3D0 == 0x190 { 3 } else { 4 };
@@ -731,14 +736,14 @@ impl Thread {
                 0x270 => self.ctxs(vb, imm, false), // vcfpuxws128
                 0x2B0 => self.cfx(vb, imm, true),   // vcsxwfp128
                 0x2F0 => self.cfx(vb, imm, false),  // vcuxwfp128
-                0x330 => self.fmap(&[vb], |f| f[0].floor()),
-                0x370 => self.fmap(&[vb], |f| f[0].round_ties_even()),
-                0x3B0 => self.fmap(&[vb], |f| f[0].ceil()),
-                0x3F0 => self.fmap(&[vb], |f| f[0].trunc()),
-                0x630 => self.fmap(&[vb], |f| 1.0 / f[0]),
-                0x670 => self.fmap(&[vb], |f| 1.0 / f[0].sqrt()),
-                0x6B0 => self.fmap(&[vb], |f| f[0].exp2()),
-                0x6F0 => self.fmap(&[vb], |f| f[0].log2()),
+                0x330 => self.fmap([vb], |f| f[0].floor()),
+                0x370 => self.fmap([vb], |f| f[0].round_ties_even()),
+                0x3B0 => self.fmap([vb], |f| f[0].ceil()),
+                0x3F0 => self.fmap([vb], |f| f[0].trunc()),
+                0x630 => self.fmap([vb], |f| 1.0 / f[0]),
+                0x670 => self.fmap([vb], |f| 1.0 / f[0].sqrt()),
+                0x6B0 => self.fmap([vb], |f| f[0].exp2()),
+                0x6F0 => self.fmap([vb], |f| f[0].log2()),
                 0x730 => splat(vb, 4, imm as usize & 3), // vspltw128
                 0x770 => from_words([(((imm as i32) << 27) >> 27) as u32; 4]), // vspltisw128
                 0x7F0 => return Err(Exc::Halt(crate::Halt::Unimplemented { pc: self.pc, insn: w, what: "vupkd3d128".into() })),
@@ -786,12 +791,13 @@ impl Thread {
                     r
                 }
                 0x180 | 0x1C0 => self.cmp_bounds(va, vb, rc),
-                0x280 => self.fmap(&[va, vb], |f| if f[0] > f[1] { f[0] } else { f[1] }),
-                0x2C0 => self.fmap(&[va, vb], |f| if f[0] < f[1] { f[0] } else { f[1] }),
+                0x280 => self.fmap([va, vb], fmax),
+                0x2C0 => self.fmap([va, vb], fmin),
                 0x300 => merge(va, vb, 4, true),
                 0x340 => merge(va, vb, 4, false),
-                0x380 => self.unpack_signed(vb, 1, true),
-                0x3C0 => self.unpack_signed(vb, 1, false),
+                // vupkhsb128, vupkhsh128; vupklsb128, vupklsh128
+                0x380 => self.unpack_signed(vb, if w & 0x420 == 0x420 { 2 } else { 1 }, true),
+                0x3C0 => self.unpack_signed(vb, if w & 0x420 == 0x420 { 2 } else { 1 }, false),
                 _ => return Err(program(srr1::ILLEGAL)),
             }
         };

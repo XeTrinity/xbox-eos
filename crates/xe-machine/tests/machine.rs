@@ -1,0 +1,72 @@
+//! Scheduler and shared-time tests: small programs on the whole machine.
+
+use xe_cpu::asm::*;
+use xe_cpu::{Bus, spr, tscr};
+use xe_machine::{CLOCK_IRQ, Machine, Soc, Stop, phys};
+
+const CODE: u64 = 0x1000;
+
+fn machine(prog: &[u32]) -> Machine {
+    let mut soc = Soc::new(vec![], [0; 12]);
+    for (i, w) in prog.iter().enumerate() {
+        soc.write(CODE + 4 * i as u64, &w.to_be_bytes()).unwrap();
+    }
+    let mut m = Machine::new(soc);
+    m.cpus[0].pc = CODE;
+    m
+}
+
+/// Suspend every thread, thread 0 wakeable by an external interrupt, with
+/// the 1 ms clock armed and routed to it.
+fn asleep_on_the_clock(m: &mut Machine) {
+    for c in m.cpus.iter_mut() {
+        c.running = false;
+        c.sprs[spr::TSCR as usize] = tscr::WEXT;
+    }
+    m.soc.write(0x100, &b(0).to_be_bytes()).unwrap();
+    m.soc.write(phys::IRQ_ROUTE + 4 * CLOCK_IRQ, &(0x0080_0000u32 | 1 << 8 | 0x74 >> 2).to_le_bytes()).unwrap();
+    m.soc.write(phys::CLOCK_CTRL, &1u32.to_le_bytes()).unwrap();
+}
+
+#[test]
+fn the_clock_wakes_a_machine_that_is_fully_asleep() {
+    let mut m = machine(&[]);
+    asleep_on_the_clock(&mut m);
+    m.soc.iic.threads[0].task_pri = 0;
+    assert!(matches!(m.run(10, &[]), Stop::Limit));
+    assert!(m.cpus[0].running);
+}
+
+#[test]
+fn a_masked_clock_cannot_wake_anything() {
+    let mut m = machine(&[]);
+    asleep_on_the_clock(&mut m);
+    assert!(matches!(m.run(10, &[]), Stop::AllSuspended));
+}
+
+#[test]
+fn breakpoints_do_not_lose_time() {
+    let prog = vec![addi(3, 3, 1); 2000];
+    let mut whole = machine(&prog);
+    whole.run(1000, &[]);
+    let mut broken = machine(&prog);
+    let at = CODE + 4 * 1000;
+    assert!(matches!(broken.run(1500, &[at]), Stop::Breakpoint(a) if a == at));
+    assert_eq!(broken.icount, 1000);
+    assert_ne!(whole.cpus[0].tb, 0);
+    assert_eq!(broken.cpus[0].tb, whole.cpus[0].tb);
+}
+
+#[test]
+fn single_steps_inside_a_reservation() {
+    let mut m = machine(&[lwarx(4, 0, 3), addi(4, 4, 1), stwcx_(4, 0, 3), b(0)]);
+    m.cpus[1].running = true;
+    m.cpus[1].pc = CODE + 12;
+    m.cpus[0].gpr[3] = 0x8000;
+    for n in 1..=3 {
+        m.run(1, &[]);
+        assert_eq!(m.icount, n);
+    }
+    assert_eq!(m.cpus[0].cr_field(0), 2, "the stwcx. still succeeds");
+    assert_eq!(m.soc.peek_u32(0x8000), Some(1));
+}

@@ -91,7 +91,8 @@ impl Ohci {
             0x0C => self.regs[3] &= !v,
             0x10 => self.regs[4] |= v,
             0x14 => self.regs[4] &= !v,
-            0x54..=0x5F => {} // port status: nothing to do with nothing attached
+            // Port status: nothing to do with nothing attached.
+            _ if (0x54..0x54 + 4 * PORTS as u64).contains(&off) => {}
             _ => {
                 if let Some(r) = self.regs.get_mut((off / 4) as usize) {
                     *r = v;

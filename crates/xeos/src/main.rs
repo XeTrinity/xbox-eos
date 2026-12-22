@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xe_crypto::hex;
 use xe_nand::{Keys, Nand};
 
 const USAGE: &str = "\
@@ -214,9 +213,6 @@ fn nand_extract(o: &Opts) -> Result<(), String> {
         match &l.decrypted {
             Some(d) => {
                 write(&format!("{base}_dec.bin"), d)?;
-                if let Some(k) = l.key {
-                    println!("  key {}", hex(&k));
-                }
             }
             None => write(&format!("{base}_enc.bin"), &l.raw)?,
         }
@@ -440,7 +436,7 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("\n-- disassembly at {ea:#x} (thread {})", m.cur);
             for k in 0..n {
                 let pc = ea + 4 * k;
-                match c.data_phys(pc).and_then(|pa| m.soc.peek_u32(pa)) {
+                match c.fetch_phys(pc).and_then(|pa| m.soc.peek_u32(pa)) {
                     Some(w) => println!("  {pc:016x}: {w:08x}  {}", xe_cpu::disasm::disasm(pc, w)),
                     None => println!("  {pc:016x}: (unmapped)"),
                 }

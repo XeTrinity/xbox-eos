@@ -88,14 +88,17 @@ impl Function {
 
 impl Pci {
     pub fn new(gpu: u16) -> Self {
-        let funcs = devices(gpu)
-            .into_iter()
+        let list = devices(gpu);
+        let multifunction = |x: &DeviceDesc| list.iter().any(|y| (y.bus, y.dev) == (x.bus, x.dev) && y.func != 0);
+        let funcs = list
+            .iter()
+            .copied()
             .map(|desc| {
                 let mut cfg = [0u8; 256];
                 cfg[0..2].copy_from_slice(&VENDOR_MICROSOFT.to_le_bytes());
                 cfg[2..4].copy_from_slice(&desc.device_id.to_le_bytes());
                 cfg[8..12].copy_from_slice(&desc.class_rev.to_le_bytes());
-                cfg[0x0E] = desc.header;
+                cfg[0x0E] = desc.header | if multifunction(&desc) { 0x80 } else { 0 };
                 Function { desc, cfg }
             })
             .collect();
@@ -136,7 +139,7 @@ impl Pci {
             let r = reg + i;
             // Identification (vendor, device, revision, class, header
             // type) is read-only.
-            if r >= 256 || r < 4 || (8..12).contains(&r) || r == 0x0E {
+            if !(4..256).contains(&r) || (8..12).contains(&r) || r == 0x0E {
                 continue;
             }
             f.cfg[r] = b;
@@ -175,6 +178,11 @@ mod tests {
         p.write(gpu, &[0, 0, 0, 0]);
         p.read(gpu, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0x5841_1414, "ids are read-only");
+        // USB OHCI and EHCI share a device; the GPU stands alone.
+        p.read(BASE + (1 << 20) + (4 << 15) + 0x0C, &mut b);
+        assert_eq!(b[2], 0x80);
+        p.read(gpu + 0x0C, &mut b);
+        assert_eq!(b[2], 0);
         // Nothing at bus 0 device 3.
         p.read(BASE + (3 << 15), &mut b);
         assert_eq!(b, [0xFF; 4]);

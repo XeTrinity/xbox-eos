@@ -29,7 +29,7 @@ impl Nand {
         let header = NandHeader::parse(&image)?;
 
         let keyvault = keys.cpu.as_ref().map(|cpu| {
-            let len = if header.kv_length == 0 || header.kv_length > 0x10000 { 0x4000 } else { header.kv_length };
+            let len = if (0x1000..=0x10000).contains(&header.kv_length) { header.kv_length } else { 0x4000 };
             image
                 .slice(header.kv_offset as usize, len as usize)
                 .map(|enc| Keyvault::open(enc, cpu, keys.dvd.as_ref()))
@@ -174,6 +174,14 @@ mod tests {
         assert_eq!(kv.dvd_key_at, None, "wrong CPU key cannot reveal the DVD key");
         assert!(n.chain.loaders[0].decrypted.is_some(), "CB needs only the 1BL key");
         assert!(n.chain.loaders[1].decrypted.is_none(), "CD needs the right CPU key");
+    }
+
+    #[test]
+    fn a_bogus_keyvault_length_is_survived() {
+        let mut img = build_image();
+        img[0x60..0x64].copy_from_slice(&1u32.to_be_bytes());
+        let n = Nand::open(img, &keys(true)).unwrap();
+        assert_eq!(n.keyvault.unwrap().unwrap().dvd_key_at, Some(0x100));
     }
 
     #[test]

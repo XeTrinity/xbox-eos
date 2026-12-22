@@ -1,6 +1,6 @@
 //! Xenos GPU: register file and command processor.
 //!
-//! The CPU reaches the GPU through a 64 KB register window (PCI BAR0,
+//! The CPU reaches the GPU through a 128 KB register window (PCI BAR0,
 //! programmed to 0xEC80_0000): big-endian 32-bit registers at index * 4.
 //! Work is submitted through a ring buffer of PM4 packets in DRAM. The
 //! command processor here interprets the packets directly (the real chip
@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 pub const BASE: u64 = 0x200_EC80_0000;
-pub const SIZE: u64 = 0x1_0000;
+pub const SIZE: u64 = 0x2_0000;
 
 /// Register indices (dword offsets).
 pub mod reg {
@@ -149,8 +149,9 @@ pub mod op {
 }
 
 /// Register file size: control registers, context registers (0x2000+)
-/// and the shader constant banks (0x4000+), which only packets reach.
-const REGS: usize = 0x6000;
+/// and the shader constant banks (0x4000+). Covers the whole window.
+const REGS: usize = 0x8000;
+const ME_HALT: u32 = 0x1000_0000;
 const RAM_MASK: u32 = 0x1FFF_FFFF;
 
 /// Where the command processor is reading.
@@ -193,6 +194,10 @@ pub struct Gpu {
     /// Interrupts to deliver: (cpu mask, source).
     pub irq_request: Option<u32>,
     pub swaps: u64,
+    /// Tile predication: packets with the predicate bit run only while
+    /// these share a bit.
+    bin_mask: u64,
+    bin_select: u64,
     /// Video encoder registers written through ANA_ADDR/ANA_DATA.
     pub ana: BTreeMap<u32, u32>,
 }
@@ -215,6 +220,8 @@ impl Default for Gpu {
             last_draws: VecDeque::new(),
             irq_request: None,
             swaps: 0,
+            bin_mask: !0,
+            bin_select: !0,
             ana: BTreeMap::new(),
         }
     }
@@ -330,9 +337,11 @@ impl Gpu {
                 self.regs[r as usize] = v;
                 if self.regs[reg::CP_RB_CNTL as usize] & 0x8000_0000 != 0 {
                     self.regs[reg::CP_RB_RPTR as usize] = v;
+                    self.stack.clear();
+                    self.stalled = false;
                 }
             }
-            reg::CP_RB_WPTR => {
+            reg::CP_RB_WPTR | reg::CP_ME_CNTL => {
                 self.regs[r as usize] = v;
                 self.run(ram);
             }
@@ -364,7 +373,7 @@ impl Gpu {
     }
 
     fn ring_size(&self) -> u32 {
-        2u32 << (self.regs[reg::CP_RB_CNTL as usize] & 0x3F)
+        2u32 << (self.regs[reg::CP_RB_CNTL as usize] & 0x3F).min(24)
     }
 
     /// Read the next packet dword from the current frame.
@@ -391,9 +400,21 @@ impl Gpu {
         }
     }
 
+    /// Dwords the packet at the current position takes, header included.
+    fn packet_len(&self, ram: &[u8]) -> u32 {
+        let f = self.stack.last().unwrap();
+        let h = rd(ram, f.base.wrapping_add(4 * f.pos));
+        match h >> 30 {
+            0 | 3 => ((h >> 16) & 0x3FFF) + 2,
+            1 => 3,
+            _ => 1,
+        }
+    }
+
     /// Run packets until the ring is drained or a wait blocks.
     pub fn run(&mut self, ram: &mut [u8]) {
-        if self.regs[reg::CP_ME_CNTL as usize] & 0x1000_0000 != 0 && self.regs[reg::CP_RB_BASE as usize] == 0 {
+        // The micro engine is halted while the driver loads its microcode.
+        if self.regs[reg::CP_ME_CNTL as usize] & ME_HALT != 0 {
             return;
         }
         if self.stack.is_empty() {
@@ -417,6 +438,15 @@ impl Gpu {
                 if self.stack.len() == 1 {
                     break;
                 }
+                self.stack.pop();
+                continue;
+            }
+            if self.avail() < self.packet_len(ram) {
+                if self.stack.len() == 1 {
+                    // The rest has not been submitted yet.
+                    break;
+                }
+                self.note("packet runs past the end of its indirect buffer".into());
                 self.stack.pop();
                 continue;
             }
@@ -488,6 +518,10 @@ impl Gpu {
                 let opc = ((h >> 8) & 0x7F) as u8;
                 let count = ((h >> 16) & 0x3FFF) + 1;
                 let data: Vec<u32> = (0..count).map(|_| self.fetch(ram)).collect();
+                // Bit 0: skip unless the current bin is selected.
+                if h & 1 != 0 && self.bin_mask & self.bin_select == 0 {
+                    return true;
+                }
                 let ok = self.type3(opc, &data, ram);
                 if ok {
                     *self.packet_counts.entry(opc).or_default() += 1;
@@ -519,9 +553,13 @@ impl Gpu {
         let at = |i: usize| d.get(i).copied().unwrap_or(0);
         match opc {
             op::ME_INIT | op::NOP | op::INVALIDATE_STATE | op::WAIT_FOR_IDLE | op::CONTEXT_UPDATE
-            | op::SET_BIN_MASK | op::SET_BIN_SELECT | op::SET_BIN_MASK_LO | op::SET_BIN_MASK_HI
-            | op::SET_BIN_SELECT_LO | op::SET_BIN_SELECT_HI | op::WAIT_UNTIL_READ
-            | op::WAIT_IB_PFD_COMPLETE | op::SET_SHADER_BASES | op::VIZ_QUERY | op::SET_STATE => {}
+            | op::WAIT_UNTIL_READ | op::WAIT_IB_PFD_COMPLETE | op::SET_SHADER_BASES | op::VIZ_QUERY | op::SET_STATE => {}
+            op::SET_BIN_MASK => self.bin_mask = (at(0) as u64) << 32 | at(1) as u64,
+            op::SET_BIN_SELECT => self.bin_select = (at(0) as u64) << 32 | at(1) as u64,
+            op::SET_BIN_MASK_LO => self.bin_mask = self.bin_mask >> 32 << 32 | at(0) as u64,
+            op::SET_BIN_MASK_HI => self.bin_mask = (at(0) as u64) << 32 | self.bin_mask & 0xFFFF_FFFF,
+            op::SET_BIN_SELECT_LO => self.bin_select = self.bin_select >> 32 << 32 | at(0) as u64,
+            op::SET_BIN_SELECT_HI => self.bin_select = (at(0) as u64) << 32 | self.bin_select & 0xFFFF_FFFF,
             op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_PFD => {
                 let size = at(1) & 0xF_FFFF;
                 if size != 0 {
@@ -560,7 +598,7 @@ impl Gpu {
             op::MEM_WRITE => {
                 let a = at(0);
                 for (n, &v) in d[1..].iter().enumerate() {
-                    wr_swapped(ram, (a & !3) + 4 * n as u32 | (a & 3), v);
+                    wr_swapped(ram, ((a & !3) + 4 * n as u32) | (a & 3), v);
                 }
             }
             op::REG_TO_MEM => {
@@ -574,12 +612,14 @@ impl Gpu {
                 wr_swapped(ram, at(1), v);
             }
             op::EVENT_WRITE_EXT => {
-                // Screen extents of the last draws: report the full range.
+                // Screen extents of the last draws, as halfwords min x,
+                // max x, min y, max y (in 8-pixel units), min z, max z.
+                // Reports the full range.
                 let a = at(1);
-                let ext: [u16; 6] = [0, 0x3FFF, 0, 0x3FFF, 0, 1];
+                let ext: [u16; 6] = [0, 0x400, 0, 0x400, 0, 1];
                 for (n, pair) in ext.chunks(2).enumerate() {
-                    let v = (pair[0] as u32) << 16 | pair[1] as u32;
-                    wr_swapped(ram, (a & !3) + 4 * n as u32 | (a & 3), v);
+                    let v = (pair[1] as u32) << 16 | pair[0] as u32;
+                    wr_swapped(ram, ((a & !3) + 4 * n as u32) | (a & 3), v);
                 }
             }
             op::EVENT_WRITE_ZPD => {}
@@ -688,6 +728,75 @@ mod tests {
         assert_eq!(rd(&ram, 0x4000), 7);
         assert_eq!(rd(&ram, 0x2000), pkts.len() as u32);
         assert_eq!(g.regs[reg::CP_RB_RPTR as usize], pkts.len() as u32);
+    }
+
+    fn ring(ram: &mut [u8], cntl: u32) -> Gpu {
+        let mut g = Gpu::default();
+        g.write(BASE + 4 * reg::CP_RB_CNTL as u64, cntl, ram);
+        g.write(BASE + 4 * reg::CP_RB_BASE as u64, 0x1000, ram);
+        g
+    }
+
+    fn submit(g: &mut Gpu, ram: &mut [u8], at: u32, words: &[u32]) {
+        for (n, w) in words.iter().enumerate() {
+            wr(ram, 0x1000 + 4 * (at + n as u32), *w);
+        }
+        g.write(BASE + 4 * reg::CP_RB_WPTR as u64, at + words.len() as u32, ram);
+    }
+
+    #[test]
+    fn moving_the_read_pointer_restarts_the_parser_there() {
+        let mut ram = vec![0u8; 0x10000];
+        let mut g = ring(&mut ram, 0x8000_0006);
+        submit(&mut g, &mut ram, 0, &[0x2000, 1, 0x2000, 2, 0x2000, 3]);
+        assert_eq!(g.regs[0x2000], 3);
+        g.write(BASE + 4 * reg::CP_RB_WPTR as u64, 6, &mut ram);
+        g.write(BASE + 4 * reg::CP_RB_RPTR_WR as u64, 0, &mut ram);
+        submit(&mut g, &mut ram, 0, &[0x2001, 9]);
+        assert_eq!((g.regs[0x2000], g.regs[0x2001]), (3, 9));
+        assert_eq!(g.regs[reg::CP_RB_RPTR as usize], 2);
+    }
+
+    #[test]
+    fn a_partly_submitted_packet_waits_for_the_rest() {
+        let mut ram = vec![0u8; 0x10000];
+        let mut g = ring(&mut ram, 6);
+        wr(&mut ram, 0x1004, 0xBAD);
+        submit(&mut g, &mut ram, 0, &[0x2000]);
+        assert_eq!((g.regs[0x2000], g.regs[reg::CP_RB_RPTR as usize]), (0, 0));
+        submit(&mut g, &mut ram, 1, &[5]);
+        assert_eq!((g.regs[0x2000], g.regs[reg::CP_RB_RPTR as usize]), (5, 2));
+    }
+
+    #[test]
+    fn predicated_packets_follow_the_bin_select() {
+        let set = |v: u32, pred: u32| [0xC000_0000 | 1 << 16 | (op::SET_CONSTANT as u32) << 8 | pred, 0x4_0000, v];
+        let select = |v: u32| [0xC000_0000 | (op::SET_BIN_SELECT_LO as u32) << 8, v];
+        let mask = |v: u32| [0xC000_0000 | (op::SET_BIN_MASK_LO as u32) << 8, v];
+        let hi = [0xC000_0000 | (op::SET_BIN_SELECT_HI as u32) << 8, 0];
+        let mut ram = vec![0u8; 0x10000];
+        let mut g = ring(&mut ram, 6);
+        let mut w: Vec<u32> = Vec::new();
+        w.extend(hi);
+        w.extend(select(1));
+        w.extend(mask(2));
+        w.extend(set(7, 1));
+        submit(&mut g, &mut ram, 0, &w);
+        assert_eq!(g.regs[0x2000], 0);
+        let at = w.len() as u32;
+        let mut w: Vec<u32> = mask(1).to_vec();
+        w.extend(set(7, 1));
+        submit(&mut g, &mut ram, at, &w);
+        assert_eq!(g.regs[0x2000], 7);
+    }
+
+    #[test]
+    fn screen_extents_are_halfwords_min_first() {
+        let mut ram = vec![0u8; 0x10000];
+        let mut g = ring(&mut ram, 6);
+        submit(&mut g, &mut ram, 0, &[0xC000_0000 | 1 << 16 | (op::EVENT_WRITE_EXT as u32) << 8, 0, 0x4001]);
+        let half: Vec<u16> = ram[0x4000..0x400C].chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+        assert_eq!(half, [0, 0x400, 0, 0x400, 0, 1]);
     }
 
     #[test]

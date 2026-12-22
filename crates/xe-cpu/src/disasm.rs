@@ -181,7 +181,7 @@ pub fn disasm(pc: u64, w: u32) -> String {
             1 => dsform("stdu"),
             _ => format!(".long {w:#010x}"),
         },
-        4 | 5 | 6 => format!("<vmx> {w:#010x}"),
+        4..=6 => format!("<vmx> {w:#010x}"),
         59 | 63 => format!("<fpu> {w:#010x}"),
         _ => format!(".long {w:#010x}"),
     }

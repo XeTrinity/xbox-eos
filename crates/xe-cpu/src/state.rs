@@ -118,11 +118,10 @@ pub struct Thread {
     pub icount: u64,
     /// Pending interrupt lines, see [`irq`].
     pub irq: u32,
-    /// Translations used when MSR[IR] / MSR[DR] are set. This is a
-    /// minimal stand-in for the MMU: explicit EA->PA windows, such as the
-    /// page the boot ROM sets up before entering CB. A miss stops the
-    /// machine, naming the address.
+    /// The software-loaded TLB. A miss raises a storage interrupt.
     pub tlb: Vec<TlbEntry>,
+    /// The way last offered for replacement (TLB_INDEX_HINT).
+    pub tlb_way: u8,
     /// Segment lookaside buffer: EA segment -> virtual segment.
     pub slb: Vec<SlbEntry>,
     /// HRMOR as instruction fetch sees it. Real hardware caches fetch
@@ -145,6 +144,8 @@ pub struct Thread {
     /// Set by the priority-lowering no-ops (`or 1,1,1`, `or 31,31,31`)
     /// that spin-wait loops use; the scheduler ends the thread's slice.
     pub yield_hint: bool,
+    /// The last instruction word fetched (0 if the fetch itself faulted).
+    pub insn: u32,
 }
 
 /// Effects of one thread's instruction on its core or the whole chip.
@@ -205,6 +206,16 @@ pub struct TlbEntry {
     pub ea: u64,
     pub size: u64,
     pub pa: u64,
+    /// The hardware slot (class and way) software loaded this into.
+    /// Loading a slot again evicts what it held.
+    pub slot: Option<u16>,
+}
+
+impl TlbEntry {
+    /// A mapping set up from outside, not held in a hardware slot.
+    pub fn window(ea: u64, size: u64, pa: u64) -> Self {
+        TlbEntry { ea, size, pa, slot: None }
+    }
 }
 
 /// Interrupt lines a harness (or the decrementer) can raise.
@@ -242,6 +253,7 @@ impl Thread {
             icount: 0,
             irq: 0,
             tlb: Vec::new(),
+            tlb_way: 0,
             slb: Vec::new(),
             fetch_hrmor: 0,
             erat_i: Box::new([Erat::default(); ERAT_SIZE]),
@@ -249,6 +261,7 @@ impl Thread {
             running: true,
             event: None,
             yield_hint: false,
+            insn: 0,
         };
         t.sprs[spr::PIR as usize] = pir;
         // Xenon processor version (DD2-era part). Revisions differ; the
@@ -274,6 +287,21 @@ impl Thread {
 
     pub fn erat_d_flush(&mut self) {
         self.erat_d.fill(Erat::default());
+    }
+
+    /// Forget cached translations for one virtual range. Segments are
+    /// 256 MB, so virtual and effective addresses share the page bits the
+    /// caches are indexed by.
+    pub fn erat_flush_range(&mut self, va: u64, size: u64) {
+        let pages = (size >> 12) as usize;
+        if pages >= ERAT_SIZE {
+            return self.mmu_changed();
+        }
+        let first = (va >> 12) as usize;
+        for i in (first..first + pages).map(|p| p & (ERAT_SIZE - 1)) {
+            self.erat_i[i] = Erat::default();
+            self.erat_d[i] = Erat::default();
+        }
     }
 
     #[inline]

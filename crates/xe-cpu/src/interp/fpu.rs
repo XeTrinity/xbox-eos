@@ -2,9 +2,9 @@
 //!
 //! Arithmetic runs on the host's IEEE doubles with round-to-nearest. The
 //! FPSCR keeps its sticky exception bits, the result class (FPRF) and the
-//! summary bits; FR/FI (rounding direction) are left clear and the
-//! rounding-mode field is honoured only by the float-to-integer
-//! conversions. Enabled-exception traps are not raised: the kernel runs
+//! summary bits. Tradeoffs: the rounding-mode field is honoured only by
+//! the float-to-integer conversions, and inexact results do not set
+//! XX/FR/FI. Enabled-exception traps are not raised: the kernel runs
 //! with them masked.
 
 use super::{R, program, srr1};
@@ -137,8 +137,9 @@ impl Thread {
     }
 
     /// Finish an arithmetic result: single rounding, FPRF, overflow and
-    /// underflow flags.
-    fn fp_result(&mut self, i: Insn, frt: usize, r: f64, single: bool, set_class: bool) {
+    /// underflow flags. `finite`: every operand was finite and no divisor
+    /// was zero, so an infinite result means overflow.
+    fn fp_result(&mut self, i: Insn, frt: usize, r: f64, single: bool, finite: bool) {
         let mut d = r.to_bits();
         if is_nan(d) {
             // A NaN made here (not propagated) is the default quiet NaN;
@@ -149,18 +150,14 @@ impl Thread {
             d = round_single(d);
         }
         let f = f64::from_bits(d);
-        if f.is_infinite() && !r.is_infinite() {
-            self.fp_raise(fpscr::OX | fpscr::XX);
-        } else if single && (r as f32).is_infinite() && !r.is_infinite() {
+        if f.is_infinite() && finite {
             self.fp_raise(fpscr::OX | fpscr::XX);
         }
         if f != 0.0 && f.is_finite() && f.abs() < if single { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE } {
             self.fp_raise(fpscr::UX);
         }
         self.fpr[frt] = d;
-        if set_class {
-            self.set_fprf(d);
-        }
+        self.set_fprf(d);
         self.fp_record(i);
     }
 
@@ -215,7 +212,7 @@ impl Thread {
                 if let Some(n) = self.nan_result(&[b]) {
                     self.fp_nan(i, frt, n, true);
                 } else {
-                    self.fp_result(i, frt, f64::from_bits(b), true, true);
+                    self.fp_result(i, frt, f64::from_bits(b), true, !is_inf(b));
                 }
             }
             14 | 15 | 814 | 815 => {
@@ -230,7 +227,7 @@ impl Thread {
                     2 => f.ceil(),
                     _ => f.floor(),
                 };
-                let (lo, hi) = if word { (i32::MIN as f64, i32::MAX as f64) } else { (i64::MIN as f64, 9.223372036854775807e18) };
+                let (lo, hi) = if word { (i32::MIN as f64, i32::MAX as f64) } else { (i64::MIN as f64, 9.223_372_036_854_776e18) };
                 let v: u64 = if is_nan(b) {
                     self.fp_raise(fpscr::VXCVI | if is_snan(b) { fpscr::VXSNAN } else { 0 });
                     if word { 0x8000_0000 } else { 1 << 63 }
@@ -340,7 +337,10 @@ impl Thread {
             18 => {
                 // fdiv
                 if let Some(n) = self.nan_result(&[a, b]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 if is_inf(a) && is_inf(b) {
                     self.fp_raise(fpscr::VXIDI);
@@ -349,28 +349,34 @@ impl Thread {
                 } else if is_zero(b) {
                     self.fp_raise(fpscr::ZX);
                 }
-                self.fp_result(i, frt, x / y, single, true);
+                self.fp_result(i, frt, x / y, single, x.is_finite() && !is_zero(b));
             }
             20 | 21 => {
                 // fsub, fadd
                 if let Some(n) = self.nan_result(&[a, b]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 let y = if xo == 20 { -y } else { y };
                 if x.is_infinite() && y.is_infinite() && x.signum() != y.signum() {
                     self.fp_raise(fpscr::VXISI);
                 }
-                self.fp_result(i, frt, x + y, single, true);
+                self.fp_result(i, frt, x + y, single, x.is_finite() && y.is_finite());
             }
             22 => {
                 // fsqrt
                 if let Some(n) = self.nan_result(&[b]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 if y < 0.0 {
                     self.fp_raise(fpscr::VXSQRT);
                 }
-                self.fp_result(i, frt, y.sqrt(), single, true);
+                self.fp_result(i, frt, y.sqrt(), single, false);
             }
             23 => {
                 // fsel: no exceptions, no FPRF.
@@ -380,39 +386,51 @@ impl Thread {
             24 => {
                 // fre(s): estimate, computed exactly
                 if let Some(n) = self.nan_result(&[b]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 if is_zero(b) {
                     self.fp_raise(fpscr::ZX);
                 }
-                self.fp_result(i, frt, 1.0 / y, single, true);
+                self.fp_result(i, frt, 1.0 / y, single, !is_zero(b));
             }
             25 => {
                 // fmul: frA * frC
                 if let Some(n) = self.nan_result(&[a, c]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 if (is_inf(a) && is_zero(c)) || (is_zero(a) && is_inf(c)) {
                     self.fp_raise(fpscr::VXIMZ);
                 }
-                self.fp_result(i, frt, x * z, single, true);
+                self.fp_result(i, frt, x * z, single, x.is_finite() && z.is_finite());
             }
             26 => {
                 // frsqrte
                 if let Some(n) = self.nan_result(&[b]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 if y < 0.0 {
                     self.fp_raise(fpscr::VXSQRT);
                 } else if is_zero(b) {
                     self.fp_raise(fpscr::ZX);
                 }
-                self.fp_result(i, frt, 1.0 / y.sqrt(), single, true);
+                self.fp_result(i, frt, 1.0 / y.sqrt(), single, false);
             }
             28..=31 => {
                 // fmsub, fmadd, fnmsub, fnmadd: frA * frC +/- frB
                 if let Some(n) = self.nan_result(&[a, b, c]) {
-                    return Ok(self.fp_nan(i, frt, n, single));
+                    return {
+                        self.fp_nan(i, frt, n, single);
+                        Ok(())
+                    };
                 }
                 let sub = xo == 28 || xo == 30;
                 let neg = xo >= 30;
@@ -433,7 +451,7 @@ impl Thread {
                 if neg && !r.is_nan() {
                     r = -r;
                 }
-                self.fp_result(i, frt, r, single, true);
+                self.fp_result(i, frt, r, single, x.is_finite() && y.is_finite() && z.is_finite());
             }
             _ => return Err(program(srr1::ILLEGAL)),
         }

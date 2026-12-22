@@ -69,11 +69,10 @@ pub fn find_rsa_verify_all(code: &[u8]) -> Vec<usize> {
             continue;
         }
         // Walk back to the prologue.
-        if let Some(j) = (i.saturating_sub(12)..i).rev().find(|&j| word(j * 4) == MFLR_R12) {
-            if !found.contains(&(j * 4)) {
+        if let Some(j) = (i.saturating_sub(12)..i).rev().find(|&j| word(j * 4) == MFLR_R12)
+            && !found.contains(&(j * 4)) {
                 found.push(j * 4);
             }
-        }
     }
     found
 }

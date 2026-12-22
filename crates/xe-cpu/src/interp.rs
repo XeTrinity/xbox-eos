@@ -104,7 +104,16 @@ impl Thread {
             return Ok(());
         }
         let pc = self.pc;
-        let result = self.fetch(bus, pc).and_then(|w| self.execute(bus, pc, Insn(w)));
+        let result = match self.fetch(bus, pc) {
+            Ok(w) => {
+                self.insn = w;
+                self.execute(bus, pc, Insn(w))
+            }
+            Err(e) => {
+                self.insn = 0;
+                Err(e)
+            }
+        };
         match result {
             Ok(next) => {
                 self.pc = next;
@@ -274,17 +283,42 @@ impl Thread {
         bus.read_u32(pa).map_err(|f| self.bus_err(f))
     }
 
+    /// Where an access of `len` bytes at `ea` crosses into a second page:
+    /// the length of its first part.
+    #[inline]
+    fn page_split(ea: u64, len: usize) -> Option<usize> {
+        let left = 0x1000 - (ea & 0xFFF) as usize;
+        (len > left).then_some(left)
+    }
+
     fn read_n(&mut self, bus: &mut dyn Bus, ea: u64, buf: &mut [u8]) -> R<()> {
-        let pa = self.translate(self.ea(ea), Access::Read)?;
-        bus.read(pa, buf).map_err(|f| self.bus_err(f))
+        let ea = self.ea(ea);
+        let pa = self.translate(ea, Access::Read)?;
+        let Some(n) = Self::page_split(ea, buf.len()) else {
+            return bus.read(pa, buf).map_err(|f| self.bus_err(f));
+        };
+        let pb = self.translate(self.ea(ea + n as u64), Access::Read)?;
+        let (a, b) = buf.split_at_mut(n);
+        bus.read(pa, a).and_then(|_| bus.read(pb, b)).map_err(|f| self.bus_err(f))
     }
 
     fn write_n(&mut self, bus: &mut dyn Bus, ea: u64, data: &[u8]) -> R<()> {
-        let pa = self.translate(self.ea(ea), Access::Write)?;
-        if let Some(r) = self.reservation {
-            if r == pa & !127 {
-                self.reservation = None;
-            }
+        let ea = self.ea(ea);
+        let pa = self.translate(ea, Access::Write)?;
+        let Some(n) = Self::page_split(ea, data.len()) else {
+            return self.write_pa(bus, pa, data);
+        };
+        // Both pages must translate before either is written: a fault
+        // restarts the whole store.
+        let pb = self.translate(self.ea(ea + n as u64), Access::Write)?;
+        self.write_pa(bus, pa, &data[..n])?;
+        self.write_pa(bus, pb, &data[n..])
+    }
+
+    #[inline]
+    fn write_pa(&mut self, bus: &mut dyn Bus, pa: u64, data: &[u8]) -> R<()> {
+        if self.reservation == Some(pa & !127) {
+            self.reservation = None;
         }
         bus.write(pa, data).map_err(|f| self.bus_err(f))
     }
@@ -388,6 +422,13 @@ impl Thread {
             spr::SPRG3_RO => self.sprs[spr::SPRG3 as usize],
             spr::DEC | spr::HDEC => self.sprs[n as usize] as u32 as u64,
             spr::CTRLRD => self.sprs[spr::CTRLWR as usize],
+            // The way the refill handler should replace, one-hot. The four
+            // ways take turns, so a code page and the data page it touches
+            // can always coexist in one class.
+            spr::TLB_INDEX_HINT => {
+                self.tlb_way = (self.tlb_way + 1) & 3;
+                1 << self.tlb_way
+            }
             _ => self.sprs[n as usize],
         }
     }
@@ -410,7 +451,11 @@ impl Thread {
                 // starts or suspends threads and keeps them up to date.
                 self.event = Some(Event::Ctrl(v));
             }
-            spr::HRMOR | spr::RMOR | spr::LPCR => {
+            spr::RMOR => {
+                self.sprs[n as usize] = v;
+                self.mmu_changed();
+            }
+            spr::HRMOR | spr::LPCR => {
                 // Data translation sees these at once; instruction fetch
                 // picks HRMOR up at the next context synchronization.
                 self.sprs[n as usize] = v;
@@ -431,8 +476,17 @@ impl Thread {
 
     /// Drop TLB entries covering `ea` (tlbie from this or another thread).
     pub fn tlb_invalidate(&mut self, ea: u64) {
-        self.tlb.retain(|e| !(ea >= e.ea && ea - e.ea < e.size));
-        self.mmu_changed();
+        let mut hit = None;
+        self.tlb.retain(|e| {
+            let covers = ea >= e.ea && ea - e.ea < e.size;
+            if covers {
+                hit = Some((e.ea, e.size));
+            }
+            !covers
+        });
+        if let Some((va, size)) = hit {
+            self.erat_flush_range(va, size);
+        }
     }
 
     /// Resume a suspended thread: a system reset interrupt at 0x100 in
@@ -481,9 +535,21 @@ impl Thread {
         };
         let ea = (hi | low) & !(size - 1);
         let pa = rpn & !(size - 1) & 0x0FFF_FFFF_FFFF_FFFF;
-        self.tlb.retain(|e| !(ea < e.ea + e.size && e.ea < ea + size));
-        self.tlb.push(crate::TlbEntry { ea, size, pa });
-        self.mmu_changed();
+        let slot = Some((index & 0xFFF) as u16);
+        let mut out = Vec::new();
+        self.tlb.retain(|e| {
+            let gone = e.slot == slot || (ea < e.ea + e.size && e.ea < ea + size);
+            if gone {
+                out.push((e.ea, e.size));
+            }
+            !gone
+        });
+        self.tlb.push(crate::TlbEntry { ea, size, pa, slot });
+        // The new range too: it shadows real-mode translations.
+        out.push((ea, size));
+        for (va, size) in out {
+            self.erat_flush_range(va, size);
+        }
     }
 
     /// Effective to virtual address through the SLB (identity when no
@@ -1089,6 +1155,27 @@ impl Thread {
             660 => self.store_rev(bus, ea_x, 8, self.gpr[rt])?, // stdbrx
             662 => self.store_rev(bus, ea_x, 4, self.gpr[rt])?, // stwbrx
             918 => self.store_rev(bus, ea_x, 2, self.gpr[rt])?, // sthbrx
+            // ---- strings: bytes packed into successive registers, r31
+            // wrapping to r0
+            597 | 533 | 725 | 661 => {
+                let (ea, n) = if matches!(x, 597 | 725) {
+                    (self.ra0(i), if rb == 0 { 32 } else { rb })
+                } else {
+                    (ea_x, self.xer.bc as usize)
+                };
+                let mut b = [0u8; 128];
+                if matches!(x, 597 | 533) {
+                    self.read_n(bus, ea, &mut b[..n])?;
+                    for (k, w) in b[..n.next_multiple_of(4)].chunks(4).enumerate() {
+                        self.gpr[(rt + k) & 31] = u32::from_be_bytes(w.try_into().unwrap()) as u64;
+                    }
+                } else {
+                    for (k, w) in b[..n.next_multiple_of(4)].chunks_mut(4).enumerate() {
+                        w.copy_from_slice(&(self.gpr[(rt + k) & 31] as u32).to_be_bytes());
+                    }
+                    self.write_n(bus, ea, &b[..n])?;
+                }
+            }
             // ---- reservations
             20 | 84 => {
                 // lwarx / ldarx
@@ -1137,10 +1224,10 @@ impl Thread {
             54 | 86 | 246 | 278 | 982 | 598 | 854 => {} // dcbst dcbf dcbtst dcbt icbi sync eieio
             470 => self.priv_check()?,                  // dcbi
             1014 => {
-                // dcbz (32 bytes), or dcbz128 on Xenon when the RT field is 1.
-                let line = if rt == 1 { 128 } else { 32 };
-                let ea = ea_x & !(line - 1);
-                self.write_n(bus, ea, &vec![0u8; line as usize])?;
+                // dcbz and dcbz128 (RT = 1) both clear the 128-byte line:
+                // Xenon has no 32-byte mode, and titles' plain dcbz loops
+                // step by 128.
+                self.write_n(bus, ea_x & !127, &[0; 128])?;
             }
             // ---- MMU management.
             306 | 274 => {
@@ -1362,13 +1449,16 @@ fn single_to_double(w: u32) -> u64 {
     }
 }
 
+/// The conversion stfs makes: it moves bits and truncates, where frsp
+/// would round.
 fn double_to_single(d: u64) -> u32 {
-    let f = f64::from_bits(d);
-    if f.is_nan() {
-        let sign = ((d >> 63) as u32) << 31;
-        let frac = ((d >> 29) & 0x7F_FFFF) as u32;
-        sign | 0x7F80_0000 | frac
+    let sign = ((d >> 32) as u32) & 0x8000_0000;
+    let exp = ((d >> 52) & 0x7FF) as u32;
+    if (874..=896).contains(&exp) {
+        // Too small for a normalized single: denormalize.
+        let frac = (d & 0x000F_FFFF_FFFF_FFFF) | 1 << 52;
+        sign | (frac >> (29 + 897 - exp)) as u32
     } else {
-        (f as f32).to_bits()
+        ((d >> 32) as u32 & 0xC000_0000) | ((d >> 29) as u32 & 0x3FFF_FFFF)
     }
 }
