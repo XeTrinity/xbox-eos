@@ -239,7 +239,7 @@ fn vmx_float_edge_cases() {
 #[test]
 fn direct3d_unpack_and_pack() {
     let unpack = |d: u32, b: u32, kind: u32| 6 << 26 | d << 21 | kind << 18 | b << 11 | 0x7F0;
-    let pack = |d: u32, b: u32, kind: u32, size: u32, shift: u32| 6 << 26 | d << 21 | (kind << 2 | shift) << 16 | b << 11 | 0x610 | size << 6;
+    let pack = |d: u32, b: u32, kind: u32, size: u32, shift: u32| 6 << 26 | d << 21 | (kind << 2 | size) << 16 | b << 11 | 0x610 | shift << 6;
     let mut t = thread();
     t.vr[1] = 0x0000_0000_0000_0000_7FFF_8000_80FF_0102;
     let kinds = [0, 1, 2, 3, 4];
@@ -250,6 +250,8 @@ fn direct3d_unpack_and_pack() {
     assert_eq!(t.vr[12], vwords([0x4040_0102, 0x403F_FFC0, 0x4040_000F, 0x3F80_0002]));
     assert_eq!(t.vr[14], vwords([0x4040_7FFF, 0x7FC0_0000, 0x403F_80FF, 0x4040_0102]));
 
+    // The dashboard's own encoding of a 32-bit colour into word 0.
+    assert_eq!(pack(31, 12, 0, 1, 3) | 1 << 2, 0x1BE1_66D4);
     let mut t = thread();
     t.vr[1] = vwords([0x4040_0010, 0x4040_0020, 0x4100_0000, 0x3F80_0000]);
     t.vr[2] = vwords([0x3F80_0000, 0xC000_0000, 0x477F_E000, 0x7F80_0000]);

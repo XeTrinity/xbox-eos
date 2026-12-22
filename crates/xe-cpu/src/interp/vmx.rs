@@ -776,7 +776,7 @@ impl Thread {
                 let old = words(vd);
                 from_words(std::array::from_fn(|k| if imm & (8 >> k) != 0 { rot[k] } else { old[k] }))
             } else if w & 0x730 == 0x610 {
-                d3d::pack(imm >> 2, w >> 6 & 3, imm as usize & 3, vd, vb).ok_or_else(|| self.no_format(w, "vpkd3d128"))?
+                d3d::pack(imm >> 2, imm & 3, (w >> 6 & 3) as usize, vd, vb).ok_or_else(|| self.no_format(w, "vpkd3d128"))?
             } else {
                 return Err(program(srr1::ILLEGAL));
             }

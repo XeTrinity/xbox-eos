@@ -95,6 +95,14 @@ pub struct MmioAccess {
     pub value: u64,
 }
 
+/// Which stores to memory to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Watch {
+    Range(u64, u64),
+    /// Stores whose data contains these bytes.
+    Bytes(Vec<u8>),
+}
+
 pub struct Soc {
     /// Boot ROM contents. The real ROM is not available; the boot harness
     /// fills in only the data later stages read from it (see `hle_rom`).
@@ -122,6 +130,9 @@ pub struct Soc {
     /// For on-die blocks whose function is not known yet.
     pub latch_regions: Vec<(u64, u64, &'static str)>,
     pub latches: BTreeMap<u64, u64>,
+    /// Stores to report, and the latest one that matched: address, data.
+    pub watch: Option<Watch>,
+    pub watch_hit: Option<(u64, Vec<u8>)>,
     pub smc: crate::smc::Smc,
     pub iic: crate::iic::Iic,
     /// Everything written to the serial port.
@@ -161,6 +172,8 @@ impl Soc {
                 (phys::SOC_PREFIX | phys::IO_LOW, phys::IO_SIZE, "I/O space"),
             ],
             latches: BTreeMap::new(),
+            watch: None,
+            watch_hit: None,
             smc: Default::default(),
             iic: Default::default(),
             uart_out: Vec::new(),
@@ -185,6 +198,17 @@ impl Soc {
             v |= 1 << 61;
         }
         self.latches.insert(0x200_0006_1000, v);
+    }
+
+    #[cold]
+    fn check_watch(&mut self, addr: u64, data: &[u8]) {
+        let hit = match self.watch.as_ref().unwrap() {
+            Watch::Range(lo, hi) => addr < *hi && addr + data.len() as u64 > *lo,
+            Watch::Bytes(b) => data.windows(b.len()).any(|w| w == b),
+        };
+        if hit {
+            self.watch_hit = Some((addr, data.to_vec()));
+        }
     }
 
     /// A 32-bit little-endian device register as last written.
@@ -586,6 +610,9 @@ impl Bus for Soc {
         let n = data.len();
         if addr + n as u64 <= phys::RAM + phys::RAM_SIZE {
             self.ram[addr as usize..addr as usize + n].copy_from_slice(data);
+            if self.watch.is_some() {
+                self.check_watch(addr, data);
+            }
             return Ok(());
         }
         if addr >= phys::SRAM && addr + n as u64 <= phys::SRAM + phys::SRAM_SIZE {
@@ -607,4 +634,4 @@ impl Bus for Soc {
 
 xe_state::state!(Soc {
     rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, nand_spare,
-} skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions });
+} skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

@@ -192,6 +192,8 @@ pub struct DrawState {
     pub initiator: u32,
     pub regs: Vec<u32>,
     pub shaders: [Vec<u32>; 2],
+    /// The colour target afterwards, when asked for: size and RGBA.
+    pub image: Option<(u32, u32, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -219,6 +221,7 @@ pub struct Gpu {
     pub blind: bool,
     /// Records the state of every draw when set.
     pub capture: Option<Vec<DrawState>>,
+    pub capture_images: bool,
     /// Interrupts to deliver: threads the command processor asked for, and
     /// the display's.
     pub cp_irq: u32,
@@ -253,6 +256,7 @@ impl Default for Gpu {
             link: Link::default(),
             blind: false,
             capture: None,
+            capture_images: false,
             cp_irq: 0,
             display_irq: false,
             display: Display::default(),
@@ -763,7 +767,7 @@ impl Gpu {
                 let init = args.first().copied().unwrap_or(0);
                 self.draws += 1;
                 if let Some(c) = &mut self.capture {
-                    c.push(DrawState { initiator: init, regs: self.regs.clone(), shaders: self.shaders.clone() });
+                    c.push(DrawState { initiator: init, regs: self.regs.clone(), shaders: self.shaders.clone(), image: None });
                 }
                 if self.last_draws.len() == 32 {
                     self.last_draws.pop_front();
@@ -774,6 +778,11 @@ impl Gpu {
                 }
                 let indices = draw_indices(args, ram);
                 self.renderer.draw(&self.regs, &self.shaders, init & 0x3F, indices, ram);
+                if self.capture_images
+                    && let Some(d) = self.capture.as_mut().and_then(|c| c.last_mut())
+                {
+                    d.image = Some(self.renderer.target(&self.regs));
+                }
             }
             op::INTERRUPT => {
                 // Raise the graphics interrupt on the CPUs in the mask.
@@ -813,7 +822,7 @@ xe_state::state!(Frame { base, size, pos, ring });
 xe_state::state!(Gpu {
     regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
     cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
-} skip { last_draws, blind, capture });
+} skip { last_draws, blind, capture, capture_images });
 
 #[cfg(test)]
 mod tests {

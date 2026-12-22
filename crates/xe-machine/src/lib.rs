@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 
 use xe_cpu::{Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
 
-pub use soc::{Soc, phys};
+pub use soc::{Soc, Watch, phys};
 pub use xe_state::State;
 
 /// Hardware threads: three cores, two threads each.
@@ -91,6 +91,9 @@ pub struct Machine {
     /// is 0.
     pub calls: VecDeque<Call>,
     pub calls_len: usize,
+    /// Stores that matched `soc.watch`: thread, instruction count, pc,
+    /// physical address, data.
+    pub watch_log: Vec<(u8, u64, u64, u64, Vec<u8>)>,
     /// Only stop at breakpoints on this thread.
     pub bp_thread: Option<usize>,
     /// Clock interrupts delivered.
@@ -244,6 +247,7 @@ impl Machine {
             trace_skip: Vec::new(),
             calls: VecDeque::new(),
             calls_len: 0,
+            watch_log: Vec::new(),
             clock_ticks: 0,
             spin_slices: 0,
             round_slices: 0,
@@ -365,6 +369,9 @@ impl Machine {
                     target: c.pc,
                     args: [c.gpr[3], c.gpr[4], c.gpr[5]],
                 });
+            }
+            if let Some((addr, data)) = self.soc.watch_hit.take() {
+                self.watch_log.push((t as u8, self.icount, pc, addr, data));
             }
             self.after_step(t);
             if self.cpus[t].yield_hint {
@@ -741,4 +748,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, bp_thread });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread });

@@ -257,6 +257,19 @@ fn loops_predicates_and_relative_constants() {
 }
 
 #[test]
+fn negating_a_constant_with_register_operation_negates_both() {
+    // -c1.x - -r0.x, with c1.x = 0.25 and r0.x = 0.75, into every channel.
+    let mut s = Scene::new(32, 32);
+    s.regs[0x4404] = 0.25f32.to_bits();
+    // Constant component w + 3 (x), register component 0; register 0.
+    let sub = [46 << 26 | 15 << 20 | 1 << 8, 1 << 24 | 1 << 6, 1];
+    s.ps = [cf(exec_end(1, 2, 0), 0), sub, mov(0, 1)].concat();
+    let full = [[-0.5, -0.5, 0.75, 0.0], [31.5, -0.5, 0.75, 0.0], [31.5, 31.5, 0.75, 0.0]];
+    s.draw(8, &full);
+    assert!(s.resolve(32, 32).iter().all(|&v| v == 0x8080_8080));
+}
+
+#[test]
 fn tiled_addresses_cover_the_surface_once() {
     for log2 in 0..5 {
         let mut seen = vec![false; 128 * 64];

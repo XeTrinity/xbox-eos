@@ -550,7 +550,13 @@ impl State {
             v = v.map(|c| c.map(|x| x.clamp(0.0, 1.0)));
         }
         let x = ops[2][3];
-        let y = if (42..=47).contains(&a.sop) { self.r[a.sreg as usize & 63][a.sreg_comp as usize] } else { ops[2][0] };
+        let y = if (42..=47).contains(&a.sop) {
+            // The constant's modifiers cover the register too.
+            let m = |v: f32| if a.src[2].abs { v.abs() } else { v };
+            self.r[a.sreg as usize & 63][a.sreg_comp as usize].map(|v| if a.src[2].neg { -m(v) } else { m(v) })
+        } else {
+            ops[2][0]
+        };
         let mut s = scalar(a.sop, x, y, self.ps, &mut pred, &mut a0, &mut kill);
         if a.sclamp {
             s = s.map(|x| x.clamp(0.0, 1.0));

@@ -18,8 +18,10 @@ USAGE:
                       [--steps N] [--break ADDR] [--trace N] [--lax]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
-                      [--frame FILE.png] [--draws FILE.txt] [--blind FROM-TO]
+                      [--frame FILE.png] [--draws FILE.txt [--draw-images DIR]]
+                      [--blind FROM-TO]
                       [--save FILE.state] [--load FILE.state]
+                      [--watch PHYS[:LEN]] [--watch-bytes HEX]
                       run the NAND boot chain from CB until it stops
 
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -238,7 +240,7 @@ fn disasm(o: &Opts, file: &str) -> Result<(), String> {
 }
 
 fn boot(o: &Opts) -> Result<(), String> {
-    use xe_machine::{State, Stop};
+    use xe_machine::{State, Stop, Watch};
 
     let mut cfg = xe_boot::BootConfig {
         nand: match o.get("nand") {
@@ -272,6 +274,16 @@ fn boot(o: &Opts) -> Result<(), String> {
     m.calls_len = o.num("calls", 0)? as usize;
     if o.get("draws").is_some() {
         m.soc.gpu.capture = Some(Vec::new());
+        m.soc.gpu.capture_images = o.get("draw-images").is_some();
+    }
+    if let Some(w) = o.get("watch") {
+        let (a, n) = w.split_once(':').unwrap_or((w, "4"));
+        let a = parse_num(a)?;
+        m.soc.watch = Some(Watch::Range(a, a + parse_num(n)?));
+    }
+    if let Some(h) = o.get("watch-bytes") {
+        let b: Option<Vec<u8>> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect();
+        m.soc.watch = Some(Watch::Bytes(b.filter(|b| !b.is_empty()).ok_or("--watch-bytes wants hex bytes")?));
     }
     m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
 
@@ -486,6 +498,12 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  {} {:#018x} ({} bytes) = {:#x}", if a.write { "W" } else { "R" }, a.addr, a.size, a.value);
         }
     }
+    if !m.watch_log.is_empty() {
+        println!("\n-- watched stores: {}", m.watch_log.len());
+        for (t, at, pc, addr, data) in m.watch_log.iter().take(200) {
+            println!("  t{t} @{at:>10} pc {pc:08x} -> {addr:08x} {}", data.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+    }
     if !m.calls.is_empty() {
         println!("\n-- last calls (thread, count, site -> target, r3 r4 r5)");
         for c in &m.calls {
@@ -512,6 +530,15 @@ fn boot(o: &Opts) -> Result<(), String> {
     if let (Some(p), Some(draws)) = (o.get("draws"), &m.soc.gpu.capture) {
         std::fs::write(p, draw_report(draws)).map_err(|e| format!("{p}: {e}"))?;
         println!("wrote {} draws to {p}", draws.len());
+        if let Some(dir) = o.get("draw-images") {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+            for (n, d) in draws.iter().enumerate() {
+                if let Some((w, h, rgba)) = &d.image {
+                    let opaque: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                    write_png(&format!("{dir}/{n:04}.png"), *w, *h, &opaque)?;
+                }
+            }
+        }
     }
     if let Some(p) = o.get("frame") {
         match m.soc.gpu.front() {

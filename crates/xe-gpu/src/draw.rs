@@ -551,6 +551,22 @@ impl Renderer {
         self.edram.store(&c.surface, x, y, old & c.keep | new & !c.keep);
     }
 
+    /// Colour target 0 as it is now, first sample of each pixel, as packed
+    /// RGBA with its width and height.
+    pub fn target(&self, regs: &[u32]) -> (u32, u32, Vec<u8>) {
+        let (msaa, info) = (msaa(regs), regs[reg::COLOR_INFO[0]]);
+        let format = bits(info, 16, 4);
+        let s = Surface::new(info & 0xFFF, pitch(regs) << msaa.0, target::words(format), false);
+        let c = scissor(regs);
+        let (w, h) = (pitch(regs), c[3].clamp(1, 1080) as u32);
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for n in 0..w * h {
+            let v = target::load(format, self.edram.load(&s, n % w << msaa.0, n / w << msaa.1));
+            out.extend(v.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+        }
+        (w, h, out)
+    }
+
     /// Copy a rectangle of embedded DRAM to memory and/or clear it.
     fn resolve(&mut self, regs: &[u32], window: &Window, verts: &HashMap<u32, Vertex>, ram: &mut [u8]) {
         let points: Vec<Screen> = (0..3).filter_map(|n| verts.get(&n)).map(|v| window.place(v)).collect();
