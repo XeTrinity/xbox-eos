@@ -290,6 +290,13 @@ pub fn tiled_2d(x: u32, y: u32, pitch: u32, log2: u32) -> u32 {
     ((at & !0x1FF) << 3) + ((y & 16) << 7) + ((at & 0x1C0) << 2) + (bank << 6) + (at & 0x3F)
 }
 
+/// [`tiled_2d`] within the first 32x32 blocks, by row. Whole groups of that
+/// size follow each other in memory.
+fn tile_offsets(log2: u32) -> &'static [u32; 1024] {
+    static OFFSETS: [OnceLock<[u32; 1024]>; 5] = [const { OnceLock::new() }; 5];
+    OFFSETS[log2 as usize].get_or_init(|| std::array::from_fn(|n| tiled_2d(n as u32 & 31, n as u32 >> 5, 32, log2)))
+}
+
 /// The same for a tiled volume.
 pub fn tiled_3d(x: u32, y: u32, z: u32, pitch: u32, height: u32, log2: u32) -> u32 {
     let (pitch, height) = (pitch.next_multiple_of(32), height.next_multiple_of(32));
@@ -459,30 +466,45 @@ impl Texture {
         if wide == (n < 3) { (0, off) } else { (off, 0) }
     }
 
-    fn texel(&self, ram: &[u8], place: &Place, x: u32, y: u32, z: u32) -> [f32; 4] {
+    /// Decode the 32x32 texels from `x0`, `y0` (the part of them inside
+    /// `size`).
+    fn decode(&self, ram: &[u8], place: &Place, (x0, y0, z): (u32, u32, u32), size: [u32; 3], out: &mut Tile) {
         let (base, pitch, height, tail) = *place;
         let b = &self.block;
-        let (x, y) = (x + tail.0, y + tail.1);
-        let (bx, by) = (x / b.w, y / b.h);
         let log2 = b.bytes.trailing_zeros();
-        let at = if self.tiled {
-            if self.dimension == 2 {
-                tiled_3d(bx, by, z, pitch, height, log2)
-            } else {
-                tiled_2d(bx, by, pitch, log2) + z * (pitch * height * b.bytes).next_multiple_of(4096)
-            }
-        } else {
-            let row = (pitch * b.bytes).next_multiple_of(256);
-            by * row + bx * b.bytes + z * (row * height).next_multiple_of(4096)
-        };
-        let mut raw: [u8; 16] = [0; 16];
         let n = b.bytes as usize;
-        let a = (base.wrapping_add(at) & 0x1FFF_FFFF) as usize;
-        if let Some(src) = ram.get(a..a + n) {
-            raw[..n].copy_from_slice(src);
+        let row = (pitch * b.bytes).next_multiple_of(256);
+        let slice = z * if self.tiled { pitch * height * b.bytes } else { row * height }.next_multiple_of(4096);
+        let inner = tile_offsets(log2);
+        // Texel positions in memory: a packed tail may start inside a block.
+        let (left, top) = (x0 + tail.0, y0 + tail.1);
+        let (right, bottom) = (left + TILE.min(size[0] - x0), top + TILE.min(size[1] - y0));
+        let mut texels = [[0.0; 4]; 16];
+        for by in top / b.h..bottom.div_ceil(b.h) {
+            for bx in left / b.w..right.div_ceil(b.w) {
+                let at = if !self.tiled {
+                    by * row + bx * b.bytes + slice
+                } else if self.dimension == 2 {
+                    tiled_3d(bx, by, z, pitch, height, log2)
+                } else {
+                    let outer = ((bx >> 5) + (by >> 5) * (pitch >> 5)) << (log2 + 10);
+                    outer + inner[((by & 31) << 5 | bx & 31) as usize] + slice
+                };
+                let mut raw = [0; 16];
+                let a = (base.wrapping_add(at) & 0x1FFF_FFFF) as usize;
+                if let Some(src) = ram.get(a..a + n) {
+                    raw[..n].copy_from_slice(src);
+                }
+                self.endian.apply(&mut raw[..n.max(4)]);
+                format::decode(self.format, &raw, &mut texels);
+                for y in (by * b.h).max(top)..(by * b.h + b.h).min(bottom) {
+                    for x in (bx * b.w).max(left)..(bx * b.w + b.w).min(right) {
+                        let texel = texels[(y % b.h * b.w + x % b.w) as usize];
+                        out[((y - top) * TILE + x - left) as usize] = self.convert(texel);
+                    }
+                }
+            }
         }
-        self.endian.apply(&mut raw[..n.max(4)]);
-        format::decode(self.format, &raw, x % b.w, y % b.h)
     }
 
     /// Apply a sampler clamp mode to an integer texel coordinate.
@@ -620,14 +642,8 @@ impl Image {
     fn texel(&self, ram: &[u8], l: &Level, x: u32, y: u32, z: u32) -> [f32; 4] {
         let tile = &l.tiles[((z * l.down + y / TILE) * l.across + x / TILE) as usize];
         let tile = tile.get_or_init(|| {
-            let (x0, y0) = (x & !(TILE - 1), y & !(TILE - 1));
             let mut t: Box<Tile> = Box::new([[0.0; 4]; (TILE * TILE) as usize]);
-            for (n, t) in t.iter_mut().enumerate() {
-                let (x, y) = (x0 + n as u32 % TILE, y0 + n as u32 / TILE);
-                if x < l.size[0] && y < l.size[1] {
-                    *t = self.texture.convert(self.texture.texel(ram, &l.place, x, y, z));
-                }
-            }
+            self.texture.decode(ram, &l.place, (x & !(TILE - 1), y & !(TILE - 1), z), l.size, &mut t);
             t
         });
         tile[(y % TILE * TILE + x % TILE) as usize]

@@ -176,47 +176,83 @@ fn rgb565(c: u16) -> [f32; 3] {
     [un(c as u64, 11, 5), un(c as u64, 5, 6), un(c as u64, 0, 5)]
 }
 
-/// The colour half of a DXT block.
-fn dxt_color(b: &[u8], x: u32, y: u32, four: bool) -> [f32; 4] {
+/// The four colours of a DXT block.
+fn dxt_colors(b: &[u8], four: bool) -> [[f32; 4]; 4] {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
-    let sel = b[4 + y as usize] >> (2 * x) & 3;
     let (p, q) = (rgb565(c0), rgb565(c1));
     let mix = |a: f32, b: f32| -> [f32; 4] {
         [p[0] * a + q[0] * b, p[1] * a + q[1] * b, p[2] * a + q[2] * b, 1.0]
     };
-    match sel {
-        0 => mix(1.0, 0.0),
-        1 => mix(0.0, 1.0),
-        2 if four || c0 > c1 => mix(2.0 / 3.0, 1.0 / 3.0),
-        3 if four || c0 > c1 => mix(1.0 / 3.0, 2.0 / 3.0),
-        2 => mix(0.5, 0.5),
-        _ => [0.0; 4],
-    }
+    let rest = if four || c0 > c1 { [mix(2.0 / 3.0, 1.0 / 3.0), mix(1.0 / 3.0, 2.0 / 3.0)] } else { [mix(0.5, 0.5), [0.0; 4]] };
+    [mix(1.0, 0.0), mix(0.0, 1.0), rest[0], rest[1]]
 }
 
-/// An interpolated 8-bit channel block (DXT5 alpha, DXN).
-fn dxt_channel(b: &[u8], x: u32, y: u32) -> f32 {
+/// The eight levels of an interpolated 8-bit channel block (DXT5 alpha,
+/// DXN).
+fn dxt_levels(b: &[u8]) -> [f32; 8] {
     let (a0, a1) = (b[0] as f32 / 255.0, b[1] as f32 / 255.0);
-    let idx = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], 0, 0]);
-    let s = (idx >> (3 * (4 * y + x)) & 7) as f32;
-    match s as u32 {
+    std::array::from_fn(|n| match n {
         0 => a0,
         1 => a1,
         n if b[0] > b[1] => (a0 * (8 - n) as f32 + a1 * (n - 1) as f32) / 7.0,
         6 => 0.0,
         7 => 1.0,
         n => (a0 * (6 - n) as f32 + a1 * (n - 1) as f32) / 5.0,
-    }
+    })
+}
+
+fn dxt_channel(b: &[u8], levels: &[f32; 8], n: usize) -> f32 {
+    let idx = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], 0, 0]);
+    levels[(idx >> (3 * n) & 7) as usize]
 }
 
 fn nibble(b: &[u8], x: u32, y: u32) -> u32 {
     (b[(2 * y + x / 2) as usize] >> (4 * (x & 1)) & 15) as u32
 }
 
-/// Decode one texel of an endian-corrected block. Unsigned formats come out
-/// normalized to 0..1.
-pub fn decode(format: u8, b: &[u8; 16], x: u32, y: u32) -> [f32; 4] {
+/// Decode an endian-corrected block, texels by row. Unsigned formats come
+/// out normalized to 0..1.
+pub fn decode(format: u8, b: &[u8; 16], out: &mut [[f32; 4]; 16]) {
+    let select = |n: usize| (b[b.len() - 4 + n / 4] >> (2 * (n % 4)) & 3) as usize;
+    match format {
+        18 | 51 => {
+            let c = dxt_colors(b, false);
+            *out = std::array::from_fn(|n| c[(b[4 + n / 4] >> (2 * (n % 4)) & 3) as usize]);
+        }
+        19 | 52 => {
+            let c = dxt_colors(&b[8..], true);
+            *out = std::array::from_fn(|n| {
+                let [r, g, b2, _] = c[select(n)];
+                [r, g, b2, nibble(b, n as u32 & 3, n as u32 >> 2) as f32 / 15.0]
+            });
+        }
+        20 | 53 => {
+            let (c, a) = (dxt_colors(&b[8..], true), dxt_levels(b));
+            *out = std::array::from_fn(|n| {
+                let [r, g, b2, _] = c[select(n)];
+                [r, g, b2, dxt_channel(b, &a, n)]
+            });
+        }
+        49 => {
+            let (p, q) = (dxt_levels(b), dxt_levels(&b[8..]));
+            *out = std::array::from_fn(|n| [dxt_channel(b, &p, n), dxt_channel(&b[8..], &q, n), 0.0, 0.0]);
+        }
+        59 => {
+            let p = dxt_levels(b);
+            *out = std::array::from_fn(|n| [dxt_channel(b, &p, n), 0.0, 0.0, 0.0]);
+        }
+        _ => {
+            let Block { w, h, .. } = block(format);
+            for n in 0..w * h {
+                out[n as usize] = texel(format, b, n % w, n / w);
+            }
+        }
+    }
+}
+
+/// One texel of the formats [`decode`] has no short cut for.
+fn texel(format: u8, b: &[u8; 16], x: u32, y: u32) -> [f32; 4] {
     let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
     let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
     let f = |v: u64| f32::from_bits(v as u32);
@@ -237,15 +273,6 @@ pub fn decode(format: u8, b: &[u8; 16], x: u32, y: u32) -> [f32; 4] {
         15 => [un(lo, 0, 4), un(lo, 4, 4), un(lo, 8, 4), un(lo, 12, 4)],
         16 | 55 => [un(lo, 0, 11), un(lo, 11, 11), un(lo, 22, 10), 0.0],
         17 | 56 => [un(lo, 0, 10), un(lo, 10, 11), un(lo, 21, 11), 0.0],
-        18 | 51 => dxt_color(&b[..8], x, y, false),
-        19 | 52 => {
-            let c = dxt_color(&b[8..], x, y, true);
-            [c[0], c[1], c[2], nibble(b, x, y) as f32 / 15.0]
-        }
-        20 | 53 => {
-            let c = dxt_color(&b[8..], x, y, true);
-            [c[0], c[1], c[2], dxt_channel(&b[..8], x, y)]
-        }
         22 => [un(lo, 8, 24), un(lo, 0, 8), 0.0, 0.0],
         23 => [half::from_20e4((lo >> 8) as u32 & 0xFF_FFFF), un(lo, 0, 8), 0.0, 0.0],
         24 => [un(lo, 0, 16), 0.0, 0.0, 0.0],
@@ -260,9 +287,7 @@ pub fn decode(format: u8, b: &[u8; 16], x: u32, y: u32) -> [f32; 4] {
         36 => [f(lo), 0.0, 0.0, 0.0],
         37 => [f(lo), f(lo >> 32), 0.0, 0.0],
         38 => [f(lo), f(lo >> 32), f(hi), f(hi >> 32)],
-        49 => [dxt_channel(&b[..8], x, y), dxt_channel(&b[8..], x, y), 0.0, 0.0],
         58 => [nibble(b, x, y) as f32 / 15.0, 0.0, 0.0, 0.0],
-        59 => [dxt_channel(&b[..8], x, y), 0.0, 0.0, 0.0],
         60 => {
             // Two 8-bit channels per endpoint, interpolated like DXT1.
             let s = b[4 + y as usize] >> (2 * x) & 3;
