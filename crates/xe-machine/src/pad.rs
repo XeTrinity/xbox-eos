@@ -1,5 +1,6 @@
 //! A wired Xbox 360 controller as a USB device.
 
+use crate::dma::Dma;
 use crate::xsm3::Security;
 
 /// What the device does with a packet.
@@ -164,7 +165,7 @@ impl Pad {
         true
     }
 
-    pub fn setup(&mut self, data: &[u8], ram: &[u8]) -> Answer {
+    pub fn setup(&mut self, data: &[u8], ram: &mut dyn Dma) -> Answer {
         let Ok(r): Result<[u8; 8], _> = data.try_into() else { return Answer::Stall };
         if r[0] == 0x41 {
             self.security.find_tables(ram);

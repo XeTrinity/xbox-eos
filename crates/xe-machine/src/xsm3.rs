@@ -12,6 +12,8 @@ use des::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use des::{Des, TdesEde2};
 use xe_crypto::sha1;
 
+use crate::dma::Dma;
+
 type Block = [u8; 8];
 
 /// Keyvault keys by their use.
@@ -144,9 +146,9 @@ impl Security {
     }
 
     /// Look the cipher tables up in the kernel, once.
-    pub fn find_tables(&mut self, ram: &[u8]) {
+    pub fn find_tables(&mut self, ram: &mut dyn Dma) {
         if self.tables.is_empty() {
-            let search = &ram[..ram.len().min(SEARCH)];
+            let search = ram.get(0..SEARCH).unwrap_or(&[]);
             self.tables = search
                 .windows(TABLES)
                 .step_by(4)

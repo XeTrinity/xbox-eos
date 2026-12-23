@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use xe_gpu::scanout::Front;
-use xe_gpu::{Indices, Renderer};
+use xe_gpu::{Graphics, Indices};
 
 use crate::display::{self, Display};
 use crate::edram_link::{Link, Port};
@@ -214,7 +214,7 @@ pub struct Gpu {
     pub log: VecDeque<String>,
     pub draws: u64,
     pub last_draws: VecDeque<Draw>,
-    pub renderer: Renderer,
+    pub renderer: Graphics,
     link: Link,
     /// Leave draws and resolves out: much faster, and nothing on screen
     /// changes. For looking at what the CPUs do later on.
@@ -252,7 +252,7 @@ impl Default for Gpu {
             log: VecDeque::new(),
             draws: 0,
             last_draws: VecDeque::new(),
-            renderer: Renderer::default(),
+            renderer: Graphics::default(),
             link: Link::default(),
             blind: false,
             capture: None,
@@ -406,11 +406,29 @@ impl Gpu {
     }
 
     fn signature(&mut self, port: Port) -> u32 {
-        let (word, done) = self.link.read(port, self.renderer.hash);
+        let (word, done) = self.link.read(port, *self.renderer.hash());
         if done {
-            self.renderer.hash = 0;
+            *self.renderer.hash() = 0;
         }
         word
+    }
+
+    /// Whether the kernel's EDRAM test is still to come or going on. Each
+    /// of its five passes reads the three words of the GPU's signature
+    /// before and after it draws.
+    fn testing(&self) -> bool {
+        let n = self.reg_reads.get(&reg::LINK_SIG_IN).copied().unwrap_or(0);
+        n == 0 || n % 30 != 0
+    }
+
+    /// Memory write by a packet; see [`wr_swapped`].
+    fn store(&mut self, addr: u32, v: u32, ram: &mut [u8]) {
+        self.renderer.before_write((addr & RAM_MASK & !3) as usize, 4, ram);
+        wr_swapped(ram, addr, v);
+    }
+
+    fn before_read(&mut self, addr: u32, dwords: u32, ram: &mut [u8]) {
+        self.renderer.before_read((addr & RAM_MASK & !3) as usize, dwords as usize * 4, ram);
     }
 
     pub fn write(&mut self, addr: u64, v: u32, ram: &mut [u8]) {
@@ -472,11 +490,15 @@ impl Gpu {
             let n = r - reg::SCRATCH_REG0;
             if self.regs[reg::SCRATCH_UMSK as usize] & (1 << n) != 0 {
                 let a = self.regs[reg::SCRATCH_ADDR as usize] + 4 * n;
+                self.renderer.before_write((a & RAM_MASK & !3) as usize, 4, ram);
                 wr(ram, a, v);
             }
         }
         if r == reg::D1GRPH_PRIMARY_SURFACE_ADDRESS {
             self.swaps += 1;
+            if let Some(t) = &mut self.renderer.trace {
+                t.swap();
+            }
         }
         self.display_irq |= self.display.write(&self.regs, r, v);
     }
@@ -540,6 +562,7 @@ impl Gpu {
             });
         }
         self.stack[0].base = self.regs[reg::CP_RB_BASE as usize];
+        self.before_read(self.stack[0].base, self.ring_size(), ram);
         self.stalled = false;
         // The CPUs may have written anything since the last run.
         self.renderer.memory_changed(ram);
@@ -583,14 +606,15 @@ impl Gpu {
         let cntl = self.regs[reg::CP_RB_CNTL as usize];
         let addr = self.regs[reg::CP_RB_RPTR_ADDR as usize];
         if cntl & 0x0800_0000 == 0 && addr & !3 != 0 {
-            wr_swapped(ram, addr, rptr);
+            self.store(addr, rptr, ram);
         }
     }
 
     /// Compare for the wait/conditional packets. Low three bits of `info`
     /// pick the function; bit 4 selects memory (else a register).
-    fn poll(&mut self, info: u32, addr: u32, reference: u32, mask: u32, ram: &[u8]) -> bool {
+    fn poll(&mut self, info: u32, addr: u32, reference: u32, mask: u32, ram: &mut [u8]) -> bool {
         let v = if info & 0x10 != 0 {
+            self.before_read(addr, 1, ram);
             rd_swapped(ram, addr)
         } else {
             self.regs.get((addr & 0x7FFF) as usize).copied().unwrap_or(0)
@@ -685,6 +709,7 @@ impl Gpu {
                     if self.stack.len() >= 4 {
                         self.note("indirect buffers nested too deep".into());
                     } else {
+                        self.before_read(at(0), size, ram);
                         self.stack.push(Frame { base: at(0) & !3, size, pos: 0, ring: false });
                     }
                 }
@@ -708,7 +733,7 @@ impl Gpu {
                 let info = at(0);
                 if self.poll(info, at(1), at(2), at(3), ram) {
                     if info & 0x100 != 0 {
-                        wr_swapped(ram, at(4), at(5));
+                        self.store(at(4), at(5), ram);
                     } else {
                         self.write_reg(at(4) & 0x7FFF, at(5), ram);
                     }
@@ -717,18 +742,18 @@ impl Gpu {
             op::MEM_WRITE => {
                 let a = at(0);
                 for (n, &v) in d[1..].iter().enumerate() {
-                    wr_swapped(ram, ((a & !3) + 4 * n as u32) | (a & 3), v);
+                    self.store(((a & !3) + 4 * n as u32) | (a & 3), v, ram);
                 }
             }
             op::REG_TO_MEM => {
                 let v = self.regs.get((at(0) & 0x7FFF) as usize).copied().unwrap_or(0);
-                wr_swapped(ram, at(1), v);
+                self.store(at(1), v, ram);
             }
             op::EVENT_WRITE => {}
             op::EVENT_WRITE_SHD => {
                 // Event then a memory write: the driver's GPU fence.
                 let v = if at(0) >> 31 != 0 { self.swaps as u32 } else { at(2) };
-                wr_swapped(ram, at(1), v);
+                self.store(at(1), v, ram);
             }
             op::EVENT_WRITE_EXT => {
                 // Screen extents of the last draws, as halfwords min x,
@@ -738,7 +763,7 @@ impl Gpu {
                 let ext: [u16; 6] = [0, 0x400, 0, 0x400, 0, 1];
                 for (n, pair) in ext.chunks(2).enumerate() {
                     let v = (pair[1] as u32) << 16 | pair[0] as u32;
-                    wr_swapped(ram, ((a & !3) + 4 * n as u32) | (a & 3), v);
+                    self.store(((a & !3) + 4 * n as u32) | (a & 3), v, ram);
                 }
             }
             op::EVENT_WRITE_ZPD => {}
@@ -752,6 +777,7 @@ impl Gpu {
             op::LOAD_ALU_CONSTANT => {
                 let addr = at(0) & 0x3FFF_FFFF;
                 let size = at(2) & 0xFFF;
+                self.before_read(addr, size, ram);
                 let words: Vec<u32> = (0..size).map(|n| rd(ram, addr + 4 * n)).collect();
                 self.set_constants(at(1), &words, ram);
             }
@@ -759,6 +785,7 @@ impl Gpu {
                 let kind = (at(0) & 3) as usize;
                 let addr = at(0) & !3;
                 let size = at(1) & 0xFFFF;
+                self.before_read(addr, size, ram);
                 if kind < 2 {
                     self.shaders[kind] = (0..size).map(|n| rd(ram, addr + 4 * n)).collect();
                 }
@@ -786,13 +813,17 @@ impl Gpu {
                 if self.blind {
                     return true;
                 }
+                if init >> 6 & 3 == 0 {
+                    let base = args.get(1).copied().unwrap_or(0);
+                    self.before_read(base, (init >> 16) + 1, ram);
+                }
                 let indices = draw_indices(args, ram);
+                self.renderer.exact = self.testing();
                 self.renderer.draw(&self.regs, &self.shaders, init & 0x3F, indices, ram);
                 if self.capture_images
                     && let Some(d) = self.capture.as_mut().and_then(|c| c.last_mut())
                 {
-                    self.renderer.flush(ram);
-                    d.image = Some(self.renderer.target(&self.regs));
+                    d.image = Some(self.renderer.target(&self.regs, ram));
                 }
             }
             op::INTERRUPT => {
@@ -801,7 +832,7 @@ impl Gpu {
                 self.cp_irq |= at(0) & 0x3F;
             }
             op::MEM_WRITE_CNTR => {
-                wr_swapped(ram, at(0), self.swaps as u32);
+                self.store(at(0), self.swaps as u32, ram);
             }
             _ => {
                 self.note(format!("unknown PM4 opcode {opc:#04x} ({} dwords)", d.len()));

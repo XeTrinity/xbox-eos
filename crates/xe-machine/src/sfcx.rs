@@ -9,6 +9,8 @@
 //! blocks would need the block ids in the spare area honoured). Physical
 //! reads return the page plus its 16 spare bytes.
 
+use crate::dma::Dma;
+
 pub const BASE: u64 = 0x200_EA00_C000;
 pub const SIZE: u64 = 0x100;
 
@@ -141,7 +143,7 @@ impl Sfcx {
 
     /// Write a register. Commands run against `flash` and may DMA into
     /// `ram`.
-    pub fn write(&mut self, addr: u64, v: u32, flash: &Flash, ram: &mut [u8]) {
+    pub fn write(&mut self, addr: u64, v: u32, flash: &Flash, ram: &mut dyn Dma) {
         match addr - BASE {
             CONFIG => self.config = (v & !0x0006_0030) | (self.config & 0x0006_0030),
             // Writing a status bit clears it (drivers write back what
@@ -162,7 +164,7 @@ impl Sfcx {
         (((self.config & CONFIG_DMA_LEN) >> 6) + 1) as usize
     }
 
-    fn command(&mut self, c: u32, flash: &Flash, ram: &mut [u8]) {
+    fn command(&mut self, c: u32, flash: &Flash, ram: &mut dyn Dma) {
         self.commands += 1;
         if self.log.len() < 4096 && c != cmd::PAGE_BUF_TO_REG && c != cmd::REG_TO_PAGE_BUF {
             self.log.push((c, self.address));

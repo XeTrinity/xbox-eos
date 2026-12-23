@@ -8,6 +8,7 @@
 //! is a full-speed one, which EHCI cannot run, so its driver hands the port
 //! to OHCI. That is all of EHCI that is needed; its schedules never run.
 
+use crate::dma::Dma;
 use crate::pad::{Answer, Pad};
 
 /// BAR0 of each controller as the kernel programs them.
@@ -84,12 +85,12 @@ mod e {
     pub const COMPANION: u32 = 1 << 13;
 }
 
-fn rd(ram: &[u8], addr: u32) -> u32 {
+fn rd(ram: &mut dyn Dma, addr: u32) -> u32 {
     let a = addr as usize;
     ram.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-fn wr(ram: &mut [u8], addr: u32, v: u32) {
+fn wr(ram: &mut dyn Dma, addr: u32, v: u32) {
     let a = addr as usize;
     if let Some(b) = ram.get_mut(a..a + 4) {
         b.copy_from_slice(&v.to_le_bytes());
@@ -234,7 +235,7 @@ impl Ohci {
     }
 
     /// One millisecond of bus traffic.
-    fn frame(&mut self, ram: &mut [u8], mut pad: Option<&mut Pad>) {
+    fn frame(&mut self, ram: &mut dyn Dma, mut pad: Option<&mut Pad>) {
         if !self.operational() {
             return;
         }
@@ -272,7 +273,7 @@ impl Ohci {
     }
 
     /// Serve a list of endpoints. True if one of them had something queued.
-    fn list(&mut self, mut ed: u32, packets: usize, ram: &mut [u8], pad: &mut Option<&mut Pad>) -> bool {
+    fn list(&mut self, mut ed: u32, packets: usize, ram: &mut dyn Dma, pad: &mut Option<&mut Pad>) -> bool {
         let mut busy = false;
         for _ in 0..256 {
             ed &= !15;
@@ -301,7 +302,7 @@ impl Ohci {
         busy
     }
 
-    fn packet(info: u32, ed: u32, td: u32, ram: &mut [u8], pad: &mut Option<&mut Pad>) -> Step {
+    fn packet(info: u32, ed: u32, td: u32, ram: &mut dyn Dma, pad: &mut Option<&mut Pad>) -> Step {
         let control = rd(ram, td);
         let (at, end) = (rd(ram, td + 4), rd(ram, td + 12));
         // Direction from the endpoint, or from the descriptor: 0 setup,
@@ -328,14 +329,14 @@ impl Ohci {
         let answer = if dir == 2 {
             pad.input(endpoint, size)
         } else {
-            let data: Vec<u8> = (0..size).map(|n| ram.get(byte(n)).copied().unwrap_or(0)).collect();
+            let data: Vec<u8> = (0..size).map(|n| ram.get(byte(n)..byte(n) + 1).map_or(0, |b| b[0])).collect();
             if dir == 0 { pad.setup(&data, ram) } else { pad.output(endpoint, &data) }
         };
         let moved = match answer {
             Answer::Data(d) => {
                 for (n, v) in d.iter().enumerate().take(size) {
-                    if let Some(b) = ram.get_mut(byte(n)) {
-                        *b = *v;
+                    if let Some(b) = ram.get_mut(byte(n)..byte(n) + 1) {
+                        b[0] = *v;
                     }
                 }
                 d.len().min(size)
@@ -364,7 +365,7 @@ impl Ohci {
 
     /// Take a finished descriptor off its endpoint and put it on the done
     /// queue. Errors halt the endpoint.
-    fn retire(&mut self, ed: u32, td: u32, code: u32, ram: &mut [u8]) {
+    fn retire(&mut self, ed: u32, td: u32, code: u32, ram: &mut dyn Dma) {
         let control = rd(ram, td);
         wr(ram, td, control & !(0xF << 28) | code << 28);
         let next = rd(ram, td + 8) & !15;
@@ -501,7 +502,7 @@ impl Usb {
         self.ohci.iter().any(Ohci::operational).then(|| FRAME - self.acc)
     }
 
-    pub fn tick(&mut self, ticks: u64, ram: &mut [u8]) {
+    pub fn tick(&mut self, ticks: u64, ram: &mut dyn Dma) {
         self.acc += ticks;
         while self.acc >= FRAME {
             self.acc -= FRAME;
@@ -538,7 +539,7 @@ mod tests {
     const TD: u32 = 0x3000;
     const BUF: u32 = 0x4000;
 
-    fn put(ram: &mut [u8], at: u32, words: &[u32]) {
+    fn put(ram: &mut Vec<u8>, at: u32, words: &[u32]) {
         for (n, &w) in words.iter().enumerate() {
             wr(ram, at + 4 * n as u32, w);
         }
@@ -589,9 +590,9 @@ mod tests {
         u.tick(FRAME, &mut ram);
         assert_eq!(ram[0x4FFA..0x5000], [18, 1, 0, 2, 0xFF, 0xFF]);
         assert_eq!(ram[0x6000..0x600C], [0xFF, 8, 0x5E, 4, 0x8E, 2, 0x14, 1, 1, 2, 3, 1]);
-        assert_eq!(rd(&ram, ED + 8) & !2, TD + 0x30, "the endpoint is empty and not halted");
+        assert_eq!(rd(&mut ram, ED + 8) & !2, TD + 0x30, "the endpoint is empty and not halted");
         // The done queue is newest first.
-        assert_eq!((rd(&ram, HCCA + 0x84), rd(&ram, TD + 0x28), rd(&ram, TD + 0x18)), (TD + 0x20, TD + 0x10, TD));
+        assert_eq!((rd(&mut ram, HCCA + 0x84), rd(&mut ram, TD + 0x28), rd(&mut ram, TD + 0x18)), (TD + 0x20, TD + 0x10, TD));
         assert_eq!(u.read(OHCI[0] + 0xC) & 2, 2);
         assert_eq!(u.take_irqs()[0], Some(4));
     }
@@ -603,12 +604,12 @@ mod tests {
         u.plug(true);
         u.write(OHCI[0] + 0x54, 1 << 4);
         // SET_CONFIGURATION 1.
-        u.pad.setup(&[0, 9, 1, 0, 0, 0, 0, 0], &ram);
+        u.pad.setup(&[0, 9, 1, 0, 0, 0, 0, 0], &mut ram);
         u.pad.input(0, 0);
         for n in 0..32 {
             put(&mut ram, HCCA + 4 * n, &[ED]);
         }
-        let queue = |ram: &mut [u8]| {
+        let queue = |ram: &mut Vec<u8>| {
             put(ram, ED, &[32 << 16 | 2 << 11 | 1 << 7, TD + 0x10, TD, 0]);
             put(ram, TD, &[1 << 18, BUF, TD + 0x10, BUF + 31]);
         };
@@ -616,10 +617,10 @@ mod tests {
         u.pad.press(crate::pad::A, true);
         u.tick(FRAME, &mut ram);
         assert_eq!(ram[BUF as usize..][..4], [0, 20, 0, 0x10]);
-        assert_eq!((rd(&ram, TD) >> 28, rd(&ram, TD + 4)), (0, BUF + 20));
+        assert_eq!((rd(&mut ram, TD) >> 28, rd(&mut ram, TD + 4)), (0, BUF + 20));
         queue(&mut ram);
         u.tick(3 * FRAME, &mut ram);
-        assert_eq!(rd(&ram, ED + 8) & !2, TD, "still waiting");
+        assert_eq!(rd(&mut ram, ED + 8) & !2, TD, "still waiting");
         u.pad.press(crate::pad::A, false);
         u.tick(FRAME, &mut ram);
         assert_eq!(ram[BUF as usize + 3], 0);
@@ -632,7 +633,7 @@ mod tests {
         put(&mut ram, TD, &[2 << 24, BUF, TD + 0x10, BUF + 7]);
         u.write(OHCI[0] + 8, 2);
         u.tick(FRAME, &mut ram);
-        assert_eq!(rd(&ram, ED + 8), TD + 0x10 | 1);
-        assert_eq!(rd(&ram, TD) >> 28, 5);
+        assert_eq!(rd(&mut ram, ED + 8), TD + 0x10 | 1);
+        assert_eq!(rd(&mut ram, TD) >> 28, 5);
     }
 }
