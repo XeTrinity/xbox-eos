@@ -9,7 +9,8 @@
 use core::arch::global_asm;
 use core::ptr::write_volatile;
 
-// XeLL starts thread 0 at 0 and the others at 0x60, all in real mode.
+// XeLL starts thread 0 at the first byte and the others at 0x60, all in real
+// mode, after writing the program's name and arguments at 8.
 // `.long`s are 64-bit instructions, which the assembler does not take for a
 // 32-bit target.
 global_asm!(
@@ -17,18 +18,21 @@ global_asm!(
     .section .start, "ax"
     .globl _start
 _start:
-    mfmsr 9
+    b 1f
+    . = 0x40
+1:  mfmsr 9
     .long 0x79290040            # clrldi 9, 9, 1: 32-bit mode
     .long 0x7D200164            # mtmsrd 9
     isync
-    lis 1, 8
+    b 6f
+    . = 0x60
+2:  or 31, 31, 31
+    b 2b
+6:  lis 1, 0x12
     addi 1, 1, -64
     li 0, 0
     stw 0, 0(1)
     b main
-    . = 0x60
-2:  or 31, 31, 31
-    b 2b
 
     # Both take the low half of an address in the CPU's register space.
     .globl register32
