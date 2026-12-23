@@ -631,18 +631,23 @@ fn explain(why: &str, never_started: bool, gone: Option<Gone>) -> (&'static str,
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.screenshot(&ctx);
-        self.console.update(&ctx, frame, &self.sound.queue);
+    // `ui` is not called while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.screenshot(ctx);
+        self.console.update(ctx, frame, &self.sound.queue);
         self.sound.update();
         if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
-            b.update(&ctx, self.t0, &mut m);
+            b.update(ctx, self.t0, &mut m);
         }
         if ctx.input(|i| i.viewport().close_requested()) && self.console.can_lose() && !self.closing && !self.unattended() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.question = Some(Question::Stop);
         }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.learn_name();
         self.dropped(&ctx, frame);
         self.hotkeys(&ctx, frame);
@@ -771,6 +776,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_benchmark_ends_while_the_window_is_hidden() {
+        let home = std::env::temp_dir().join(format!("xe-view-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = home.join("report.txt").to_string_lossy().into_owned();
+        let bench = Some(crate::bench::Bench::new(0.0, 0.0, out.clone()));
+        let ctx = egui::Context::default();
+        let options = Options { home: home.clone(), mute: true, bench, ..Default::default() };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options, None);
+        // eframe calls nothing but this for a window that is minimized.
+        let mut tick = || ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        tick();
+        let sent = tick().viewport_commands;
+        let written = std::fs::read(&out).is_ok();
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(written);
+        assert!(sent.values().flatten().any(|c| *c == egui::ViewportCommand::Close));
+    }
 
     #[test]
     fn each_disc_of_a_game_has_a_quick_save_of_its_own() {

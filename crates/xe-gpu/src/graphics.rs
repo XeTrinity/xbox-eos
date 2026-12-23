@@ -101,6 +101,9 @@ impl Graphics {
             self.trace = Some(t);
         }
         if self.host.is_none() || self.exact {
+            if let Some(h) = &mut self.host {
+                h.prepare();
+            }
             self.enter_software(ram);
             self.soft.draw(regs, code, prim, indices, ram);
             if let Some(t) = &mut self.trace {

@@ -54,7 +54,7 @@ pub enum Work {
     CountFrom(u32),
     /// Reply how many samples have passed, without waiting for it.
     Report(Sender<Count>),
-    LoadEdram(Vec<u8>),
+    LoadEdram(Vec<u32>),
     Show { from: (usize, usize), words: Range<usize>, groups: (u32, u32), picture: TextureView, done: Box<dyn FnOnce() + Send> },
     /// Do not sit on what has been recorded.
     Submit,
@@ -480,7 +480,9 @@ impl Back {
                 }
             }
             Work::Report(reply) => f.report(reply),
-            Work::LoadEdram(data) => {
+            Work::LoadEdram(words) => {
+                let mut data = vec![0; 4 * words.len()];
+                data.as_chunks_mut().0.iter_mut().zip(&words).for_each(|(b, w)| *b = w.to_le_bytes());
                 f.submit();
                 self.targets.forget();
                 f.card.queue.write_buffer(&f.edram, 0, &data);
