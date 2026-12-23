@@ -19,6 +19,7 @@ pub mod edram_link;
 pub mod enet;
 pub mod fatx;
 pub mod fuses;
+pub mod game_disc;
 pub mod gpu;
 pub mod smc;
 pub mod hle;
@@ -46,7 +47,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0033;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0034;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;

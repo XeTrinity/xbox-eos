@@ -215,12 +215,25 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   firmware; the emulated one looks it up in the console's own table.
 - **Speed (page 0x20).** The first byte is the disc's speed. While it is 0 the
   kernel asks again without end.
-- **Game discs, not emulated yet.** The kernel (0x8009_B4B0) recognises the
-  drive again, reads page 0x3E, then the disc's security sector with READ DVD
-  STRUCTURE. The hypervisor decrypts the sector with the session key,
-  checks Microsoft's signature on it, and only then sends challenges from its
-  table through page 0x3E (made at 0x2_7CF0). The drive refuses with sense
-  5/6F, and the kernel goes on to treat the disc as a data disc.
+- **Game discs.** The kernel (0x8009_B4B0) recognises the drive again, reads
+  page 0x3E, whose last 16 bytes are the vector for everything that follows, and
+  reads the disc's security sector with READ DVD STRUCTURE. Bytes 0x11 to 0x661
+  of it come encrypted with the session key. The hypervisor (0x2_6B10) checks
+  Microsoft's signature on it, decrypts the table of questions at 0x304 and asks
+  some of them through page 0x3E (made at 0x2_7CF0, checked at 0x2_7298): number
+  in byte 5, question in 6 to 9, answer in 10 to 13. Answers that take less than
+  50 ms do not count. The question of type 0xE0 is the last; after it the
+  drive has to show the game partition. Then the kernel reads 16 blocks from the
+  place at 0x100 in the sector, and the hypervisor compares their hash with the one at
+  0x108. **Stand-in:** the emulated drive takes the answers from the table
+  itself, see `game_disc.rs`. **Not seen yet:** everything after the signature,
+  for want of the next item.
+- **Keys to games.** The hypervisor reads a 64-bit register of the CPU's security
+  engine (0x200_0002_50B8, at 0x2DC0) into address 0x18 and makes the keys to
+  programs and question tables from it with HMAC-SHA1 (0x3F88), also described
+  in [InvoxiPlayGames' notes](https://github.com/InvoxiPlayGames/x360-research/blob/master/official-software/hypervisor/key_derivation.md).
+  With the wrong value the question table decrypts to noise, and the kernel treats
+  the disc as a data disc.
 - **Packages.** The system software (0x8167_C468) hashes the 16 license entries,
   content id and header size (0x22C to 0x344) and has the kernel check
   Microsoft's signature on that. If it fails, storage settings show the package

@@ -3,12 +3,17 @@
 use crate::ata::{MICROSECOND, Reply, Task, Unit};
 use crate::disc::{BLOCK, Disc};
 use crate::dvd_auth;
+use crate::game_disc;
 use xe_state::State;
 
 /// Ticks before the drive starts to answer, and bytes moved in each after
 /// that. A tradeoff: like the hard drive it does not take time to seek.
 const LATENCY: u64 = 200 * MICROSECOND;
 const BYTES_PER_TICK: u64 = 1;
+
+/// Ticks to answer a question about a game disc: a turn of the disc or two.
+/// The hypervisor does not count answers that come in under 50 ms.
+const MEASURING: u64 = 80_000 * MICROSECOND;
 
 /// Sense key, additional code, qualifier.
 type Sense = [u8; 3];
@@ -52,6 +57,9 @@ pub struct Dvd {
     answer: Option<(u8, Vec<u8>)>,
     /// Session key and vector.
     session: Option<[[u8; 16]; 2]>,
+    /// The disc has passed the console's test, and the drive shows the game on
+    /// it instead of what is around it.
+    playing: bool,
     /// Host file errors, for the user.
     pub trouble: Vec<String>,
     /// Packets received and the sense key they ended with, for reports.
@@ -74,6 +82,7 @@ impl Default for Dvd {
             answers: Vec::new(),
             answer: None,
             session: None,
+            playing: false,
             trouble: Vec::new(),
             log: Vec::new(),
         }
@@ -86,6 +95,40 @@ impl Dvd {
         self.session.is_some()
     }
 
+    /// Whether the game on the disc can be read.
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn set_tray(&mut self, open: bool) {
+        self.tray_open = open;
+        self.playing &= !open;
+    }
+
+    /// Get the questions about a new game disc, once the console is running.
+    pub fn find_questions(&mut self, ram: &[u8]) {
+        if !self.trusted() {
+            return;
+        }
+        let Some(game) = self.disc.as_mut().and_then(|d| d.game.as_mut()).filter(|g| g.questions.is_none()) else { return };
+        let found = game.find_questions(ram);
+        if found.is_empty() {
+            self.trouble.push("the console has no key for the questions about this disc".into());
+        }
+        game.questions = Some(found);
+    }
+
+    /// Number of blocks the console can read.
+    fn blocks(&mut self) -> Result<u32, Sense> {
+        let playing = self.playing;
+        let disc = self.ready()?;
+        Ok(match &disc.game {
+            Some(g) if playing => g.blocks,
+            Some(g) => disc.blocks - g.blocks,
+            None => disc.blocks,
+        })
+    }
+
     fn ready(&mut self) -> Result<&mut Disc, Sense> {
         if self.tray_open {
             return Err(NO_DISC_TRAY_OPEN);
@@ -94,14 +137,23 @@ impl Dvd {
     }
 
     fn read(&mut self, block: u32, count: u32) -> Result<Vec<u8>, Sense> {
-        let disc = self.ready()?;
-        if block as u64 + count as u64 > disc.blocks as u64 {
+        if block as u64 + count as u64 > self.blocks()? as u64 {
             return Err(BAD_ADDRESS);
         }
         if count > MOST {
             return Err(BAD_FIELD);
         }
-        let trouble = match disc.read(block, count) {
+        let playing = self.playing;
+        let disc = self.ready()?;
+        let data = match &disc.game {
+            Some(g) if playing => disc.read(g.start + block, count),
+            Some(g) => {
+                let places: Vec<_> = (block..block + count).map(|b| g.outside(b)).collect();
+                places.iter().map(|&b| disc.read(b, 1)).collect::<std::io::Result<Vec<_>>>().map(|v| v.concat())
+            }
+            None => disc.read(block, count),
+        };
+        let trouble = match data {
             Ok(data) => return Ok(data),
             Err(e) => format!("{}: block {block:#x}: {e}", disc.path.display()),
         };
@@ -113,9 +165,9 @@ impl Dvd {
         let page = match (code, &self.answer) {
             (SPEED, _) => self.speed.clone(),
             (_, Some((sent, answer))) if *sent == code => answer.clone(),
-            (0x3E, _) => {
-                self.ready()?;
-                return Err(NOT_A_GAME);
+            (game_disc::PAGE, _) => {
+                self.ready()?.game.as_ref().ok_or(NOT_A_GAME)?;
+                game_disc::greeting(&self.session.ok_or(BAD_FIELD)?)
             }
             _ => return Err(BAD_FIELD),
         };
@@ -126,8 +178,9 @@ impl Dvd {
         Ok(data)
     }
 
-    fn mode_select(&mut self, data: &[u8]) -> Result<(), Sense> {
-        let Some(([code, len], page)) = data.get(HEADER..).and_then(|p| p.split_first_chunk()) else { return Ok(()) };
+    /// Returns how many ticks it takes.
+    fn mode_select(&mut self, data: &[u8]) -> Result<u64, Sense> {
+        let Some(([code, len], page)) = data.get(HEADER..).and_then(|p| p.split_first_chunk()) else { return Ok(1) };
         let page = page.get(..*len as usize).ok_or(BAD_FIELD)?;
         match code & 0x3F {
             SPEED => self.speed = page.to_vec(),
@@ -146,14 +199,17 @@ impl Dvd {
                 dvd_auth::encrypt(&key, iv, &mut answer);
                 self.answer = Some((dvd_auth::QUESTION, answer));
             }
+            game_disc::PAGE => {
+                let session = self.session;
+                let game = self.ready()?.game.as_ref().ok_or(NOT_A_GAME)?;
+                let (answer, passed) = game.answer(&session.ok_or(BAD_FIELD)?, page).ok_or(BAD_FIELD)?;
+                self.answer = Some((game_disc::PAGE, answer));
+                self.playing |= passed;
+                return Ok(MEASURING);
+            }
             _ => return Err(BAD_FIELD),
         }
-        Ok(())
-    }
-
-    fn end(&mut self, result: Result<(), Sense>) -> Option<Reply> {
-        self.sense = result.err().unwrap_or(NOTHING);
-        result.err().map(|[key, ..]| Reply::Fail(key << 4))
+        Ok(1)
     }
 
     fn note(&mut self, cdb: &[u8; 12]) {
@@ -186,7 +242,7 @@ impl Dvd {
             0x03 => Ok(cut(self.sense_data(), cdb[4] as usize)),
             0x12 => Ok(cut(self.inquiry.to_vec(), long(3))),
             0x25 => {
-                let last = self.ready()?.blocks - 1;
+                let last = self.blocks()? - 1;
                 Ok([last.to_be_bytes(), (BLOCK as u32).to_be_bytes()].concat())
             }
             0x28 => self.read(word(2), long(7) as u32),
@@ -194,8 +250,9 @@ impl Dvd {
             0x5A => Ok(cut(self.mode_sense(cdb[2] & 0x3F)?, long(7))),
             // The security sector of a game.
             0xAD if cdb[1..7] == [0, 0xFF, 2, 0xFD, 0xFF, 0xFE] => {
-                self.ready()?;
-                Err(NOT_A_GAME)
+                let session = self.session;
+                let game = self.ready()?.game.as_ref().ok_or(NOT_A_GAME)?;
+                Ok(cut(game.sealed(&session.ok_or(BAD_FIELD)?), long(8)))
             }
             0xAD => {
                 self.ready()?;
@@ -242,13 +299,16 @@ impl Unit for Dvd {
         }
     }
 
-    fn written(&mut self, data: &[u8]) -> Reply {
+    fn written(&mut self, data: &[u8]) -> (Reply, u64) {
         let result = self.mode_select(data);
-        let failed = self.end(result);
+        self.sense = result.err().unwrap_or(NOTHING);
         if let Some(last) = self.log.last_mut() {
             last.1 = self.sense[0];
         }
-        failed.unwrap_or(Reply::Done)
+        match result {
+            Ok(ticks) => (Reply::Done, ticks),
+            Err([key, ..]) => (Reply::Fail(key << 4), 1),
+        }
     }
 }
 
@@ -260,6 +320,7 @@ impl State for Dvd {
         self.speed.save(w)?;
         self.answer.save(w)?;
         self.session.save(w)?;
+        self.playing.save(w)?;
         self.log.save(w)
     }
     fn load(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
@@ -277,6 +338,7 @@ impl State for Dvd {
         self.speed.load(r)?;
         self.answer.load(r)?;
         self.session.load(r)?;
+        self.playing.load(r)?;
         self.log.load(r)
     }
 }

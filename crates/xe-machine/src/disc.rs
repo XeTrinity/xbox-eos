@@ -1,6 +1,7 @@
 //! A disc in the DVD drive: an image file of 2048 byte blocks, opened for
 //! reading only.
 
+use crate::game_disc::Game;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,9 @@ pub struct Disc {
     pub blocks: u32,
     /// Hash of the size and the first megabyte, to tell discs apart.
     pub id: [u8; 20],
+    /// Set if the disc's security sector is there too, in a file next to the
+    /// image with the ending `.security` or `.ss`.
+    pub game: Option<Game>,
     file: File,
 }
 
@@ -24,7 +28,18 @@ impl Disc {
         let blocks = blocks.ok_or_else(|| Error::new(ErrorKind::InvalidData, "not a disc image of 2048 byte blocks (.iso)"))?;
         let mut start = Vec::new();
         (&mut file).take(1 << 20).read_to_end(&mut start)?;
-        Ok(Disc { path: path.into(), blocks, id: xe_crypto::sha1(&[&len.to_le_bytes(), &start]), file })
+        let mut game = None;
+        for ending in ["security", "ss"] {
+            match std::fs::read(path.with_extension(ending)) {
+                Ok(sector) => {
+                    game = Some(Game::new(&sector, blocks)?);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Disc { path: path.into(), blocks, id: xe_crypto::sha1(&[&len.to_le_bytes(), &start]), game, file })
     }
 
     pub fn read(&mut self, block: u32, count: u32) -> Result<Vec<u8>> {

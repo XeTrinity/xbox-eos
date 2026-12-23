@@ -259,6 +259,118 @@ fn a_changed_disc_reads_and_a_read_past_its_end_does_not() {
     assert_eq!(sense(&mut s), [2, 0x3A, 1]);
 }
 
+/// Send `page` and return when the drive has taken it in, with the ticks that
+/// took.
+fn send(s: &mut Soc, page: &[u8]) -> u64 {
+    let len = 8 + page.len() as u8;
+    s.ram[BUFFER as usize..][..8].fill(0);
+    s.ram[BUFFER as usize + 8..][..page.len()].copy_from_slice(page);
+    packet(s, [0x55, 0, 0, 0, 0, 0, 0, 0, len, 0, 0, 0]);
+    start_dma(s, sata::DVD, &[(BUFFER, len as u16)], false);
+    let mut ticks = 0;
+    while let Some(n) = s.sata_next_event() {
+        s.sata_tick(n);
+        ticks += n;
+    }
+    ticks
+}
+
+fn receive(s: &mut Soc, cdb: [u8; 12], len: usize) -> Vec<u8> {
+    packet(s, cdb);
+    start_dma(s, sata::DVD, &[(BUFFER, len as u16)], true);
+    settle(s);
+    assert_eq!(status(s, sata::DVD) & 1, 0, "{cdb:02x?}");
+    s.ram[BUFFER as usize..][..len].to_vec()
+}
+
+#[test]
+fn a_game_disc_answers_the_console_and_then_shows_the_game() {
+    const READ_PAGE: [u8; 12] = [0x5A, 0, 0x3E, 0, 0, 0, 0, 0, 0x2A, 0, 0, 0];
+    const CAPACITY: [u8; 12] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let read = |block| [0x28, 0, 0, 0, 0, block, 0, 0, 1, 0, 0, 0];
+    // Two blocks around a game of four blocks, one on each side.
+    let t = Temp::new("game");
+    std::fs::write(&t.0, (1..=6u8).flat_map(|n| [n; 2048]).collect::<Vec<_>>()).unwrap();
+    let table_key = [0x5C; 16];
+    let mut sector: Vec<u8> = (0..2048).map(|i| (i % 253) as u8).collect();
+    sector[4..8].copy_from_slice(&0x3_0001u32.to_be_bytes());
+    sector[12..16].copy_from_slice(&0x3_0002u32.to_be_bytes());
+    sector[0x301] = 21;
+    let table: Vec<u8> = (0..21u8)
+        .flat_map(|i| {
+            let kind = match i {
+                0 => 0x14,
+                1 => 0x24,
+                2 => 0xE0,
+                _ => 1,
+            };
+            [kind, 0x40 + i, 3, 0, i, 1, 2, 3, i, 7, 8, 9]
+        })
+        .collect();
+    sector[0x304..0x400].copy_from_slice(&table);
+    dvd_auth::encrypt(&table_key, [0; 16], &mut sector[0x304..0x304 + 240]);
+    sector[0x200..0x2D4].fill(0);
+    let hash = sha1(&[&0x4CBu32.to_le_bytes(), &sector[..0x4CB]]);
+    sector[0x4CB..0x4DF].copy_from_slice(&hash);
+    let side = Temp(t.0.with_extension("security"));
+    let mut dumped = sector.clone();
+    dumped[0x340] ^= 1;
+    std::fs::write(&side.0, &dumped).unwrap();
+    assert!(Disc::open(&t.0).is_err(), "damaged");
+    dumped[0x340] ^= 1;
+    // Dumpers put notes of their own in here.
+    dumped[0x200..0x2D4].fill(0xEE);
+    std::fs::write(&side.0, &dumped).unwrap();
+
+    let mut s = Soc::new(vec![0; 0x1000], [0; 12]);
+    s.dvd.unit.key = Some([7; 16]);
+    s.ram[0x804..0x814].copy_from_slice(&table_key);
+    s.dvd.unit.disc = Some(Disc::open(&t.0).unwrap());
+    let (session, iv) = ([8; 16], [3; 16]);
+    let mut secrets = [session, [9; 16]].concat();
+    dvd_auth::encrypt(&[7; 16], iv, &mut secrets);
+    mode(&mut s, &[&[dvd_auth::PLAIN, 0x40], &secrets[..], &iv, &[0; 16]].concat());
+
+    assert_eq!(receive(&mut s, CAPACITY, 8)[..4], [0, 0, 0, 1]);
+    assert_eq!([0, 1].map(|b| receive(&mut s, read(b), 2048)[0]), [1, 6]);
+
+    let greeting = receive(&mut s, READ_PAGE, 0x2A);
+    assert_eq!(greeting[8..10], [0x3E, 0x20]);
+    let vector: [u8; 16] = greeting[26..42].try_into().unwrap();
+    let mut got = receive(&mut s, [0xAD, 0, 0xFF, 2, 0xFD, 0xFF, 0xFE, 0, 8, 4, 0, 0xC0], 0x804).split_off(4);
+    assert_ne!(got, sector);
+    dvd_auth::decrypt(&session, vector, &mut got[0x11..0x661]);
+    assert_eq!(got, sector);
+
+    let ask = |s: &mut Soc, id: u8, words: [u8; 4]| {
+        let mut secret = [[0, 1, 0, 0xE1, 3, id], [words[0], words[1], words[2], words[3], 0, 0]].concat();
+        secret.resize(16, 0);
+        dvd_auth::encrypt(&session, vector, &mut secret);
+        let ticks = send(s, &[&[0x3E, 0x20], &secret[..], &vector].concat());
+        let page = receive(s, READ_PAGE, 0x2A).split_off(8);
+        assert_eq!(page[..2], [0x3E, 0x20]);
+        let mut answer = page[2..18].to_vec();
+        dvd_auth::decrypt(&session, page[18..34].try_into().unwrap(), &mut answer);
+        (answer[10..14].to_vec(), ticks)
+    };
+    for i in [0, 1] {
+        let (answer, ticks) = ask(&mut s, 0x40 + i, [i, 1, 2, 3]);
+        assert_eq!(answer, [i, 7, 8, 9]);
+        assert!(ticks >= 2_500_000, "the hypervisor does not count an answer after {ticks} ticks");
+        assert!(!s.dvd.unit.playing());
+    }
+    ask(&mut s, 0x42, [0x41, 0x40, 0, 0]);
+    assert!(s.dvd.unit.playing());
+    assert_eq!(receive(&mut s, CAPACITY, 8)[..4], [0, 0, 0, 3]);
+    assert_eq!([0, 3].map(|b| receive(&mut s, read(b), 2048)[0]), [2, 5]);
+
+    s.press_eject();
+    settle(&mut s);
+    s.press_eject();
+    settle(&mut s);
+    assert_eq!(receive(&mut s, CAPACITY, 8)[..4], [0, 0, 0, 1]);
+}
+
 /// A game of `blocks` blocks in one piece, as the package a server sends.
 fn game(blocks: usize) -> Vec<u8> {
     let data: Vec<u8> = (0..blocks * 0x1000).map(|i| (i / 0x1000 + i % 251) as u8).collect();

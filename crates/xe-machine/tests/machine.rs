@@ -38,6 +38,15 @@ fn the_clock_wakes_a_machine_that_is_fully_asleep() {
 }
 
 #[test]
+fn code_reads_the_security_value_as_it_is_written_in_the_keys() {
+    let mut m = machine(&[ld(5, 3, 0)]);
+    m.soc.security_value = 0x0123_4567_89AB_CDEF;
+    m.cpus[0].gpr[3] = phys::SECURITY_VALUE | 1 << 63;
+    m.run(1, &[]);
+    assert_eq!(m.cpus[0].gpr[5], 0x0123_4567_89AB_CDEF);
+}
+
+#[test]
 fn a_masked_clock_cannot_wake_anything() {
     let mut m = machine(&[]);
     asleep_on_the_clock(&mut m);

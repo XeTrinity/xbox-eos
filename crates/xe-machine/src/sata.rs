@@ -21,7 +21,8 @@ pub fn handles(addr: u64) -> bool {
 impl Soc {
     pub(crate) fn sata_access(&mut self, addr: u64, buf: &mut [u8], write: bool, data: &[u8]) {
         let off = addr % ata::SIZE;
-        self.dvd.unit.tray_open = self.smc.tray.state != tray::state::CLOSED;
+        self.dvd.unit.set_tray(self.smc.tray.state != tray::state::CLOSED);
+        self.dvd.unit.find_questions(&self.ram);
         match (addr >= HDD, write) {
             (true, true) => self.hdd.write(off, data, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer }),
             (true, false) => self.hdd.read(off, buf),
@@ -41,6 +42,7 @@ impl Soc {
         self.dvd.tick(ticks, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
         self.sata_irq();
         self.smc.tick(ticks);
+        self.dvd.unit.set_tray(self.smc.tray.state != tray::state::CLOSED);
         if self.dvd.unit.next.is_some() {
             if self.smc.tray.state == tray::state::OPEN {
                 self.dvd.unit.disc = self.dvd.unit.next.take().flatten();

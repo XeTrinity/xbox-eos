@@ -169,12 +169,13 @@ impl Unit for Disk {
         }
     }
 
-    fn written(&mut self, data: &[u8]) -> Reply {
-        let Some(image) = &mut self.image else { return Reply::Fail(ABORT) };
-        match image.write(self.target, data) {
+    fn written(&mut self, data: &[u8]) -> (Reply, u64) {
+        let Some(image) = &mut self.image else { return (Reply::Fail(ABORT), 1) };
+        let reply = match image.write(self.target, data) {
             Ok(()) => Reply::Done,
             Err(e) => self.failed("writing", self.target, e),
-        }
+        };
+        (reply, 1)
     }
 }
 

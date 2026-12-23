@@ -75,8 +75,9 @@ pub trait Unit: State {
     fn packet(&mut self, _cdb: &[u8; 12], _task: &mut Task) -> (Reply, u64) {
         (Reply::Fail(ABORT), 0)
     }
-    /// The data of an `Out` has arrived.
-    fn written(&mut self, data: &[u8]) -> Reply;
+    /// The data of an `Out` has arrived. Also returns how many ticks the drive
+    /// takes.
+    fn written(&mut self, data: &[u8]) -> (Reply, u64);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -377,8 +378,8 @@ impl<U: Unit> Port<U> {
     fn arrived(&mut self) {
         self.written_bytes += self.data.len() as u64;
         let data = std::mem::take(&mut self.data);
-        let reply = self.unit.written(&data);
-        self.answer(reply, 1);
+        let (reply, ticks) = self.unit.written(&data);
+        self.answer(reply, ticks);
     }
 
     fn interrupt(&mut self) {

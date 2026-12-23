@@ -95,4 +95,7 @@ yet, so the console lists it but does not start it.
 
 `--disc` takes an image of 2048 byte blocks and never writes to it. In the
 viewer, drop an `.iso` on the window to change discs, and press E for the
-eject button. Data discs can be read. Game discs are not recognised yet.
+eject button. Data discs can be read. A game disc needs its security
+sector (2048 bytes) next to the image, as `FILE.security` or `FILE.ss`, an image
+of the whole disc (redumper with an OmniDrive makes both), and `security_value` in
+`keys.toml`. No game has started yet.

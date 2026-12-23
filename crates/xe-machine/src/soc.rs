@@ -32,6 +32,9 @@ pub mod phys {
     /// Hardware random number generator: each 64-bit read returns fresh bits.
     pub const RNG: u64 = 0x200_0002_6000;
     pub const RNG_SIZE: u64 = 0x100;
+    /// A value the CPU's security engine works out about itself (one 64-bit
+    /// register). It is not in the NAND, so it has to come from the user.
+    pub const SECURITY_VALUE: u64 = 0x200_0002_50B8;
     /// POST code register: boot code writes progress codes in the top byte.
     pub const POST: u64 = 0x200_0006_1010;
     /// The NAND flash, memory-mapped read-only.
@@ -120,6 +123,8 @@ pub struct Soc {
     /// Unmodeled registers that read as fixed values and swallow writes
     /// (filled in as boot code reveals what it expects).
     pub stub_regs: BTreeMap<u64, u64>,
+    /// See [`phys::SECURITY_VALUE`]; 0 if the user has not given it.
+    pub security_value: u64,
     /// The most recent device accesses (bounded).
     pub mmio_log: std::collections::VecDeque<MmioAccess>,
     /// Access counts per 4 KB device page: (reads, writes).
@@ -164,6 +169,7 @@ impl Soc {
             nand,
             strict: true,
             stub_regs: BTreeMap::new(),
+            security_value: 0,
             mmio_log: Default::default(),
             mmio_counts: BTreeMap::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
@@ -575,6 +581,11 @@ impl Soc {
             self.log_access(MmioAccess { addr, size, write, value: v as u64 });
             return Ok(());
         }
+        if addr == phys::SECURITY_VALUE && size == 8 && !write {
+            buf.copy_from_slice(&self.security_value.to_be_bytes());
+            self.log_access(MmioAccess { addr, size, write, value: self.security_value });
+            return Ok(());
+        }
         // Fixed register values override latches (reads), writes are logged.
         if let Some(&v) = self.stub_regs.get(&addr) {
             if !write {
@@ -784,4 +795,4 @@ impl Bus for Soc {
 
 xe_state::state!(Soc {
     rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, code,
-} skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions, watch, watch_hit });
+} skip { strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

@@ -125,6 +125,10 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     if let Some(sp) = &n.image.spare {
         soc.nand_spare = sp.clone();
     }
+    match keys.security_value {
+        Some(v) => soc.security_value = v,
+        None => notes.push("no security_value in keys.toml: games cannot be decrypted (see docs/KEYS.md)".into()),
+    }
     for &(a, v) in &cfg.stub_regs {
         soc.stub_regs.insert(a | 0x200_0000_0000, v);
     }

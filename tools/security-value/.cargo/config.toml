@@ -1,0 +1,6 @@
+[build]
+target = "powerpc-unknown-linux-gnu"
+
+[target.powerpc-unknown-linux-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-arg=-Tlink.ld", "-C", "relocation-model=static"]

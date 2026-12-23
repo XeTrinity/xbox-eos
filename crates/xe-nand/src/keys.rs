@@ -15,6 +15,9 @@ pub struct Keys {
     /// count, exponent, reserved, modulus), if the user has it. Without
     /// it the emulator stands in for signature checks made with it.
     pub rom_pubkey: Option<Vec<u8>>,
+    /// What the CPU's security engine works out about itself, from which the
+    /// hypervisor makes the keys to games. The same on every retail console.
+    pub security_value: Option<u64>,
 }
 
 impl Keys {
@@ -35,6 +38,11 @@ impl Keys {
                     return Err(format!("keys.toml line {}: rom_pubkey is {} bytes, expected 272", n + 1, bytes.len()));
                 }
                 k.rom_pubkey = Some(bytes);
+                continue;
+            }
+            if name.trim() == "security_value" {
+                let eight = bytes.try_into().map_err(|b: Vec<u8>| format!("keys.toml line {}: security_value is {} bytes, expected 8", n + 1, b.len()))?;
+                k.security_value = Some(u64::from_be_bytes(eight));
                 continue;
             }
             let key: [u8; 16] = bytes
@@ -58,12 +66,14 @@ mod tests {
     #[test]
     fn parses() {
         let k = Keys::parse(
-            "# mine\ncpu_key = \"000102030405060708090A0B0C0D0E0F\"\ndvd_key='00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff' # drive\n",
+            "# mine\ncpu_key = \"000102030405060708090A0B0C0D0E0F\"\ndvd_key='00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff' # drive\nsecurity_value = \"0102030405060708\"\n",
         )
         .unwrap();
         assert_eq!(k.cpu.unwrap()[15], 0x0F);
         assert_eq!(k.dvd.unwrap()[10], 0xAA);
         assert!(k.onebl.is_none());
+        assert_eq!(k.security_value, Some(0x0102030405060708));
+        assert!(Keys::parse("security_value = \"01020304\"").is_err());
         assert!(Keys::parse("cpu_key = \"0011\"").is_err());
         assert!(Keys::parse("bogus = \"000102030405060708090A0B0C0D0E0F\"").is_err());
     }
