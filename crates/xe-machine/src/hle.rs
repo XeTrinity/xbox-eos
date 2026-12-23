@@ -1,12 +1,16 @@
 //! High-level stand-ins for guest routines the emulator cannot run as-is.
 //!
-//! The one in use today covers signature checks made with the boot ROM's
+//! Both cover signature checks. The first are those made with the boot ROM's
 //! RSA public key. That key lives in the CPU's mask ROM, which this
 //! project does not ship, so the checks would fail. Since the emulator
 //! only boots the user's own NAND dump, which already passed those checks
 //! on their console, it reports them as passed instead. A user who has the
 //! key can put it in keys.toml (`rom_pubkey`), and then the real check
 //! runs.
+//!
+//! The other is the kernel's check that Microsoft signed the hard drive
+//! ([`crate::disk`]). Drive images made by this project say in plain words
+//! that they are not signed, and only those are waved through.
 
 use crate::Machine;
 
@@ -29,6 +33,11 @@ pub enum HookKind {
     /// boot ROM. When that key is missing (its qword count is not 0x20)
     /// return 1 (valid) to the caller; with a real key, run the routine.
     TrustMissingRomKey(&'static str),
+    /// The kernel's check of a signature (r5) made by Microsoft, with the
+    /// hard drive key when r3 is 2. If the note of a drive made by this
+    /// project stands in the signature's place, return 1 (valid);
+    /// otherwise run the routine.
+    TrustOwnDisk,
 }
 
 /// Where CB_B maps and runs CD (EA; see `soc::phys::CD_LOAD`).
@@ -110,11 +119,48 @@ pub fn trust_hv_signature_checks(m: &mut Machine) {
     }
 }
 
+/// Where the kernel's image starts in DRAM.
+const KERNEL_PHYS: usize = 0x4_0000;
+const KERNEL_SIZE: usize = 0x20_0000;
+
+/// The kernel's `verify(key number, hash, signature)`: the only routine that
+/// begins by keeping r4 and r5 and comparing r3 with 1.
+fn find_disk_verify(code: &[u8]) -> Option<usize> {
+    const START: [Option<u32>; 6] =
+        [Some(MFLR_R12), None, Some(0x9421_FF90), Some(0x7C9E_2378), Some(0x7CBD_2B78), Some(0x2B03_0001)];
+    let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect();
+    words.windows(START.len()).position(|w| w.iter().zip(START).all(|(&w, s)| s.is_none_or(|s| s == w))).map(|i| 4 * i)
+}
+
+/// Called on first arrival in the kernel.
+pub fn trust_own_disk(m: &mut Machine) {
+    let image = &m.soc.ram[KERNEL_PHYS..KERNEL_PHYS + KERNEL_SIZE];
+    match find_disk_verify(image) {
+        Some(off) => {
+            let phys = (KERNEL_PHYS + off) as u64;
+            if !m.hooks.iter().any(|h| h.phys == phys) {
+                m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::TrustOwnDisk, hits: 0 });
+            }
+        }
+        None => m.hle_log.push((m.icount, "kernel: did not find the hard drive signature check; the drive will be refused".into())),
+    }
+}
+
 /// Whether a hook may sit at `pc` (cheap pre-filter on the low bits; the
 /// run loop then resolves the physical address).
 #[inline]
 pub(crate) fn maybe_at(m: &Machine, pc: u64) -> bool {
     m.hooks.iter().any(|h| (h.phys ^ pc) & 0xFFFF == 0)
+}
+
+/// Return 1 to the caller instead of running the hooked routine.
+fn skip(m: &mut Machine, t: usize, hook: usize) {
+    m.hooks[hook].hits += 1;
+    let c = &mut m.cpus[t];
+    c.gpr[3] = 1;
+    c.pc = c.lr;
+    c.icount += 1;
+    m.icount += 1;
 }
 
 /// Run the hook at `pc` if one is really there. Returns false when the
@@ -127,18 +173,27 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
         return false;
     }
     match m.hooks[idx].kind {
+        HookKind::TrustOwnDisk => {
+            let c = &m.cpus[t];
+            let has_note = c.gpr[3] == 2
+                && crate::disk::NOTE.iter().enumerate().all(|(i, &b)| {
+                    let at = c.gpr[5] + i as u64;
+                    let word = c.data_phys(at & !3).and_then(|a| m.soc.peek_u32(a));
+                    word.is_some_and(|w| w.to_be_bytes()[at as usize & 3] == b)
+                });
+            if !has_note {
+                return false;
+            }
+            skip(m, t, idx);
+            m.hle_log.push((m.icount, "kernel: hard drive made by xbox-eos, not signed; reported as signed".into()));
+        }
         HookKind::TrustMissingRomKey(what) => {
             let c = &m.cpus[t];
             let key_qwords = c.data_phys(c.gpr[6]).and_then(|a| m.soc.peek_u32(a));
             if key_qwords == Some(0x20) {
                 return false; // A real key: let the routine check for real.
             }
-            m.hooks[idx].hits += 1;
-            let c = &mut m.cpus[t];
-            c.gpr[3] = 1;
-            c.pc = c.lr;
-            c.icount += 1;
-            m.icount += 1;
+            skip(m, t, idx);
             if m.hooks[idx].hits <= 8 {
                 m.hle_log.push((
                     m.icount,
