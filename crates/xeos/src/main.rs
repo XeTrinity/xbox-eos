@@ -273,7 +273,7 @@ fn parse_time(s: &str) -> Result<u64, String> {
             [h, min, sec] => [h, min, sec],
             _ => return None,
         });
-        let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+        let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
         let months = [31, 28 + leap(y) as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
         let days = *months.get(m.checked_sub(1)? as usize)?;
         // The clock starts in November 2001 and has room for 34 years.
