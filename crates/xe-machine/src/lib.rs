@@ -6,6 +6,7 @@
 //! halt names the next piece of hardware to build.
 
 pub mod ata;
+pub mod audio;
 pub mod code;
 pub mod disc;
 pub mod disk;
@@ -27,6 +28,7 @@ pub mod sfcx;
 pub mod soc;
 pub mod tray;
 pub mod usb;
+pub mod xma;
 pub mod xsm3;
 
 use std::collections::VecDeque;
@@ -39,7 +41,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0021;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0033;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -563,7 +565,7 @@ impl Machine {
         if let Some(n) = self.soc.gpu.next_display_event() {
             soonest = soonest.min(n);
         }
-        if let Some(n) = self.soc.usb.next_event() {
+        for n in [self.soc.usb.next_event(), self.soc.audio.next_event()].into_iter().flatten() {
             soonest = soonest.min(n);
         }
         if let Some(n) = self.soc.sata_next_event() {
@@ -587,6 +589,7 @@ impl Machine {
         self.clock(ticks);
         self.soc.display_tick(ticks);
         self.soc.usb_tick(ticks);
+        self.soc.audio_tick(ticks);
         self.soc.sata_tick(ticks);
         self.gpu_acc += ticks;
         if self.gpu_acc >= GPU_POLL {
@@ -743,7 +746,7 @@ impl Machine {
             .filter(|&d| d >= 0)
             .map(|d| d as u64 + 1)
             .min();
-        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), self.soc.sata_next_event(), dec].into_iter().flatten().collect();
+        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), self.soc.audio.next_event(), self.soc.sata_next_event(), dec].into_iter().flatten().collect();
         waits.sort();
         let mut gone = 0;
         for w in waits {
