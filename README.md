@@ -97,6 +97,10 @@ both. Your dump must come with the security value from step 1, too.
 Play turns the console on with the disc in its drive. When the
 dashboard is there, the game is already chosen: press A (Enter) to start it.
 
+The buttons beside the search show the games as cards, covers or a list. A disc has
+only a small icon, so for a cover right-click the game and choose a picture of your
+own.
+
 Many games have their name and picture encrypted on the disc. The library learns
 them the first time the game runs.
 

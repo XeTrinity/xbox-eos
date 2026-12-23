@@ -5,22 +5,31 @@
 
 mod console;
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::http::{Response, header};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::BootConfig;
 use xe_boot::games::Kind;
-use xe_boot::settings::{Accent, Settings};
+use xe_boot::settings::{Accent, Settings, View};
 use xe_boot::shelf::{self, Shelf};
 
 use console::Console;
 
 /// The folder with the user's settings and their console's files.
 pub struct Home(PathBuf);
+
+/// The games' pictures by a number that stands for what is in them, for the
+/// page to load as `picture` addresses.
+#[derive(Default)]
+struct Pictures(Mutex<HashMap<String, Vec<u8>>>);
 
 #[derive(Serialize)]
 struct Game {
@@ -31,7 +40,10 @@ struct Game {
     kind: &'static str,
     /// Why it cannot be started.
     trouble: Option<String>,
+    /// Its number in [`Pictures`].
     picture: Option<String>,
+    /// Whether the user has chosen the picture. A game's own is a small icon.
+    covered: bool,
 }
 
 #[derive(Serialize)]
@@ -40,6 +52,7 @@ struct Library {
     ready: bool,
     accent: Accent,
     on_accent: Accent,
+    view: View,
     games: Vec<Game>,
 }
 
@@ -49,19 +62,44 @@ fn has_console(home: &Path) -> bool {
 }
 
 #[tauri::command(async)]
-fn library(home: State<'_, Home>) -> Library {
+fn library(home: State<'_, Home>, pictures: State<'_, Pictures>) -> Library {
     let home = &home.0;
     let (settings, _) = Settings::load(home);
+    let mut shown = HashMap::new();
     let games = Shelf::look(home, &settings.folders).entries.into_iter().map(|e| {
-        let picture = shelf::picture(home, &e).map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png)));
+        let covered = shelf::cover_file(home, &e).exists();
+        let picture = shelf::picture(home, &e).map(|png| {
+            let mut h = DefaultHasher::new();
+            png.hash(&mut h);
+            let id = format!("{:016x}", h.finish());
+            shown.insert(id.clone(), png);
+            id
+        });
         let (kind, trouble) = match e.kind {
             Kind::Game => ("game", None),
             Kind::Data => ("data", None),
             Kind::Unplayable(why) => ("unplayable", Some(why)),
         };
-        Game { path: e.path, title: e.title, bytes: e.bytes, disc: e.disc, kind, trouble, picture }
+        Game { path: e.path, title: e.title, bytes: e.bytes, disc: e.disc, kind, trouble, picture, covered }
     });
-    Library { ready: has_console(home), accent: settings.accent, on_accent: settings.accent.text(), games: games.collect() }
+    let games = games.collect();
+    *pictures.0.lock().unwrap_or_else(PoisonError::into_inner) = shown;
+    Library { ready: has_console(home), accent: settings.accent, on_accent: settings.accent.text(), view: settings.view, games }
+}
+
+#[tauri::command]
+fn set_view(home: State<'_, Home>, view: View) -> Result<(), String> {
+    Settings::change(&home.0, |s| s.view = view).map(drop)
+}
+
+/// `png` is in base64. Without one the game gets its own picture back.
+#[tauri::command(async)]
+fn set_cover(home: State<'_, Home>, path: PathBuf, png: Option<String>) -> Result<(), String> {
+    let png = png.map(|p| STANDARD.decode(p)).transpose().map_err(|e| e.to_string())?;
+    let mut shelf = Shelf::empty(&home.0);
+    shelf.add(&path);
+    let game = shelf.entry(&path).ok_or("The game is not there any more.")?;
+    shelf::set_cover(&home.0, game, png.as_deref())
 }
 
 /// Let the user choose one more folder with disc images.
@@ -110,7 +148,15 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Home(home))
         .manage(Console::default())
-        .invoke_handler(tauri::generate_handler![library, add_folder, play, running, reveal, open_page])
+        .manage(Pictures::default())
+        .register_uri_scheme_protocol("picture", |ctx, request| {
+            let pictures = ctx.app_handle().state::<Pictures>();
+            let found = pictures.0.lock().unwrap_or_else(PoisonError::into_inner).get(request.uri().path().trim_start_matches('/')).cloned();
+            let status = if found.is_some() { 200 } else { 404 };
+            let answer = Response::builder().status(status).header(header::CONTENT_TYPE, "image/png");
+            answer.header(header::CACHE_CONTROL, "max-age=31536000, immutable").body(found.unwrap_or_default()).unwrap()
+        })
+        .invoke_handler(tauri::generate_handler![library, set_view, set_cover, add_folder, play, running, reveal, open_page])
         .run(tauri::generate_context!())
         .expect("the launcher's window could not be opened");
 }

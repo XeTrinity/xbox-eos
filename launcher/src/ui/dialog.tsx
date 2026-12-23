@@ -6,7 +6,7 @@ type Props = { open: boolean; onClose: () => void; title: string; children: Reac
 
 export function Dialog({ open, onClose, title, children }: Props) {
   return (
-    <Base.Root open={open} onOpenChange={(next) => !next && onClose()}>
+    <Base.Root modal="trap-focus" open={open} onOpenChange={(next) => !next && onClose()}>
       <Base.Portal>
         <Base.Backdrop className="fixed inset-0 bg-ground/70 transition-opacity duration-100 data-ending-style:opacity-0 data-starting-style:opacity-0" />
         <Base.Popup className="fixed top-1/2 left-1/2 w-[min(460px,calc(100vw-48px))] -translate-1/2 rounded-ui border border-line bg-panel transition-opacity duration-100 outline-none data-ending-style:opacity-0 data-starting-style:opacity-0">

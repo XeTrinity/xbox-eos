@@ -56,10 +56,21 @@ impl TryFrom<String> for Accent {
     }
 }
 
+/// How the launcher shows the games.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    #[default]
+    Cards,
+    Covers,
+    List,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub accent: Accent,
+    pub view: View,
     pub volume: f32,
     pub mute: bool,
     /// Draw without the graphics card.
@@ -85,6 +96,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             accent: Accent::default(),
+            view: View::default(),
             volume: 0.7,
             mute: false,
             software: false,
@@ -170,6 +182,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let s = Settings {
             accent: Accent([1, 0xA2, 0xFF]),
+            view: View::Covers,
             volume: 0.25,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),

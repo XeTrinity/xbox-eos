@@ -35,6 +35,16 @@ pub fn picture(home: &Path, e: &Entry) -> Option<Vec<u8>> {
     std::fs::read(cover_file(home, e)).ok().or_else(own)
 }
 
+/// Give a game another picture, a PNG, or its own again.
+pub fn set_cover(home: &Path, e: &Entry, png: Option<&[u8]>) -> Result<(), String> {
+    let file = cover_file(home, e);
+    let done = match png {
+        Some(png) => std::fs::create_dir_all(home.join("covers")).and_then(|()| std::fs::write(&file, png)),
+        None => std::fs::remove_file(&file),
+    };
+    done.map_err(|e| format!("{}: {e}", file.display()))
+}
+
 fn read(path: &Path) -> Entry {
     Entry::read(path).unwrap_or_else(|e| games::unreadable(path, &e))
 }
@@ -114,4 +124,23 @@ pub fn reveal(path: &Path) {
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_cover_goes_before_the_games_own_picture_until_it_is_taken_away() {
+        let home = std::env::temp_dir().join(format!("xe-boot-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut e = games::unreadable(Path::new("Some Game.iso"), &std::io::ErrorKind::NotFound.into());
+        e.picture = Some(b"own".to_vec());
+        assert_eq!(picture(&home, &e).unwrap(), b"own");
+        set_cover(&home, &e, Some(b"chosen")).unwrap();
+        assert_eq!(picture(&home, &e).unwrap(), b"chosen");
+        set_cover(&home, &e, None).unwrap();
+        assert_eq!(picture(&home, &e).unwrap(), b"own");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 }

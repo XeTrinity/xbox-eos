@@ -252,7 +252,8 @@ impl App {
             let (volume, mute) = (self.settings.volume, self.settings.mute);
             Settings::change(&self.home, |s| (s.volume, s.mute) = (volume, mute)).map(drop)
         } else {
-            self.settings.save(&self.home)
+            let mine = self.settings.clone();
+            Settings::change(&self.home, |s| *s = Settings { view: s.view, ..mine }).map(drop)
         };
         if let Err(e) = kept {
             self.say(format!("The settings could not be kept. {e}"), true);

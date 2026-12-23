@@ -1,11 +1,22 @@
-import { Disc3, FolderOpen, FolderPlus, LoaderCircle, MonitorPlay, Search, TriangleAlert } from "lucide-react";
+import { Disc3, FolderPlus, Image, LayoutGrid, LoaderCircle, MonitorPlay, Rows3, Search, TriangleAlert } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { GameCard } from "./game-card";
+import { Cards } from "./cards";
+import { pickPicture, toCover } from "./cover";
+import { Covers } from "./covers";
+import type { ViewProps } from "./game";
+import { List } from "./list";
 import * as native from "./native";
 import { Sidebar } from "./sidebar";
 import { Button } from "./ui/button";
-import { ContextMenu } from "./ui/context-menu";
+import { Choice } from "./ui/choice";
 import { Dialog } from "./ui/dialog";
+import { WindowButtons } from "./window-buttons";
+
+const views = [
+  { value: "cards", name: "Cards", icon: LayoutGrid, show: Cards },
+  { value: "covers", name: "Covers", icon: Image, show: Covers },
+  { value: "list", name: "List", icon: Rows3, show: List },
+] as const satisfies { value: native.View; [more: string]: unknown }[];
 
 type Told = { title: string; text: string; details?: string };
 
@@ -21,7 +32,8 @@ export function App() {
     setTold({ title, text, details });
     setAsked(true);
   };
-  const attempt = (title: string, work: Promise<unknown>) => work.catch((e) => tell(title, String(e)));
+  const attempt = (title: string, work: Promise<unknown>) =>
+    work.catch((e) => tell(title, e instanceof Error ? e.message : String(e)));
 
   const look = useCallback(async () => {
     const [found, on] = await Promise.all([native.library(), native.running()]);
@@ -65,11 +77,27 @@ export function App() {
   const addFolder = () => attempt("The folder was not added", native.addFolder().then(look));
   const openPage = (page: native.OldPage) => attempt("The window did not open", native.openPage(page));
 
+  const show = (view: native.View) => {
+    if (!library) return;
+    setLibrary({ ...library, view });
+    void attempt("The choice was not kept", native.setView(view));
+  };
+  const choose = async (g: native.Game) => {
+    const file = await pickPicture();
+    if (file) await native.setCover(g.path, await toCover(file)).then(look);
+  };
+  const act: ViewProps["act"] = {
+    play: (g) => play(g.path),
+    explain: (g) => tell(`${g.title} cannot start`, g.trouble ?? "", g.path),
+    reveal: (g) => void native.reveal(g.path),
+    choose: (g) => attempt("The cover was not changed", choose(g)),
+    uncover: (g) => attempt("The cover was not changed", native.setCover(g.path, null).then(look)),
+  };
+
   const games = library?.games ?? [];
   const shown = games.filter((g) => g.title.toLowerCase().includes(sought.trim().toLowerCase()));
-  const playable = shown.filter((g) => g.kind !== "unplayable");
-  const blocked = shown.filter((g) => g.kind === "unplayable");
-  const blockedFromPlay = running !== null || !library?.ready;
+  const View = views.find((v) => v.value === library?.view)?.show ?? Cards;
+  const busy = running !== null || !library?.ready;
 
   return (
     <div className="flex h-full">
@@ -79,9 +107,9 @@ export function App() {
         playing={games.find((g) => g.path === running?.disc)?.title ?? null}
       />
       <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
-          <h1 className="font-medium">Library</h1>
-          <label className="ml-auto flex h-8 w-56 min-w-24 items-center gap-2 rounded-ui border border-line px-2.5 focus-within:border-strong">
+        <header data-tauri-drag-region className="flex h-12 shrink-0 items-center gap-2 border-b border-line pl-4">
+          <h1 className="pointer-events-none mr-auto font-medium">Library</h1>
+          <label className="flex h-8 w-56 min-w-20 items-center gap-2 rounded-ui border border-line px-2.5 focus-within:border-accent">
             <Search className="size-3.5 shrink-0 text-muted" />
             <input
               ref={search}
@@ -92,22 +120,24 @@ export function App() {
               aria-label="Search the library"
               className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-muted"
             />
-            <kbd className="shrink-0 font-sans text-[11px] text-muted">Ctrl K</kbd>
+            <kbd className="shrink-0 max-[900px]:hidden font-sans text-[11px] text-muted">Ctrl K</kbd>
           </label>
-          <Button onClick={addFolder}>
+          <Choice name="How to show the games" value={library?.view ?? "cards"} options={[...views]} onChange={show} />
+          <Button onClick={addFolder} aria-label="Add folder" title="Add a folder with disc images">
             <FolderPlus />
-            Add folder
+            <span className="max-[900px]:hidden">Add folder</span>
           </Button>
-          <Button onClick={() => play(null)} disabled={blockedFromPlay} title="Start the console without a disc">
+          <Button onClick={() => play(null)} disabled={busy} aria-label="Dashboard" title="Start the console without a disc">
             <MonitorPlay />
-            Dashboard
+            <span className="max-[900px]:hidden">Dashboard</span>
           </Button>
+          <WindowButtons />
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {!library && <LoaderCircle className="mx-auto mt-24 size-5 animate-spin text-muted" />}
           {library && !library.ready && (
-            <div className="mb-6 flex items-center gap-3 rounded-ui border border-line bg-panel px-4 py-3">
+            <div className="m-4 mb-0 flex items-center gap-3 rounded-ui border border-line bg-panel px-4 py-3">
               <TriangleAlert className="size-4 shrink-0 text-warn" />
               <p className="flex-1 text-[13px]">Games need the files of your own console first.</p>
               <Button look="primary" onClick={() => openPage("console")}>
@@ -125,43 +155,7 @@ export function App() {
           )}
           {games.length > 0 && shown.length === 0 && <Empty title={`Nothing is called “${sought.trim()}”`} />}
 
-          {playable.length > 0 && (
-            <Section name="Games" count={playable.length}>
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(290px,1fr))] gap-3">
-                {playable.map((g) => (
-                  <GameCard
-                    key={g.path}
-                    game={g}
-                    playing={running?.disc === g.path}
-                    busy={blockedFromPlay}
-                    onPlay={() => play(g.path)}
-                  />
-                ))}
-              </div>
-            </Section>
-          )}
-          {blocked.length > 0 && (
-            <Section name="Cannot start" count={blocked.length}>
-              <ul className="divide-y divide-line rounded-ui border border-line">
-                {blocked.map((g) => (
-                  <ContextMenu
-                    key={g.path}
-                    items={[{ icon: <FolderOpen />, text: "Show the file", act: () => void native.reveal(g.path) }]}
-                  >
-                    <li className="flex h-11 items-center gap-3 pr-1.5 pl-3">
-                      <TriangleAlert className="size-3.5 shrink-0 text-warn" />
-                      <span className="min-w-0 flex-1 truncate text-[13px]" title={g.title}>
-                        {g.title}
-                      </span>
-                      <Button look="ghost" onClick={() => tell(`${g.title} cannot start`, g.trouble ?? "", g.path)}>
-                        See why
-                      </Button>
-                    </li>
-                  </ContextMenu>
-                ))}
-              </ul>
-            </Section>
-          )}
+          {shown.length > 0 && <View games={shown} playing={running?.disc ?? null} busy={busy} act={act} />}
         </div>
       </main>
 
@@ -177,20 +171,9 @@ export function App() {
   );
 }
 
-function Section({ name, count, children }: { name: string; count: number; children: ReactNode }) {
-  return (
-    <section className="mb-8">
-      <h2 className="mb-2.5 text-[13px] font-medium">
-        {name} <span className="ml-1 font-normal text-muted">{count}</span>
-      </h2>
-      {children}
-    </section>
-  );
-}
-
 function Empty({ title, text, children }: { title: string; text?: string; children?: ReactNode }) {
   return (
-    <div className="flex flex-col items-center gap-1 border border-dashed border-line py-20 text-center">
+    <div className="m-4 flex flex-col items-center gap-1 border border-dashed border-line py-20 text-center">
       <Disc3 className="mb-3 size-6 text-strong" />
       <p className="font-medium">{title}</p>
       {text && <p className="mb-4 text-[13px] text-muted">{text}</p>}
