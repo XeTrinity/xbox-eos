@@ -558,7 +558,7 @@ impl Machine {
     }
 
     fn start_jit(&mut self) -> bool {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 12);
         match Jit::new(threads) {
             Ok(j) => self.jit = Some(j),
             Err(e) => {

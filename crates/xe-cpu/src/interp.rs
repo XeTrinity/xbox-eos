@@ -263,6 +263,39 @@ impl Thread {
         Some(pa)
     }
 
+    fn load_reserved(&mut self, bus: &mut dyn Bus, ea: u64, size: usize) -> R<u64> {
+        let pa = self.translate(self.ea(ea), Access::Read)?;
+        let mark = bus.reserve(pa);
+        let v = self.load(bus, ea, size, false)?;
+        self.reservation = Some(pa & !127);
+        self.reserved = (v, mark);
+        Ok(v)
+    }
+
+    fn store_conditional(&mut self, bus: &mut dyn Bus, ea: u64, size: usize, v: u64) -> R<bool> {
+        let pa = self.translate(self.ea(ea), Access::Write)?;
+        let mut ok = self.reservation == Some(pa & !127);
+        if ok && pa & (size as u64 - 1) == 0 {
+            let (old, mark) = self.reserved;
+            ok = bus.store_reserved(pa, &v.to_be_bytes()[8 - size..], old, mark).map_err(|f| self.bus_err(f))?;
+        } else if ok {
+            self.store(bus, ea, size, v)?;
+        }
+        self.reservation = None;
+        Ok(ok)
+    }
+
+    /// The load of lwarx or ldarx for recompiled code. None if the
+    /// interpreter has to do it, and nothing has changed then.
+    pub fn try_load_reserved(&mut self, bus: &mut dyn Bus, ea: u64, size: usize) -> Option<u64> {
+        self.load_reserved(bus, ea, size).ok()
+    }
+
+    /// The same for stwcx. and stdcx., with whether it stored.
+    pub fn try_store_conditional(&mut self, bus: &mut dyn Bus, ea: u64, size: usize, v: u64) -> Option<bool> {
+        self.store_conditional(bus, ea, size, v).ok()
+    }
+
     /// The low bits of a [`crate::Fast`] tag in the current mode.
     pub fn fast_mode(&self) -> u64 {
         let dr = (self.msr & msr::DR != 0) as u64;
@@ -1256,26 +1289,11 @@ impl Thread {
             // ---- reservations
             20 | 84 => {
                 // lwarx / ldarx
-                let size = if x == 20 { 4 } else { 8 };
-                let pa = self.translate(self.ea(ea_x), Access::Read)?;
-                let mark = bus.reserve(pa);
-                let v = self.load(bus, ea_x, size, false)?;
-                self.gpr[rt] = v;
-                self.reservation = Some(pa & !127);
-                self.reserved = (v, mark);
+                self.gpr[rt] = self.load_reserved(bus, ea_x, if x == 20 { 4 } else { 8 })?;
             }
             150 | 214 => {
                 // stwcx. / stdcx.
-                let size = if x == 150 { 4 } else { 8 };
-                let pa = self.translate(self.ea(ea_x), Access::Write)?;
-                let mut ok = self.reservation == Some(pa & !127);
-                if ok && pa & (size as u64 - 1) == 0 {
-                    let (old, mark) = self.reserved;
-                    ok = bus.store_reserved(pa, &self.gpr[rt].to_be_bytes()[8 - size..], old, mark).map_err(|f| self.bus_err(f))?;
-                } else if ok {
-                    self.store(bus, ea_x, size, self.gpr[rt])?;
-                }
-                self.reservation = None;
+                let ok = self.store_conditional(bus, ea_x, if x == 150 { 4 } else { 8 }, self.gpr[rt])?;
                 self.set_cr_field(0, ((ok as u32) << 1) | self.xer.so as u32);
             }
             // ---- FP indexed loads/stores

@@ -457,6 +457,8 @@ impl Compiler {
         let helpers = Helpers {
             read: slow_read as *const () as usize,
             write: slow_write as *const () as usize,
+            reserve: reserve as *const () as usize,
+            store_reserved: store_reserved as *const () as usize,
             interp: interpret as *const () as usize,
         };
         translate::translate(
@@ -542,6 +544,26 @@ unsafe extern "C" fn slow_write(ctx: *mut Ctx, ea: u64, how: u64, v: u64) -> u32
         ctx.limit = 0;
     }
     r.is_err() as u32
+}
+
+unsafe extern "C" fn reserve(ctx: *mut Ctx, ea: u64, size: u64, _: u64) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };
+    let Some(v) = t.try_load_reserved(bus, ea, size as usize) else { return 1 };
+    ctx.value[0] = v;
+    0
+}
+
+/// Leaves whether it stored in [`Ctx::value`].
+unsafe extern "C" fn store_reserved(ctx: *mut Ctx, ea: u64, size: u64, v: u64) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };
+    let Some(ok) = t.try_store_conditional(bus, ea, size as usize, v) else { return 1 };
+    ctx.value[0] = ok as u64;
+    if bus.attention() {
+        ctx.limit = 0;
+    }
+    0
 }
 
 /// Run one instruction. 0: go on after it, 1: leave the region, 2: the
