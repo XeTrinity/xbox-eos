@@ -122,6 +122,7 @@ impl From<Value> for Ea {
 
 /// Loads or stores near each other, off a register that keeps its value,
 /// whose page was looked up once for all.
+#[derive(Clone)]
 struct Near {
     ra: usize,
     version: u32,
@@ -200,11 +201,16 @@ pub fn translate(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, inp
     }
 }
 
+/// This one has no registers that a region would have to save. Cranelift's
+/// verifier does not know that tail calls work with it, too, when the
+/// signatures are the same.
+const REGION: CallConv = if cfg!(debug_assertions) { CallConv::Tail } else { CallConv::Winch };
+
 /// Thread, context, instructions executed so far, the region's address (for
 /// [`miss`]) -> instructions executed. Regions go on to each other by tail
 /// calls.
 fn region_signature() -> Signature {
-    let mut s = Signature::new(CallConv::Tail);
+    let mut s = Signature::new(REGION);
     s.params.extend([AbiParam::new(I64); 4]);
     s.returns.push(AbiParam::new(I64));
     s
@@ -243,6 +249,32 @@ pub fn miss(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, frontend
     b.finalize(frontend);
 }
 
+/// What is known where a block begins or goes on.
+#[derive(Clone)]
+struct Known {
+    /// General and floating-point registers, LR and CTR. The thread always
+    /// has them, too.
+    regs: [Option<Value>; CA],
+    cmp: [Option<Cmp>; 8],
+    /// Floating-point registers that hold a single, as that: 32 bits of
+    /// either kind.
+    single: [Option<Value>; 32],
+    near: Vec<Near>,
+    /// Counts changes to each general register.
+    version: [u32; 32],
+}
+
+enum Ahead {
+    Many,
+    One(Option<Known>),
+}
+
+impl Default for Known {
+    fn default() -> Known {
+        Known { regs: [None; CA], cmp: [None; 8], single: [None; 32], near: Vec::new(), version: [0; 32] }
+    }
+}
+
 pub(crate) struct Tr<'a, 'b> {
     pub b: FunctionBuilder<'b>,
     pub input: &'a Input<'a>,
@@ -255,15 +287,11 @@ pub(crate) struct Tr<'a, 'b> {
     /// Variables anything refers to.
     touched: Set,
     dirty: Set,
-    cmp: [Option<Cmp>; 8],
+    known: Known,
+    /// The same for blocks only one other leads to.
+    ahead: Vec<Ahead>,
     /// FPSCR is out of date by this much.
     fprf: Option<Fprf>,
-    /// Floating-point registers that hold a single, as that: 32 bits of
-    /// either kind.
-    single: [Option<Value>; 32],
-    near: Vec<Near>,
-    /// Counts changes to each general register.
-    version: [u32; 32],
     /// Where the block ends.
     end: usize,
     /// Word of the page and instructions done in this block so far.
@@ -318,11 +346,9 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
         fast,
         touched: 0,
         dirty: 0,
-        cmp: [None; 8],
+        known: Known::default(),
+        ahead: input.region.ways_in(input.words, input.mode.real_mode_fetch()).into_iter().map(|n| if n == 1 { Ahead::One(None) } else { Ahead::Many }).collect(),
         fprf: None,
-        single: [None; 32],
-        near: Vec::new(),
-        version: [0; 32],
         end: 0,
         at: 0,
         done: 0,
@@ -339,7 +365,10 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
     for (k, block) in input.region.blocks.iter().enumerate() {
         t.b.switch_to_block(blocks[k]);
         t.dirty = guess[k];
-        t.cmp = [None; 8];
+        t.known = match &mut t.ahead[k] {
+            Ahead::One(known) => known.take().unwrap_or_default(),
+            Ahead::Many => Known::default(),
+        };
         t.block(block, &blocks, &mut edges);
         for (to, dirty) in edges.drain(..) {
             if dirty & !guess[to] != 0 {
@@ -406,28 +435,40 @@ impl Tr<'_, '_> {
             self.set(FPSCR, x);
             return x;
         }
+        if v < CA {
+            if let Some(x) = self.known.regs[v] {
+                return x;
+            }
+            let x = self.load_var(v);
+            self.known.regs[v] = Some(x);
+            return x;
+        }
         self.touched |= 1 << v;
         self.b.use_var(self.vars[v])
     }
 
     pub fn set(&mut self, v: usize, x: Value) {
-        self.touched |= 1 << v;
+        self.forget(v);
         if v < CA {
             let f = self.state_flags();
             self.b.ins().store(f, x, self.thread, thread_offset(v));
+            self.known.regs[v] = Some(x);
         } else {
+            self.touched |= 1 << v;
             self.dirty |= 1 << v;
+            self.b.def_var(self.vars[v], x);
         }
-        self.forget(v);
-        self.b.def_var(self.vars[v], x);
     }
 
     /// Nothing that was known about a register's value holds any more.
     fn forget(&mut self, v: usize) {
+        if v < CA {
+            self.known.regs[v] = None;
+        }
         match v {
-            0..FPR => self.version[v] += 1,
-            FPR..LR => self.single[v - FPR] = None,
-            CR..FPSCR => self.cmp[v - CR] = None,
+            0..FPR => self.known.version[v] += 1,
+            FPR..LR => self.known.single[v - FPR] = None,
+            CR..FPSCR => self.known.cmp[v - CR] = None,
             FPSCR => self.fprf = None,
             _ => {}
         }
@@ -627,8 +668,6 @@ impl Tr<'_, '_> {
         let len = block.len as u64;
         self.at = block.start;
         self.end = block.start + block.len;
-        self.near.clear();
-        self.single = [None; 32];
         self.done = 0;
         // Run a block only if the budget covers all of it.
         let n = self.b.use_var(self.count);
@@ -743,6 +782,9 @@ impl Tr<'_, '_> {
             let n = self.b.ins().iadd_imm_u(n, len as i64);
             self.b.def_var(self.count, n);
             edges.push((k as usize, self.dirty));
+            if let Ahead::One(known) = &mut self.ahead[k as usize] {
+                *known = Some(self.known.clone());
+            }
             self.b.ins().jump(blocks[k as usize], &[]);
             return;
         }
@@ -777,7 +819,7 @@ impl Tr<'_, '_> {
 
     /// Whether CR bit `bit` equals `want`.
     fn cr_test(&mut self, bit: usize, want: bool) -> Value {
-        if let Some(c) = self.cmp[bit / 4] {
+        if let Some(c) = self.known.cmp[bit / 4] {
             match c {
                 Cmp::Int { signed, a, b } => {
                     let cc = if signed {
@@ -823,7 +865,7 @@ impl Tr<'_, '_> {
         let so = self.get(SO);
         let c = self.b.ins().bor(c, so);
         self.set(CR + field, c);
-        self.cmp[field] = Some(Cmp::Int { signed, a, b });
+        self.known.cmp[field] = Some(Cmp::Int { signed, a, b });
     }
 
     fn three_way(&mut self, lt: Value, gt: Value) -> Value {
@@ -868,7 +910,7 @@ impl Tr<'_, '_> {
     fn interpret(&mut self, i: Insn, last: bool) {
         self.settle();
         // It may change translations, too.
-        self.near.clear();
+        self.known.near.clear();
         self.write_back(self.dirty);
         self.dirty = 0;
         let pc = self.imm(self.pc_of(self.at as i64) as i64);
@@ -894,10 +936,12 @@ impl Tr<'_, '_> {
         self.b.switch_to_block(on);
         for v in 0..VARS {
             if clobbers(i) >> v & 1 != 0 {
-                let x = self.load_var(v);
-                self.touched |= 1 << v;
                 self.forget(v);
-                self.b.def_var(self.vars[v], x);
+                if v >= CA {
+                    let x = self.load_var(v);
+                    self.touched |= 1 << v;
+                    self.b.def_var(self.vars[v], x);
+                }
             }
         }
     }
@@ -946,9 +990,9 @@ impl Tr<'_, '_> {
     /// The host address of `ra` for an access at `disp`, if others like it
     /// follow or have gone before.
     fn near(&mut self, ra: usize, disp: i64, size: i64, write: bool) -> Option<Value> {
-        let version = self.version[ra];
+        let version = self.known.version[ra];
         let fits = |n: &&Near| (n.ra, n.version, n.write) == (ra, version, write) && n.from <= disp && disp + size <= n.to;
-        if let Some(n) = self.near.iter().find(fits) {
+        if let Some(n) = self.known.near.iter().find(fits) {
             return Some(n.host);
         }
         let (mut from, mut to, mut count) = (disp, disp + size, 0);
@@ -976,7 +1020,7 @@ impl Tr<'_, '_> {
         let host = self.b.ins().iadd_imm_s(host, -from);
         let zero = self.imm(0);
         let host = self.b.ins().select(hit, host, zero);
-        self.near.push(Near { ra, version, write, from, to, host });
+        self.known.near.push(Near { ra, version, write, from, to, host });
         Some(host)
     }
 
@@ -1234,7 +1278,7 @@ impl Tr<'_, '_> {
                 let w = self.load_bytes(ea, plain(4));
                 let d = self.single_to_double(w);
                 self.set(FPR + i.rt(), d);
-                self.single[i.rt()] = Some(w);
+                self.known.single[i.rt()] = Some(w);
             }
             50 => {
                 let v = self.load(ea, plain(8));
@@ -1242,7 +1286,7 @@ impl Tr<'_, '_> {
                 self.set(FPR + i.rt(), d);
             }
             52 => {
-                let w = match self.single[i.rt()] {
+                let w = match self.known.single[i.rt()] {
                     Some(s) if self.b.func.dfg.value_type(s) == F32 => self.b.ins().bitcast(I32, MemFlagsData::new(), s),
                     Some(w) => w,
                     None => {
@@ -1543,9 +1587,9 @@ impl Tr<'_, '_> {
             // mcrf
             let (from, to) = (i.crfs() as usize, i.crfd() as usize);
             let v = self.get(CR + from);
-            let c = self.cmp[from];
+            let c = self.known.cmp[from];
             self.set(CR + to, v);
-            self.cmp[to] = c;
+            self.known.cmp[to] = c;
             return true;
         }
         if !matches!(x, 257 | 449 | 193 | 225 | 33 | 289 | 129 | 417) {
@@ -2064,7 +2108,7 @@ impl Tr<'_, '_> {
                 let gt = self.b.ins().fcmp(FloatCC::GreaterThan, a, b);
                 let c = self.three_way(lt, gt);
                 self.set(CR + i.crfd() as usize, c);
-                self.cmp[i.crfd() as usize] = Some(Cmp::Float { a, b });
+                self.known.cmp[i.crfd() as usize] = Some(Cmp::Float { a, b });
                 // This leaves the class bit from before.
                 self.settle();
                 self.pend(Fprf::Compared(c));
@@ -2112,9 +2156,9 @@ impl Tr<'_, '_> {
             }
             72 => {
                 let b = self.fpr(i.rb());
-                let single = self.single[i.rb()];
+                let single = self.known.single[i.rb()];
                 self.set(frt, b);
-                self.single[i.rt()] = single;
+                self.known.single[i.rt()] = single;
             }
             264 | 136 => {
                 let b = self.fpr(i.rb());
@@ -2209,7 +2253,7 @@ impl Tr<'_, '_> {
         self.bail();
         self.b.switch_to_block(on);
         self.set(FPR + i.rt(), r);
-        self.single[i.rt()] = s;
+        self.known.single[i.rt()] = s;
         self.fp_class(r);
     }
 

@@ -134,4 +134,27 @@ impl Region {
         }
         r
     }
+
+    /// How many ways lead to each block, being entered from outside included.
+    pub fn ways_in(&self, words: &[u32; PAGE], real_mode_fetch: bool) -> Vec<u32> {
+        let mut n = vec![0; self.blocks.len()];
+        n[0] = 1;
+        let mut lead = |to: Option<usize>| {
+            if let Some(k) = to.and_then(|w| *self.at.get(w)?) {
+                n[k as usize] += 1;
+            }
+        };
+        for b in &self.blocks {
+            let end = b.start + b.len;
+            let (on, to) = match flow(end - 1, words[end - 1], real_mode_fetch) {
+                Flow::Next | Flow::MaybeLeave => (true, None),
+                Flow::Jump(t) => (false, t),
+                Flow::Branch(t) => (true, t),
+                Flow::Leave => (false, None),
+            };
+            lead(on.then_some(end));
+            lead(to);
+        }
+        n
+    }
 }
