@@ -7,9 +7,15 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
+# Rebuilds in seconds. Link-time optimization makes the emulator about 4%
+# faster and every rebuild minutes longer: `--profile dist` has it.
 [profile.release]
 debug = 1
 codegen-units = 1
+lto = false
+
+[profile.dist]
+inherits = "release"
 lto = "thin"
 
 [profile.dev]
