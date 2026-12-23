@@ -56,6 +56,11 @@ impl Console {
         self.on() && matches!(self.snap.state, RunState::Running | RunState::Starting) && self.trouble().is_none()
     }
 
+    /// Whether turning it off can lose something.
+    pub fn can_lose(&self) -> bool {
+        self.on() && self.trouble().is_none()
+    }
+
     /// Why the console does not go on, in the emulator's words.
     pub fn trouble(&self) -> Option<&str> {
         [&self.crash, &self.snap.error, &self.snap.stop].into_iter().flatten().next().map(String::as_str)

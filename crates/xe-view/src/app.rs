@@ -201,9 +201,8 @@ impl App {
     /// One quick save for each disc, since a state only fits the disc it was
     /// made with.
     fn quick(&self) -> PathBuf {
-        let disc = self.disc_name().unwrap_or_else(|| "console".into());
-        let name: String = disc.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-        self.home.join("states").join(name + ".state")
+        let disc = self.tray.as_deref().and_then(|p| self.shelf.entry(p)).and_then(|e| e.disc);
+        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc))
     }
 
     fn disc_name(&self) -> Option<String> {
@@ -379,7 +378,7 @@ impl App {
             return;
         }
         self.console.shown_at = self.console.paint(ui, rect, dim);
-        if let Some(m) = self.console.meter() {
+        if self.console.cover.is_none() && let Some(m) = self.console.meter() {
             crate::perf::draw(ui.painter(), rect.with_min_y(rect.top() + covered), self.options.stats, &m);
         }
         if self.console.shown_at.is_none() {
@@ -442,7 +441,11 @@ impl App {
 
     fn trouble(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let Some(why) = self.console.trouble().map(str::to_string) else { return };
-        let (title, text) = explain(&why, self.console.never_started());
+        let boot = self.boot();
+        let missing = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| !p.exists());
+        let gone = [(!boot.complete(), Gone::Files), (missing(&boot.hdd), Gone::Drive), (missing(&boot.disc), Gone::Disc)];
+        let gone = gone.into_iter().find(|g| g.0).map(|g| g.1);
+        let (title, text) = explain(&why, self.console.never_started(), gone);
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
         let width = (ui.available_width() - 60.0).min(620.0);
@@ -557,6 +560,12 @@ impl App {
     }
 }
 
+enum Gone {
+    Drive,
+    Disc,
+    Files,
+}
+
 /// Save the part of a screenshot at `r`, given in points of `scale` pixels.
 fn save_part(img: &egui::ColorImage, r: Rect, scale: f32, to: &Path) -> Result<(), String> {
     let [w, h] = img.size;
@@ -567,6 +576,14 @@ fn save_part(img: &egui::ColorImage, r: Rect, scale: f32, to: &Path) -> Result<(
     let picture = picture.ok_or("there is no picture")?;
     std::fs::create_dir_all(to.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     picture.save(to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// What the quick save of a game is called. `disc` is which of its discs it is
+/// made with, and how many there are.
+fn state_name(game: Option<&str>, disc: Option<[u8; 2]>) -> String {
+    let name: String = game.unwrap_or("console").chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let disc = disc.map_or(String::new(), |[n, _]| format!("-disc-{n}"));
+    format!("{name}{disc}.state")
 }
 
 /// Why a quick save or a disc was turned down.
@@ -581,16 +598,21 @@ fn plain(why: &str) -> String {
     text.into()
 }
 
-/// The emulator's reason in words for someone who wants to play.
-fn explain(why: &str, never_started: bool) -> (&'static str, String) {
+/// The emulator's reason in words for someone who wants to play. `gone` is
+/// what the console was given and is not there.
+fn explain(why: &str, never_started: bool, gone: Option<Gone>) -> (&'static str, String) {
     let has = |s: &str| why.contains(s);
     if never_started {
         let text = if has("in use by another emulator") {
             "Its hard drive is in use by another window of xbox-eos. Turn that console off first, or attach another drive."
         } else if has("onebl_key") || has("CB is not decrypted") {
             "The 1BL key is missing or wrong, so the first bootloader stays closed."
-        } else if has("os error 2") || has("os error 3") {
-            "One of its files is not where it was. The page \"Console files\" of the launcher says which."
+        } else if let Some(gone) = gone {
+            match gone {
+                Gone::Drive => "Its hard drive is not where it was. Attach another one on the launcher's page \"Hard drives\", or take it out.",
+                Gone::Disc => "The disc image is not where it was.",
+                Gone::Files => "One of its files is not where it was. The launcher's page \"Console files\" says which.",
+            }
         } else {
             "One of its files cannot be used."
         };
@@ -617,7 +639,7 @@ impl eframe::App for App {
         if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
             b.update(&ctx, self.t0, &mut m);
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.console.running() && !self.closing && !self.unattended() {
+        if ctx.input(|i| i.viewport().close_requested()) && self.console.can_lose() && !self.closing && !self.unattended() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.question = Some(Question::Stop);
         }
@@ -671,7 +693,9 @@ impl eframe::App for App {
             self.act(&ctx, frame, a);
         }
         self.ask(&ctx);
-        self.toast(&ctx);
+        if self.console.cover.is_none() {
+            self.toast(&ctx);
+        }
     }
 
     fn on_exit(&mut self) {
@@ -692,7 +716,8 @@ impl App {
         }
         let held = self.console.cover.is_some();
         let show = !held && (awake || self.menu || !self.console.running() || egui::Popup::is_any_open(&ctx));
-        let t = ctx.animate_bool_with_time(egui::Id::unique("bar"), show, 0.12);
+        // A picture for the library is of the game alone, at once.
+        let t = ctx.animate_bool_with_time(egui::Id::unique("bar"), show, if held { 0.0 } else { 0.12 });
         let covered = bar::HEIGHT * t;
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.watch_page(ui, frame, covered));
         if t == 0.0 {
@@ -740,5 +765,17 @@ impl App {
                 self.watch_page(ui, frame, 0.0);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_disc_of_a_game_has_a_quick_save_of_its_own() {
+        assert_eq!(state_name(None, None), "console.state");
+        assert_eq!(state_name(Some("Harbour: Lights"), None), "Harbour--Lights.state");
+        assert_ne!(state_name(Some("Far"), Some([1, 2])), state_name(Some("Far"), Some([2, 2])));
     }
 }
