@@ -155,33 +155,25 @@ impl Tr<'_, '_> {
                 self.vset(r, v);
             }
             Mem::Stvlx | Mem::Stvrx => {
-                // Read the line's quarter back, replace a part and store it
-                // all. Nothing else runs in between.
+                // Only the bytes named may be written: another thread can be
+                // writing the rest of the quarter line.
                 let right = matches!(kind, Mem::Stvrx);
-                let sh = self.low_bits(ea);
+                let sh = self.b.ins().band_imm_u(ea, 15);
                 let done = self.b.create_block();
-                if right {
+                let (ea, from, n) = if right {
                     let some = self.b.create_block();
                     self.b.ins().brif(sh, some, &[], done, &[]);
                     self.b.switch_to_block(some);
-                }
-                let v = self.vget(r, I8X16);
-                let old = self.vload(ea);
-                // The inverse of the load's shift, applied to the register.
-                let k = self.vbytes(LANES);
-                let s = self.b.ins().splat(I8X16, sh);
-                let by = if right {
-                    let k = self.b.ins().iadd(k, s);
-                    let n = self.vbytes([16; 16]);
-                    self.b.ins().isub(k, n)
+                    let start = self.b.ins().band_imm_s(ea, -16);
+                    let k = self.imm(16);
+                    (start, self.b.ins().isub(k, sh), sh)
                 } else {
-                    self.b.ins().iadd(k, s)
+                    let k = self.imm(16);
+                    (ea, self.imm(0), self.b.ins().isub(k, sh))
                 };
-                let new = self.b.ins().swizzle(v, by);
-                let n = self.vbytes([16; 16]);
-                let mine = self.b.ins().icmp(IntCC::UnsignedLessThan, by, n);
-                let v = self.b.ins().bitselect(mine, new, old);
-                self.vstore(ea, v);
+                let v = self.vget(r, I8X16);
+                let v = self.pick(v, v, |g| 15 - g);
+                self.store_part(ea, v, from, n);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
             }

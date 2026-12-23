@@ -1,13 +1,46 @@
 //! Random programs, run by the interpreter and by compiled code, must end
 //! in the same state.
 
-use xe_cpu::{Bus, FlatRam, Halt, Thread, TlbEntry, msr};
+use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, TlbEntry, msr};
 use xe_jit::{Found, Jit, Key, Mode, PAGE};
 use xe_state::State;
 
 const CODE: u64 = 0x4000;
 const DATA: u64 = 0x8000;
 const LEN: usize = 60;
+
+/// Memory whose data pages do not follow each other on the host. One of
+/// them has to hear of every write.
+struct Ram {
+    flat: FlatRam,
+    heard: Vec<(u64, u8)>,
+}
+
+const WATCHED: u64 = DATA + 0x1000;
+
+impl Ram {
+    fn place(addr: u64) -> u64 {
+        if (DATA..0x1_0000).contains(&addr) { addr ^ 0x7000 } else { addr }
+    }
+}
+
+impl Bus for Ram {
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        self.flat.read(Ram::place(addr), buf)
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault> {
+        if addr & !0xFFF == WATCHED {
+            self.heard.extend((addr..).zip(data.iter().copied()));
+        }
+        self.flat.write(Ram::place(addr), data)
+    }
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
+        if write && addr & !0xFFF == WATCHED { None } else { self.flat.ram_page(Ram::place(addr), write, slot) }
+    }
+    fn code_addr(&self, addr: u64) -> Option<u32> {
+        self.flat.code_addr(Ram::place(addr))
+    }
+}
 
 struct Rng(u64);
 
@@ -68,8 +101,9 @@ impl Rng {
 }
 
 /// r1-r3 point at data, r4 is a small index and r5 a wild address; the rest
-/// are fair game.
-fn insn(g: &mut Rng, at: usize) -> u32 {
+/// are fair game. `dense`: mostly things with neighbours of their kind, which
+/// get compiled together.
+fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
     let reg = |g: &mut Rng| 6 + g.below(26) as u32;
     let any = |g: &mut Rng| g.below(32) as u32;
     let form = |op: u32, a: u32, b: u32, c: u32, xo: u32| op << 26 | a << 21 | b << 16 | c << 11 | xo;
@@ -78,6 +112,26 @@ fn insn(g: &mut Rng, at: usize) -> u32 {
     if g.below(4) == 0 {
         let b = base(g);
         return vector(g, b);
+    }
+    if dense && g.below(3) != 0 {
+        // Few registers, so that they meet again.
+        let r = 6 + g.below(6) as u32;
+        let f = |g: &mut Rng| 1 + g.below(6) as u32;
+        return match g.below(5) {
+            0 | 1 => {
+                let op = g.pick(&[32, 34, 36, 38, 40, 42, 44, 48, 48, 50, 52, 52, 52, 54, 58, 62]);
+                op << 26 | r << 21 | (1 + g.below(2) as u32) << 16 | g.below(0x90) as u32 * 4
+            }
+            2 | 3 => {
+                let xo = g.pick(&[18, 20, 21, 25, 28, 29, 30, 31]);
+                g.pick(&[59, 59, 63]) << 26 | form(0, f(g), f(g), f(g), f(g) << 6 | xo << 1)
+            }
+            _ => match g.below(3) {
+                0 => form(63, (g.below(8) as u32) << 2, f(g), f(g), 0),
+                1 => form(63, f(g), 0, f(g), g.pick(&[12, 40, 72, 264, 583]) << 1),
+                _ => 14 << 26 | (1 + g.below(2) as u32) << 21 | (1 + g.below(2) as u32) << 16 | g.below(64) as u32,
+            },
+        };
     }
     match g.below(20) {
         0..=2 => {
@@ -220,7 +274,7 @@ fn vector(g: &mut Rng, base: u32) -> u32 {
     }
 }
 
-fn setup(seed: u64) -> (Thread, FlatRam) {
+fn setup(seed: u64) -> (Thread, Ram) {
     let mut g = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut ram = FlatRam::new(0, 0x10000);
     for b in ram.mem[DATA as usize - 0x1000..].iter_mut() {
@@ -230,7 +284,8 @@ fn setup(seed: u64) -> (Thread, FlatRam) {
         // Handlers skip the instruction: SRR0 += 4, rfid.
         ram.load_words(v, &[0x7FFA_02A6, 0x3BFF_0004, 0x7FFA_03A6, 0x4C00_0024]);
     }
-    let prog: Vec<u32> = (0..LEN).map(|at| insn(&mut g, at)).chain([0x4800_0000 | (-4 * LEN as i32) as u32 & 0x03FF_FFFC]).collect();
+    let dense = g.below(3) == 0;
+    let prog: Vec<u32> = (0..LEN).map(|at| insn(&mut g, at, dense)).chain([0x4800_0000 | (-4 * LEN as i32) as u32 & 0x03FF_FFFC]).collect();
     ram.load_words(CODE, &prog);
     let mut t = Thread::new(0);
     for r in 0..32 {
@@ -266,10 +321,10 @@ fn setup(seed: u64) -> (Thread, FlatRam) {
         t.msr &= !msr::FP;
     }
     t.pc = CODE;
-    (t, ram)
+    (t, Ram { flat: ram, heard: Vec::new() })
 }
 
-fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut FlatRam, max: u64, budget: &mut Rng) -> Result<(), Halt> {
+fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut Ram, max: u64, budget: &mut Rng) -> Result<(), Halt> {
     let mut left = max;
     while left > 0 {
         let limit = left.min(1 + budget.below(200));
@@ -282,7 +337,7 @@ fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut FlatRam, max: u64, budg
                 }
                 let page = at as usize & !0xFFF;
                 let words: [u32; PAGE] =
-                    std::array::from_fn(|i| u32::from_be_bytes(ram.mem[page + 4 * i..page + 4 * i + 4].try_into().unwrap()));
+                    std::array::from_fn(|i| u32::from_be_bytes(ram.flat.mem[page + 4 * i..page + 4 * i + 4].try_into().unwrap()));
                 if jit.request(key, &words, |_| false).is_none() {
                     break None;
                 }
@@ -323,7 +378,9 @@ fn check(seed: u64, jit: &mut Jit) {
         jit.clear();
         let x = a.run(&mut ram_a, steps).map(|_| ());
         let y = run_compiled(jit, &mut b, &mut ram_b, steps, &mut Rng(seed | 1));
-        let same = format!("{x:?}") == format!("{y:?}") && a.icount == b.icount && state(&mut a) == state(&mut b) && ram_a.mem == ram_b.mem;
+        let same = format!("{x:?}") == format!("{y:?}") && a.icount == b.icount && state(&mut a) == state(&mut b) 
+            && ram_a.flat.mem == ram_b.flat.mem
+            && ram_a.heard == ram_b.heard;
         (same, a, b, x, y)
     };
     const STEPS: u64 = 400;
@@ -335,7 +392,7 @@ fn check(seed: u64, jit: &mut Jit) {
     let (_, before, ..) = run(first - 1, jit);
     let (_, a, b, x, y) = run(first, jit);
     let (_, ram) = setup(seed);
-    let w = ram.mem.get(before.pc as usize..before.pc as usize + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
+    let w = ram.flat.mem.get(before.pc as usize..before.pc as usize + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
     let mut diff = String::new();
     for r in 0..32 {
         if a.gpr[r] != b.gpr[r] {

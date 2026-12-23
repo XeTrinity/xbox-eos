@@ -517,6 +517,9 @@ unsafe extern "C" fn slow_read(ctx: *mut Ctx, ea: u64, how: u64, _: u64) -> u32 
     r.is_err() as u32
 }
 
+/// Flag for [`slow_write`]: the bytes are in [`Ctx::value`], from `v` on.
+pub(crate) const PART: u64 = 0x200;
+
 unsafe extern "C" fn slow_write(ctx: *mut Ctx, ea: u64, how: u64, v: u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };
@@ -524,11 +527,12 @@ unsafe extern "C" fn slow_write(ctx: *mut Ctx, ea: u64, how: u64, v: u64) -> u32
     let Some(pa) = t.fast_access(bus, ea, size, true) else { return 1 };
     let r = if size == 128 {
         bus.write(pa, &[0; 128])
-    } else if size == 16 {
+    } else if size == 16 || how & PART != 0 {
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&ctx.value[0].to_le_bytes());
         b[8..].copy_from_slice(&ctx.value[1].to_le_bytes());
-        bus.write(pa, &b)
+        let from = if how & PART != 0 { v as usize } else { 0 };
+        bus.write(pa, &b[from..from + size])
     } else if how & 0x100 != 0 {
         bus.write(pa, &v.to_le_bytes()[..size])
     } else {

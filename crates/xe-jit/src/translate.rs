@@ -27,7 +27,7 @@ use xe_cpu::state::{CHAIN_SIZE, Chain, ERAT_SIZE, FAST_SIZE, Xer};
 use xe_cpu::{Fast, Thread, msr, spr};
 
 use crate::region::{Block, Flow, PAGE, Region, displacement, flow};
-use crate::{Ctx, Mode};
+use crate::{Ctx, Mode, PART};
 
 /// Set in a region's result when the interpreter has to do the next
 /// instruction.
@@ -97,6 +97,54 @@ pub(crate) struct Access {
 
 pub(crate) const fn plain(size: u8) -> Access {
     Access { size, sign: false, reversed: false }
+}
+
+/// An effective address, before it is cut to 32 bits.
+#[derive(Clone, Copy)]
+pub(crate) struct Ea {
+    base: Value,
+    plus: Plus,
+    /// A host address that is good if it is not zero, and the distance to it.
+    near: Option<(Value, i32)>,
+}
+
+#[derive(Clone, Copy)]
+enum Plus {
+    Imm(i64),
+    Reg(Value),
+}
+
+impl From<Value> for Ea {
+    fn from(base: Value) -> Ea {
+        Ea { base, plus: Plus::Imm(0), near: None }
+    }
+}
+
+/// Loads or stores near each other, off a register that keeps its value,
+/// whose page was looked up once for all.
+struct Near {
+    ra: usize,
+    version: u32,
+    write: bool,
+    /// The displacements it covers.
+    from: i64,
+    to: i64,
+    /// Host address of the register, or 0 if they are not all in one page
+    /// that can be used directly.
+    host: Value,
+}
+
+/// Most bytes a [`Near`] covers. The further apart its ends are, the more
+/// often there is the end of a page in between.
+const NEAR: i64 = 512;
+
+/// What FPRF has to be made from.
+#[derive(Clone, Copy)]
+enum Fprf {
+    /// The class of a normal number or zero.
+    Class(Value),
+    /// The result of a comparison.
+    Compared(Value),
 }
 
 pub struct Helpers {
@@ -186,6 +234,16 @@ pub(crate) struct Tr<'a, 'b> {
     touched: Set,
     dirty: Set,
     cmp: [Option<Cmp>; 8],
+    /// FPSCR is out of date by this much.
+    fprf: Option<Fprf>,
+    /// Floating-point registers that hold a single, as that: 32 bits of
+    /// either kind.
+    single: [Option<Value>; 32],
+    near: Vec<Near>,
+    /// Counts changes to each general register.
+    version: [u32; 32],
+    /// Where the block ends.
+    end: usize,
     /// Word of the page and instructions done in this block so far.
     at: usize,
     done: u64,
@@ -238,6 +296,11 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
         touched: 0,
         dirty: 0,
         cmp: [None; 8],
+        fprf: None,
+        single: [None; 32],
+        near: Vec::new(),
+        version: [0; 32],
+        end: 0,
         at: 0,
         done: 0,
         state,
@@ -314,6 +377,11 @@ impl Tr<'_, '_> {
     }
 
     pub fn get(&mut self, v: usize) -> Value {
+        if v == FPSCR && self.fprf.is_some() {
+            let x = self.fpscr();
+            self.set(FPSCR, x);
+            return x;
+        }
         self.touched |= 1 << v;
         self.b.use_var(self.vars[v])
     }
@@ -326,10 +394,40 @@ impl Tr<'_, '_> {
         } else {
             self.dirty |= 1 << v;
         }
-        if (CR..FPSCR).contains(&v) {
-            self.cmp[v - CR] = None;
-        }
+        self.forget(v);
         self.b.def_var(self.vars[v], x);
+    }
+
+    /// Nothing that was known about a register's value holds any more.
+    fn forget(&mut self, v: usize) {
+        match v {
+            0..FPR => self.version[v] += 1,
+            FPR..LR => self.single[v - FPR] = None,
+            CR..FPSCR => self.cmp[v - CR] = None,
+            FPSCR => self.fprf = None,
+            _ => {}
+        }
+    }
+
+    /// Bring FPSCR up to date.
+    fn settle(&mut self) {
+        if self.fprf.is_some() {
+            self.get(FPSCR);
+        }
+    }
+
+    /// FPSCR as it should be by now.
+    fn fpscr(&mut self) -> Value {
+        self.touched |= 1 << FPSCR;
+        let old = self.b.use_var(self.vars[FPSCR]);
+        let (class, bits) = match self.fprf {
+            None => return old,
+            Some(Fprf::Compared(c)) => (c, 0xF000),
+            Some(Fprf::Class(r)) => (self.class(r), 0x7_F000u32),
+        };
+        let old = self.b.ins().band_imm_u(old, !bits as i64);
+        let class = self.b.ins().ishl_imm_u(class, 12);
+        self.b.ins().bor(old, class)
     }
 
     fn fpr(&mut self, r: usize) -> Value {
@@ -356,7 +454,8 @@ impl Tr<'_, '_> {
             if dirty >> v & 1 == 0 || CR_SET >> v & 1 != 0 {
                 continue;
             }
-            let x = self.get(v);
+            // A way out must not change what is known on the way on.
+            let x = if v == FPSCR { self.fpscr() } else { self.get(v) };
             if matches!(v, CA | SO) {
                 self.b.ins().istore8(f, x, self.thread, thread_offset(v));
             } else {
@@ -494,6 +593,9 @@ impl Tr<'_, '_> {
     fn block(&mut self, block: &Block, blocks: &[ir::Block], edges: &mut Vec<(usize, Set)>) {
         let len = block.len as u64;
         self.at = block.start;
+        self.end = block.start + block.len;
+        self.near.clear();
+        self.single = [None; 32];
         self.done = 0;
         // Run a block only if the budget covers all of it.
         let n = self.b.use_var(self.count);
@@ -513,7 +615,11 @@ impl Tr<'_, '_> {
             self.done = k as u64;
             let w = self.input.words[self.at];
             let i = Insn(w);
-            match flow(self.at, w, self.input.mode.real_mode_fetch()) {
+            let flow = flow(self.at, w, self.input.mode.real_mode_fetch());
+            if flow != Flow::Next {
+                self.settle();
+            }
+            match flow {
                 Flow::Next => {
                     if !self.insn(i) {
                         self.interpret(i, false);
@@ -583,6 +689,7 @@ impl Tr<'_, '_> {
                 }
             }
         }
+        self.settle();
         self.go(Ok((block.start + block.len) as i64), len, blocks, edges);
     }
 
@@ -726,6 +833,9 @@ impl Tr<'_, '_> {
 
     /// Have the interpreter run `i`. `last` ends the region there.
     fn interpret(&mut self, i: Insn, last: bool) {
+        self.settle();
+        // It may change translations, too.
+        self.near.clear();
         self.write_back(self.dirty);
         self.dirty = 0;
         let pc = self.imm(self.pc_of(self.at as i64) as i64);
@@ -753,20 +863,93 @@ impl Tr<'_, '_> {
             if clobbers(i) >> v & 1 != 0 {
                 let x = self.load_var(v);
                 self.touched |= 1 << v;
+                self.forget(v);
                 self.b.def_var(self.vars[v], x);
             }
-        }
-        if clobbers(i) & CR_SET != 0 {
-            self.cmp = [None; 8];
         }
     }
 
     // ---- memory --------------------------------------------------------
 
-    /// The host address of `ea`. Leaves the current position in the block
-    /// where the page is known, with the slow path's still to be filled:
-    /// (host address, slow block).
-    fn lookup(&mut self, ea: Value, size: u32, write: bool) -> (Value, ir::Block) {
+    /// RA plus a displacement. `write`: it is for a store.
+    fn displaced(&mut self, i: Insn, disp: i64, size: i64, write: bool) -> Ea {
+        let base = self.base(i);
+        let near = if i.ra() == 0 { None } else { self.near(i.ra(), disp, size, write) };
+        Ea { base, plus: Plus::Imm(disp), near: near.map(|h| (h, disp as i32)) }
+    }
+
+    /// RA plus RB.
+    fn indexed(&mut self, i: Insn) -> Ea {
+        let (base, b) = (self.base(i), self.get(i.rb()));
+        Ea { base, plus: Plus::Reg(b), near: None }
+    }
+
+    /// All 64 bits of the sum, for update forms.
+    fn whole(&mut self, ea: &Ea) -> Value {
+        match ea.plus {
+            Plus::Imm(0) => ea.base,
+            Plus::Imm(n) => self.b.ins().iadd_imm_s(ea.base, n),
+            Plus::Reg(b) => self.b.ins().iadd(ea.base, b),
+        }
+    }
+
+    /// The address an access uses.
+    fn address(&mut self, ea: &Ea) -> Value {
+        if self.input.mode.sf() {
+            return self.whole(ea);
+        }
+        let base = self.low(ea.base);
+        let sum = match ea.plus {
+            Plus::Imm(0) => base,
+            Plus::Imm(n) => self.b.ins().iadd_imm_s(base, n),
+            Plus::Reg(b) => {
+                let b = self.low(b);
+                self.b.ins().iadd(base, b)
+            }
+        };
+        self.zext(sum)
+    }
+
+    /// The host address of `ra` for an access at `disp`, if others like it
+    /// follow or have gone before.
+    fn near(&mut self, ra: usize, disp: i64, size: i64, write: bool) -> Option<Value> {
+        let version = self.version[ra];
+        let fits = |n: &&Near| (n.ra, n.version, n.write) == (ra, version, write) && n.from <= disp && disp + size <= n.to;
+        if let Some(n) = self.near.iter().find(fits) {
+            return Some(n.host);
+        }
+        let (mut from, mut to, mut count) = (disp, disp + size, 0);
+        for &w in &self.input.words[self.at..self.end] {
+            let i = Insn(w);
+            if let Some((d, size, w)) = displacement_form(i)
+                && (i.ra(), w) == (ra, write)
+                && to.max(d + size) - from.min(d) <= NEAR
+            {
+                (from, to, count) = (from.min(d), to.max(d + size), count + 1);
+            }
+            if may_change(i, ra) {
+                break;
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+        let base = self.get(ra);
+        let ea = self.address(&Ea { base, plus: Plus::Imm(from), near: None });
+        let (hit, entry) = self.lookup(ea, to - from, write);
+        let f = self.state_flags();
+        let add = self.b.ins().load(I64, f, entry, offset_of!(Fast, add) as i32);
+        let host = self.b.ins().iadd(ea, add);
+        let host = self.b.ins().iadd_imm_s(host, -from);
+        let zero = self.imm(0);
+        let host = self.b.ins().select(hit, host, zero);
+        self.near.push(Near { ra, version, write, from, to, host });
+        Some(host)
+    }
+
+    /// Whether `size` bytes at `ea` are in a page that can be used directly,
+    /// and its entry.
+    fn lookup(&mut self, ea: Value, size: i64, write: bool) -> (Value, Value) {
         let slot = self.b.ins().ushr_imm_u(ea, 12 - 5);
         let slot = self.b.ins().band_imm_u(slot, ((FAST_SIZE - 1) << 5) as i64);
         let entry = self.b.ins().iadd(self.fast, slot);
@@ -774,63 +957,102 @@ impl Tr<'_, '_> {
         let at = if write { offset_of!(Fast, write) } else { offset_of!(Fast, read) };
         let tag = self.b.ins().load(I64, f, entry, at as i32);
         // An access that runs into the next page has the wrong tag.
-        let last = if size > 1 { self.b.ins().iadd_imm_u(ea, size as i64 - 1) } else { ea };
+        let last = if size > 1 { self.b.ins().iadd_imm_u(ea, size - 1) } else { ea };
         let page = self.b.ins().band_imm_s(last, -0x1000);
         let want = self.b.ins().bor_imm_u(page, self.input.mode.fast_mode() as i64);
-        let hit = self.b.ins().icmp(IntCC::Equal, tag, want);
+        (self.b.ins().icmp(IntCC::Equal, tag, want), entry)
+    }
+
+    /// The host address of `ea`. Leaves the current position in the block
+    /// where the page is known, with the slow path's still to be filled:
+    /// (host address, slow block).
+    fn host(&mut self, ea: Value, size: u8, write: bool, cold: bool) -> (Value, ir::Block) {
+        let (hit, entry) = self.lookup(ea, size as i64, write);
         let (yes, no) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(no);
+        if cold {
+            self.b.set_cold_block(yes);
+        }
         self.b.ins().brif(hit, yes, &[], no, &[]);
         self.b.switch_to_block(yes);
+        let f = self.state_flags();
         let add = self.b.ins().load(I64, f, entry, offset_of!(Fast, add) as i32);
         (self.b.ins().iadd(ea, add), no)
     }
 
+    /// Call `access` with a host address and offset, and leave the current
+    /// position where that is not known yet. Nothing if it never is.
+    fn if_near(&mut self, ea: &Ea, access: impl FnOnce(&mut Self, Value, i32)) {
+        let Some((host, at)) = ea.near else { return };
+        let (yes, no) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(no);
+        self.b.ins().brif(host, yes, &[], no, &[]);
+        self.b.switch_to_block(yes);
+        access(self, host, at);
+        self.b.switch_to_block(no);
+    }
+
     /// The bytes at `ea` as a zero-extended big-endian (or reversed) value.
-    pub fn load(&mut self, ea: Value, a: Access) -> Value {
-        let ea = self.ea_mask(ea);
-        let (host, slow) = self.lookup(ea, a.size as u32, false);
-        let ty = int_type(a.size);
-        let raw = self.b.ins().load(ty, MemFlagsData::new().with_notrap(), host, 0);
-        let v = if a.size > 1 && !a.reversed { self.b.ins().bswap(raw) } else { raw };
-        let join = self.b.create_block();
-        let out = self.b.append_block_param(join, ty);
-        self.b.ins().jump(join, &[v.into()]);
-
-        self.b.switch_to_block(slow);
-        let zero = self.imm(0);
-        self.slow(self.input.helpers.read, ea, a, zero);
-        let f = self.state_flags();
-        let v = self.b.ins().load(ty, f, self.ctx, offset_of!(Ctx, value) as i32);
-        self.b.ins().jump(join, &[v.into()]);
-
-        self.b.switch_to_block(join);
+    pub fn load(&mut self, ea: impl Into<Ea>, a: Access) -> Value {
+        let v = self.load_bytes(ea.into(), a);
         match (a.size, a.sign) {
-            (8, _) => out,
-            (_, true) => self.sext(out),
-            _ => self.zext(out),
+            (8, _) => v,
+            (_, true) => self.sext(v),
+            _ => self.zext(v),
         }
     }
 
-    /// Store the low `size` bytes of `v`.
-    pub fn store(&mut self, ea: Value, a: Access, v: Value) {
-        let ea = self.ea_mask(ea);
-        let (host, slow) = self.lookup(ea, a.size as u32, true);
-        let x = if a.size == 8 { v } else { self.b.ins().ireduce(int_type(a.size), v) };
-        let x = if a.size > 1 && !a.reversed { self.b.ins().bswap(x) } else { x };
-        self.b.ins().store(MemFlagsData::new().with_notrap(), x, host, 0);
+    /// The same, but only as wide as it is in memory.
+    fn load_bytes(&mut self, ea: Ea, a: Access) -> Value {
+        let ty = int_type(a.size);
         let join = self.b.create_block();
-        self.b.ins().jump(join, &[]);
+        let out = self.b.append_block_param(join, ty);
+        let fast = |t: &mut Self, host, at| {
+            let raw = t.b.ins().load(ty, MemFlagsData::new().with_notrap(), host, at);
+            let v = if a.size > 1 && !a.reversed { t.b.ins().bswap(raw) } else { raw };
+            t.b.ins().jump(join, &[v.into()]);
+        };
+        self.if_near(&ea, fast);
+        let at = self.address(&ea);
+        let (host, slow) = self.host(at, a.size, false, ea.near.is_some());
+        fast(self, host, 0);
+
         self.b.switch_to_block(slow);
-        self.slow(self.input.helpers.write, ea, a, v);
+        let zero = self.imm(0);
+        self.slow(self.input.helpers.read, at, a, zero);
+        let f = self.state_flags();
+        let v = self.b.ins().load(ty, f, self.ctx, offset_of!(Ctx, value) as i32);
+        self.b.ins().jump(join, &[v.into()]);
+        self.b.switch_to_block(join);
+        out
+    }
+
+    /// Store the low `size` bytes of `v`.
+    pub fn store(&mut self, ea: impl Into<Ea>, a: Access, v: Value) {
+        let ea = ea.into();
+        let join = self.b.create_block();
+        let fast = |t: &mut Self, host, at| {
+            let ty = int_type(a.size);
+            let x = if t.b.func.dfg.value_type(v) == ty { v } else { t.b.ins().ireduce(ty, v) };
+            let x = if a.size > 1 && !a.reversed { t.b.ins().bswap(x) } else { x };
+            t.b.ins().store(MemFlagsData::new().with_notrap(), x, host, at);
+            t.b.ins().jump(join, &[]);
+        };
+        self.if_near(&ea, fast);
+        let at = self.address(&ea);
+        let (host, slow) = self.host(at, a.size, true, ea.near.is_some());
+        fast(self, host, 0);
+        self.b.switch_to_block(slow);
+        let v = if self.b.func.dfg.value_type(v) == I64 { v } else { self.zext(v) };
+        self.slow(self.input.helpers.write, at, a, v);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
     }
 
     /// 16 bytes in memory order from an aligned address.
     pub fn load_quad(&mut self, ea: Value) -> Value {
-        let ea = self.ea_mask(ea);
-        let (host, slow) = self.lookup(ea, 1, false);
+        let ea = self.address(&ea.into());
+        let (host, slow) = self.host(ea, 1, false, false);
         let v = self.b.ins().load(I8X16, MemFlagsData::new().with_notrap(), host, 0);
         let join = self.b.create_block();
         let out = self.b.append_block_param(join, I8X16);
@@ -846,8 +1068,8 @@ impl Tr<'_, '_> {
     }
 
     pub fn store_quad(&mut self, ea: Value, v: Value) {
-        let ea = self.ea_mask(ea);
-        let (host, slow) = self.lookup(ea, 1, true);
+        let ea = self.address(&ea.into());
+        let (host, slow) = self.host(ea, 1, true, false);
         self.b.ins().store(MemFlagsData::new().with_notrap(), v, host, 0);
         let join = self.b.create_block();
         self.b.ins().jump(join, &[]);
@@ -860,9 +1082,59 @@ impl Tr<'_, '_> {
         self.b.switch_to_block(join);
     }
 
+    /// Store the `n` bytes (1 to 16) of `v` that begin at `from`. They must
+    /// not cross a multiple of 16 in memory.
+    pub fn store_part(&mut self, ea: Value, v: Value, from: Value, n: Value) {
+        let ea = self.address(&ea.into());
+        let state = self.state_flags();
+        self.b.ins().store(state, v, self.ctx, offset_of!(Ctx, value) as i32);
+        let (host, slow) = self.host(ea, 1, true, false);
+        let join = self.b.create_block();
+        let (at, value) = (self.b.ins().iadd(self.ctx, from), offset_of!(Ctx, value) as i32);
+        // Two pieces that may overlap cover every length from the size of
+        // one to that of both.
+        for ty in [I64, I32] {
+            let size = ty.bytes() as i64;
+            let (fits, less) = (self.b.create_block(), self.b.create_block());
+            let c = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, size);
+            self.b.ins().brif(c, fits, &[], less, &[]);
+            self.b.switch_to_block(fits);
+            let last = self.b.ins().iadd_imm_s(n, -size);
+            self.copy(ty, at, value, host, last);
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(less);
+        }
+        let last = self.b.ins().iadd_imm_s(n, -1);
+        self.copy(I8, at, value, host, last);
+        let middle = self.b.ins().ushr_imm_u(n, 1);
+        self.copy(I8, at, value, host, middle);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow);
+        let how = self.b.ins().bor_imm_u(n, PART as i64);
+        self.slow_as(self.input.helpers.write, ea, how, from);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+    }
+
+    /// Copy one `ty` from the start of a buffer, and one from `other` bytes
+    /// into it.
+    fn copy(&mut self, ty: ir::Type, from: Value, disp: i32, to: Value, other: Value) {
+        let (state, f) = (self.state_flags(), MemFlagsData::new().with_notrap());
+        let (from2, to2) = (self.b.ins().iadd(from, other), self.b.ins().iadd(to, other));
+        for (from, to) in [(from, to), (from2, to2)] {
+            let x = self.b.ins().load(ty, state, from, disp);
+            self.b.ins().store(f, x, to, 0);
+        }
+    }
+
     fn slow(&mut self, helper: usize, ea: Value, a: Access, v: Value) {
-        let f = self.imm(helper as i64);
         let how = self.imm(a.size as i64 | (a.reversed as i64) << 8);
+        self.slow_as(helper, ea, how, v);
+    }
+
+    fn slow_as(&mut self, helper: usize, ea: Value, how: Value, v: Value) {
+        let f = self.imm(helper as i64);
         let call = self.b.ins().call_indirect(self.sig_mem, f, &[self.ctx, ea, how, v]);
         let failed = self.b.inst_results(call)[0];
         let (out, on) = (self.b.create_block(), self.b.create_block());
@@ -874,41 +1146,43 @@ impl Tr<'_, '_> {
         self.b.switch_to_block(on);
     }
 
-    fn gpr_load(&mut self, i: Insn, ea: Value, a: Access, update: bool) -> bool {
+    fn gpr_load(&mut self, i: Insn, ea: Ea, a: Access, update: bool) -> bool {
         if update && (i.ra() == 0 || i.ra() == i.rt()) {
             return false;
         }
         let v = self.load(ea, a);
         self.set(i.rt(), v);
         if update {
+            let ea = self.whole(&ea);
             self.set(i.ra(), ea);
         }
         true
     }
 
-    fn gpr_store(&mut self, i: Insn, ea: Value, a: Access, update: bool) -> bool {
+    fn gpr_store(&mut self, i: Insn, ea: Ea, a: Access, update: bool) -> bool {
         if update && i.ra() == 0 {
             return false;
         }
         let v = self.get(i.rt());
         self.store(ea, a, v);
         if update {
+            let ea = self.whole(&ea);
             self.set(i.ra(), ea);
         }
         true
     }
 
     /// `op`: 48 lfs, 50 lfd, 52 stfs, 54 stfd.
-    fn fpr_memory(&mut self, i: Insn, op: u32, ea: Value, update: bool) -> bool {
+    fn fpr_memory(&mut self, i: Insn, op: u32, ea: Ea, update: bool) -> bool {
         if !self.input.mode.fp() || update && i.ra() == 0 {
             return false;
         }
         match op {
             48 => {
-                let v = self.load(ea, plain(4));
-                let w = self.low(v);
+                let w = self.load_bytes(ea, plain(4));
                 let d = self.single_to_double(w);
                 self.set(FPR + i.rt(), d);
+                self.single[i.rt()] = Some(w);
             }
             50 => {
                 let v = self.load(ea, plain(8));
@@ -916,8 +1190,14 @@ impl Tr<'_, '_> {
                 self.set(FPR + i.rt(), d);
             }
             52 => {
-                let d = self.fpr(i.rt());
-                let w = self.double_to_single(d);
+                let w = match self.single[i.rt()] {
+                    Some(s) if self.b.func.dfg.value_type(s) == F32 => self.b.ins().bitcast(I32, MemFlagsData::new(), s),
+                    Some(w) => w,
+                    None => {
+                        let d = self.fpr(i.rt());
+                        self.double_to_single(d)
+                    }
+                };
                 self.store(ea, plain(4), w);
             }
             _ => {
@@ -927,6 +1207,7 @@ impl Tr<'_, '_> {
             }
         }
         if update {
+            let ea = self.whole(&ea);
             self.set(i.ra(), ea);
         }
         true
@@ -990,10 +1271,10 @@ impl Tr<'_, '_> {
     }
 
     /// dcbz: clear the 128-byte line holding `ea`.
-    fn clear_line(&mut self, ea: Value) {
-        let ea = self.ea_mask(ea);
+    fn clear_line(&mut self, ea: Ea) {
+        let ea = self.address(&ea);
         let ea = self.b.ins().band_imm_s(ea, -128);
-        let (host, slow) = self.lookup(ea, 1, true);
+        let (host, slow) = self.host(ea, 1, true, false);
         let zero = self.b.func.dfg.constants.insert(vec![0; 16].into());
         let zero = self.b.ins().vconst(I8X16, zero);
         for k in 0..8 {
@@ -1110,8 +1391,8 @@ impl Tr<'_, '_> {
             31 => return self.op31(i),
             32..=45 => {
                 let update = i.opcd() & 1 != 0;
-                let base = self.base(i);
-                let ea = self.b.ins().iadd_imm_s(base, i.simm());
+                let Some((disp, size, write)) = displacement_form(i) else { return false };
+                let ea = self.displaced(i, disp, size, write);
                 return match i.opcd() & !1 {
                     32 => self.gpr_load(i, ea, plain(4), update),
                     34 => self.gpr_load(i, ea, plain(1), update),
@@ -1123,13 +1404,16 @@ impl Tr<'_, '_> {
                 };
             }
             48..=55 => {
-                let base = self.base(i);
-                let ea = self.b.ins().iadd_imm_s(base, i.simm());
+                if !self.input.mode.fp() {
+                    return false;
+                }
+                let (disp, size, write) = displacement_form(i).unwrap();
+                let ea = self.displaced(i, disp, size, write);
                 return self.fpr_memory(i, i.opcd() & !1, ea, i.opcd() & 1 != 0);
             }
             58 | 62 => {
-                let base = self.base(i);
-                let ea = self.b.ins().iadd_imm_s(base, i.ds());
+                let Some((disp, size, write)) = displacement_form(i) else { return false };
+                let ea = self.displaced(i, disp, size, write);
                 return match (i.opcd(), i.0 & 3) {
                     (58, 0) => self.gpr_load(i, ea, plain(8), false),
                     (58, 1) => self.gpr_load(i, ea, plain(8), true),
@@ -1282,10 +1566,6 @@ impl Tr<'_, '_> {
         if let Some(done) = self.arith(i) {
             return done;
         }
-        let indexed = |t: &mut Self| {
-            let (a, b) = (t.base(i), t.get(rb));
-            t.b.ins().iadd(a, b)
-        };
         let signed = |size| Access { sign: true, ..plain(size) };
         let reversed = |size| Access { reversed: true, ..plain(size) };
         match x {
@@ -1395,7 +1675,7 @@ impl Tr<'_, '_> {
             339 | 371 => return self.mfspr(i),
             467 => return self.mtspr(i),
             21 | 23 | 87 | 279 | 341 | 343 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let a = match x {
                     21 => plain(8),
                     23 => plain(4),
@@ -1407,7 +1687,7 @@ impl Tr<'_, '_> {
                 return self.gpr_load(i, ea, a, false);
             }
             53 | 55 | 119 | 311 | 373 | 375 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let a = match x {
                     53 => plain(8),
                     55 => plain(4),
@@ -1419,7 +1699,7 @@ impl Tr<'_, '_> {
                 return self.gpr_load(i, ea, a, true);
             }
             149 | 151 | 215 | 407 | 181 | 183 | 247 | 439 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let a = plain(match x {
                     149 | 181 => 8,
                     151 | 183 => 4,
@@ -1429,7 +1709,7 @@ impl Tr<'_, '_> {
                 return self.gpr_store(i, ea, a, matches!(x, 181 | 183 | 247 | 439));
             }
             532 | 534 | 790 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let a = reversed(match x {
                     532 => 8,
                     534 => 4,
@@ -1438,7 +1718,7 @@ impl Tr<'_, '_> {
                 return self.gpr_load(i, ea, a, false);
             }
             660 | 662 | 918 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let a = reversed(match x {
                     660 => 8,
                     662 => 4,
@@ -1447,7 +1727,7 @@ impl Tr<'_, '_> {
                 return self.gpr_store(i, ea, a, false);
             }
             535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let op = match x {
                     535 | 567 => 48,
                     599 | 631 => 50,
@@ -1457,7 +1737,7 @@ impl Tr<'_, '_> {
                 return self.fpr_memory(i, op, ea, matches!(x, 567 | 631 | 695 | 759));
             }
             983 if self.input.mode.fp() => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 let d = self.fpr(rt);
                 let v = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
                 self.store(ea, plain(4), v);
@@ -1469,7 +1749,7 @@ impl Tr<'_, '_> {
             }
             54 | 86 | 246 | 278 | 598 | 854 => {}
             1014 => {
-                let ea = indexed(self);
+                let ea = self.indexed(i);
                 self.clear_line(ea);
             }
             _ => return self.op31_vmx(i, x),
@@ -1710,11 +1990,9 @@ impl Tr<'_, '_> {
                 let c = self.three_way(lt, gt);
                 self.set(CR + i.crfd() as usize, c);
                 self.cmp[i.crfd() as usize] = Some(Cmp::Float { a, b });
-                let old = self.get(FPSCR);
-                let old = self.b.ins().band_imm_u(old, !0xF000u32 as i64);
-                let c = self.b.ins().ishl_imm_u(c, 12);
-                let new = self.b.ins().bor(old, c);
-                self.set(FPSCR, new);
+                // This leaves the class bit from before.
+                self.settle();
+                self.pend(Fprf::Compared(c));
             }
             12 => {
                 let b = self.fpr(i.rb());
@@ -1759,7 +2037,9 @@ impl Tr<'_, '_> {
             }
             72 => {
                 let b = self.fpr(i.rb());
+                let single = self.single[i.rb()];
                 self.set(frt, b);
+                self.single[i.rt()] = single;
             }
             264 | 136 => {
                 let b = self.fpr(i.rb());
@@ -1827,19 +2107,22 @@ impl Tr<'_, '_> {
     /// Finish an arithmetic result. Normal numbers and zero are all that is
     /// handled here; they set no exception bits.
     fn fp_result(&mut self, i: Insn, r: Value, single: bool) {
-        let r = if single {
+        // Normal: an exponent that is neither the least nor the most.
+        let (r, s, mag, normal) = if single {
             let s = self.b.ins().fdemote(F32, r);
-            self.b.ins().fpromote(F64, s)
+            let r = self.b.ins().fpromote(F64, s);
+            let bits = self.b.ins().bitcast(I32, MemFlagsData::new(), s);
+            let mag = self.b.ins().ishl_imm_u(bits, 1);
+            let off = self.b.ins().iadd_imm_s(mag, -(1 << 24));
+            (r, Some(s), mag, self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, off, 254 << 24))
         } else {
-            r
+            let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), r);
+            let mag = self.b.ins().ishl_imm_u(bits, 1);
+            let low = self.imm(1 << 53);
+            let off = self.b.ins().isub(mag, low);
+            let span = self.imm(0x7FE << 53);
+            (r, None, mag, self.b.ins().icmp(IntCC::UnsignedLessThan, off, span))
         };
-        let least: i64 = if single { 897 } else { 1 };
-        let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), r);
-        let mag = self.b.ins().ishl_imm_u(bits, 1);
-        let low = self.imm(least << 53);
-        let off = self.b.ins().isub(mag, low);
-        let span = self.imm((0x7FF - least) << 53);
-        let normal = self.b.ins().icmp(IntCC::UnsignedLessThan, off, span);
         let (odd, on) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(odd);
         self.b.ins().brif(normal, on, &[], odd, &[]);
@@ -1851,11 +2134,23 @@ impl Tr<'_, '_> {
         self.bail();
         self.b.switch_to_block(on);
         self.set(FPR + i.rt(), r);
+        self.single[i.rt()] = s;
         self.fp_class(r);
     }
 
     /// Set FPRF for a normal number or zero, clearing FR and FI.
     fn fp_class(&mut self, r: Value) {
+        self.pend(Fprf::Class(r));
+    }
+
+    fn pend(&mut self, f: Fprf) {
+        self.touched |= 1 << FPSCR;
+        self.dirty |= 1 << FPSCR;
+        self.fprf = Some(f);
+    }
+
+    /// FPRF for a normal number or zero.
+    fn class(&mut self, r: Value) -> Value {
         let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), r);
         let sign = self.b.ins().ushr_imm_u(bits, 63);
         let sign = self.low(sign);
@@ -1865,12 +2160,42 @@ impl Tr<'_, '_> {
         let two = self.imm32(2);
         let zero = self.b.ins().bor(zero, two);
         let mag = self.b.ins().ishl_imm_u(bits, 1);
-        let class = self.b.ins().select(mag, normal, zero);
-        let class = self.b.ins().ishl_imm_u(class, 12);
-        let old = self.get(FPSCR);
-        let old = self.b.ins().band_imm_u(old, !0x0007_F000u32 as i64);
-        let new = self.b.ins().bor(old, class);
-        self.set(FPSCR, new);
+        self.b.ins().select(mag, normal, zero)
+    }
+}
+
+/// The displacement and size of a load or store that has them, and whether
+/// it is a store.
+fn displacement_form(i: Insn) -> Option<(i64, i64, bool)> {
+    let (size, write) = match i.opcd() {
+        32 | 33 | 48 | 49 => (4, false),
+        34 | 35 => (1, false),
+        40..=43 => (2, false),
+        50 | 51 => (8, false),
+        36 | 37 | 52 | 53 => (4, true),
+        38 | 39 => (1, true),
+        44 | 45 => (2, true),
+        54 | 55 => (8, true),
+        58 if i.0 & 3 < 2 => (8, false),
+        58 if i.0 & 3 == 2 => (4, false),
+        62 if i.0 & 3 < 2 => (8, true),
+        _ => return None,
+    };
+    Some((if i.opcd() >= 58 { i.ds() } else { i.simm() }, size, write))
+}
+
+/// Whether an instruction could change a general register. Saying so in vain
+/// only costs speed.
+fn may_change(i: Insn, r: usize) -> bool {
+    match i.opcd() {
+        2..=6 | 10 | 11 | 16..=19 | 59 | 63 => false,
+        7 | 8 | 12..=15 => i.rt() == r,
+        20..=30 => i.ra() == r,
+        36..=39 | 44 | 45 | 48..=55 => i.opcd() & 1 != 0 && i.ra() == r,
+        62 => i.0 & 3 == 1 && i.ra() == r,
+        32..=35 | 40..=43 | 58 => i.rt() == r || i.ra() == r && (i.opcd() & 1 != 0 || i.0 & 3 == 1),
+        31 => i.rt() == r || i.ra() == r,
+        _ => true,
     }
 }
 
