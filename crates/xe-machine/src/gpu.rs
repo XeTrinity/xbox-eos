@@ -56,6 +56,7 @@ pub mod reg {
     /// Status word polled during display bring-up (meaning of the other
     /// bits unknown).
     pub const DISPLAY_STATUS: u32 = 0x0A07;
+    pub const RB_SAMPLE_COUNT_ADDR: u32 = 0x2325;
     pub const D1CRTC_6028: u32 = 0x6028 / 4;
     pub const LUT_AUTOFILL: u32 = 0x64A0 / 4;
     /// Video encoder (ANA) indirect access: address, then data. The
@@ -782,7 +783,10 @@ impl Gpu {
                     self.store(((a & !3) + 4 * n as u32) | (a & 3), v, ram);
                 }
             }
-            op::EVENT_WRITE_ZPD => {}
+            op::EVENT_WRITE_ZPD => {
+                let at = self.regs[reg::RB_SAMPLE_COUNT_ADDR as usize] & RAM_MASK & !31;
+                self.renderer.report_passed(at as usize, ram);
+            }
             op::SET_CONSTANT => self.set_constants(at(0), &d[1..], ram),
             op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => {
                 let index = at(0) & 0xFFFF;
@@ -984,6 +988,16 @@ mod tests {
         submit(&mut g, &mut ram, 0, &[0xC000_0000 | 1 << 16 | (op::EVENT_WRITE_EXT as u32) << 8, 0, 0x4001]);
         let half: Vec<u16> = ram[0x4000..0x400C].chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
         assert_eq!(half, [0, 0x400, 0, 0x400, 0, 1]);
+    }
+
+    #[test]
+    fn a_sample_count_replaces_what_the_driver_left() {
+        let mut ram = vec![0xEEu8; 0x10000];
+        let mut g = ring(&mut ram, 6);
+        let set = [0xC000_0000 | 1 << 16 | (op::SET_CONSTANT as u32) << 8, 4 << 16 | 0x325, 0x4020];
+        submit(&mut g, &mut ram, 0, &[&set[..], &[0xC000_0000 | (op::EVENT_WRITE_ZPD as u32) << 8, 0x15]].concat());
+        assert_eq!(ram[0x4020..0x4040], [0; 32], "nothing has been drawn");
+        assert_eq!((ram[0x401F], ram[0x4040]), (0xEE, 0xEE));
     }
 
     #[test]

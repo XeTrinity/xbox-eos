@@ -64,7 +64,21 @@ pub(crate) struct Core {
     batch: u64,
     /// Memory that commands in `main` write.
     resolved: Vec<Range<usize>>,
+    /// There once a game has asked how many samples passed.
+    counter: Option<Counter>,
+    /// What to count from when there is no counter yet.
+    count_from: u32,
 }
+
+/// Counts the samples that pass, one query for each render pass.
+struct Counter {
+    queries: QuerySet,
+    used: u32,
+    counts: Buffer,
+    total: Buffer,
+    tally: (BindGroupLayout, ComputePipeline),
+}
+const QUERIES: u32 = 1024;
 
 type Attachments = ([Option<usize>; 4], Option<usize>);
 
@@ -120,12 +134,43 @@ impl Core {
             pages: Pages::new(MEMORY as usize),
             batch: 1,
             resolved: Vec::new(),
+            counter: None,
+            count_from: 0,
             card,
         }
     }
 
+    fn end_pass(&mut self) {
+        if let Some((_, mut pass)) = self.pass.take()
+            && self.counter.is_some()
+        {
+            pass.end_occlusion_query();
+        }
+    }
+
+    /// Add up what has been counted, and report it at a place in memory.
+    fn tally(&mut self, at: Option<usize>) {
+        self.end_pass();
+        self.room(0);
+        let Some(used) = self.counter.as_mut().map(|c| std::mem::take(&mut c.used)) else { return };
+        let offset = self.uniform(&[used, at.map_or(!0, |at| at as u32 / 4)]);
+        self.main();
+        let c = self.counter.as_ref().unwrap();
+        let (layout, pipeline) = &c.tally;
+        let resources = [c.counts.as_entire_binding(), self.window(), c.total.as_entire_binding(), self.mem.as_entire_binding()];
+        let bind = group(&self.card.device, layout, &resources);
+        let e = self.main.as_mut().unwrap();
+        if used > 0 {
+            e.resolve_query_set(&c.queries, 0..used, &c.counts, 0);
+        }
+        let mut pass = e.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind, &[offset]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
     fn main(&mut self) -> &mut CommandEncoder {
-        self.pass = None;
+        self.end_pass();
         self.main.get_or_insert_with(|| self.card.device.create_command_encoder(&Default::default()))
     }
 
@@ -156,7 +201,7 @@ impl Core {
     }
 
     fn submit(&mut self) {
-        self.pass = None;
+        self.end_pass();
         let (early, main) = (self.early.take(), self.main.take());
         if early.is_none() && main.is_none() {
             return;
@@ -345,6 +390,60 @@ impl Host {
         self.core.read(&buffer, std::slice::from_ref(&whole), |_, b| edram.fill(b));
     }
 
+    /// Samples that have passed the depth and stencil tests.
+    pub fn passed(&mut self) -> u32 {
+        self.core.tally(None);
+        let mut n = self.core.count_from;
+        if let Some(total) = self.core.counter.as_ref().map(|c| c.total.clone()) {
+            self.core.read(&total, &[0..4], |_, b| n = u32::from_le_bytes(b.try_into().unwrap()));
+        }
+        n
+    }
+
+    pub fn count_from(&mut self, passed: u32) {
+        self.core.submit();
+        self.core.count_from = passed;
+        if let Some(c) = &mut self.core.counter {
+            c.used = 0;
+            self.core.card.queue.write_buffer(&c.total, 0, &passed.to_le_bytes());
+        }
+    }
+
+    /// Draws only count once this has been called.
+    pub fn start_counting(&mut self) {
+        let core = &mut self.core;
+        if core.counter.is_none() {
+            core.end_pass();
+            let d = &core.card.device;
+            let c = ShaderStages::COMPUTE;
+            let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[storage_entry(0, c, true), target::uniform_entry(1, c), storage_entry(2, c, false), storage_entry(3, c, false)],
+            });
+            let pipeline = compute(d, &layout, include_str!("tally.wgsl"), "tally");
+            let buffer = |label, size, usage| d.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+            let total = buffer("total", 4, BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST);
+            core.card.queue.write_buffer(&total, 0, &core.count_from.to_le_bytes());
+            core.counter = Some(Counter {
+                queries: d.create_query_set(&QuerySetDescriptor { label: None, ty: QueryType::Occlusion, count: QUERIES }),
+                used: 0,
+                counts: buffer("counts", QUERIES as u64 * 8, BufferUsages::QUERY_RESOLVE | BufferUsages::STORAGE),
+                total,
+                tally: (layout, pipeline),
+            });
+        }
+    }
+
+    /// See [`crate::Graphics::report_passed`].
+    pub fn report_passed(&mut self, at: usize, ram: &[u8]) {
+        let page = at & !(pages::PAGE - 1);
+        let mut f = Frame { core: &mut self.core, ram };
+        f.upload(page, pages::PAGE);
+        f.tally(Some(at & !3));
+        f.pages.resolved(page, pages::PAGE);
+        f.resolved.push(page..page + pages::PAGE);
+    }
+
     /// Replace the content of EDRAM.
     pub fn load_edram(&mut self, edram: &Edram) {
         self.core.submit();
@@ -437,6 +536,9 @@ impl Host {
         for t in (0..32).filter(|t| (used[0] | used[1]) >> t & 1 != 0) {
             self.textures.upload(&mut f, constant(regs, t));
         }
+        if f.counter.as_ref().is_some_and(|c| c.used == QUERIES) {
+            f.tally(None);
+        }
         f.room(prims.len() * 3);
 
         let (mut views, mut samplers, mut ids) = (Vec::new(), Vec::new(), Vec::new());
@@ -518,7 +620,15 @@ impl Host {
         if open != Some(attachments) || f.pass.is_none() {
             let colors = attachments.0.map(|t| t.map(|t| self.targets.view(t)));
             let count = colors.iter().rposition(|t| t.is_some()).map_or(0, |n| n + 1);
-            let pass = target::begin(f.main(), &colors[..count], attachments.1.map(|t| self.targets.view(t))).forget_lifetime();
+            f.main();
+            let core = &mut *f.core;
+            let queries = core.counter.as_ref().map(|c| &c.queries);
+            let depth = attachments.1.map(|t| self.targets.view(t));
+            let mut pass = target::begin(core.main.as_mut().unwrap(), &colors[..count], depth, queries).forget_lifetime();
+            if let Some(c) = &mut core.counter {
+                pass.begin_occlusion_query(c.used);
+                c.used += 1;
+            }
             f.pass = Some((attachments, pass));
         }
         let core = &mut *f.core;

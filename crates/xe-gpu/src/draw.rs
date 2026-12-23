@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
 
@@ -135,6 +136,8 @@ pub struct Renderer {
     pool: rayon::ThreadPool,
     /// Hash of every pixel resolves read since it was last cleared.
     pub hash: u64,
+    /// Samples that passed the depth and stencil tests, ever.
+    pub passed: AtomicU32,
     /// Things games asked for that are not implemented, each once.
     pub notes: Vec<String>,
 }
@@ -152,6 +155,7 @@ impl Default for Renderer {
             surfaces: [0; 6],
             queued: 0,
             epoch: 0,
+            passed: AtomicU32::new(0),
             pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("render threads"),
             hash: 0,
             notes: Vec::new(),
@@ -603,6 +607,7 @@ impl Renderer {
                     }
                 }
             }
+            self.passed.fetch_add(mask.count_ones(), Relaxed);
             for (c, out) in s.colors.iter().zip(&state.out) {
                 let Some(c) = c else { continue };
                 if c.format == 0 {
@@ -1338,4 +1343,4 @@ fn bounds(v: &[Screen; 3], clip: &[i32; 4]) -> Option<[i32; 4]> {
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
-xe_state::state!(Renderer { edram, hash } skip { shaders, images, queue, surfaces, queued, epoch, pool, notes });
+xe_state::state!(Renderer { edram, hash, passed } skip { shaders, images, queue, surfaces, queued, epoch, pool, notes });

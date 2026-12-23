@@ -246,6 +246,44 @@ fn depth_test_keeps_the_nearer_surface() {
     });
 }
 
+/// Samples counted so far, as the chip reports them.
+fn passed(s: &mut Scene) -> u32 {
+    const AT: usize = 0x8_0040;
+    s.write(AT as u32, &[0xEE; 32]);
+    s.r.report_passed(AT, &mut s.ram);
+    s.r.before_read(AT, 32, &mut s.ram);
+    let word = |n: usize| u32::from_le_bytes(s.ram[AT + 4 * n..][..4].try_into().unwrap());
+    word(4).wrapping_add(word(5))
+}
+
+#[test]
+fn samples_that_pass_the_depth_test_are_counted() {
+    both(|new| {
+        for (msaa, samples) in [(0, 1), (2, 4)] {
+            let mut s = new(64, 32);
+            s.regs[0x2000] |= msaa << 16;
+            s.regs[0x2002] = 100;
+            s.regs[0x2104] = 0;
+            let start = passed(&mut s);
+            s.regs[0x2200] = 2 | 7 << 4;
+            s.draw(6, &quad(16.0, 8.0));
+            s.draw(6, &quad(10.0, 1.0));
+            let all = passed(&mut s);
+            assert_eq!(all.wrapping_sub(start), (16 * 8 + 10) * samples, "msaa {msaa} software {}", s.software);
+            s.regs[0x2200] = 2;
+            s.draw(6, &quad(16.0, 8.0));
+            assert_eq!(passed(&mut s), all, "none pass");
+            // Counting goes on when the other renderer takes over.
+            s.r.exact = true;
+            s.regs[0x2200] = 2 | 7 << 4;
+            s.draw(6, &quad(3.0, 1.0));
+            s.r.exact = false;
+            s.draw(6, &quad(2.0, 1.0));
+            assert_eq!(passed(&mut s).wrapping_sub(all), 5 * samples);
+        }
+    });
+}
+
 #[test]
 fn window_offset_moves_scissor_and_vertices() {
     both(|new| {

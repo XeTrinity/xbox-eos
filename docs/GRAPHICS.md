@@ -48,4 +48,15 @@ A draw that blends with both the constant colour and the constant alpha, or
 whose front and back stencil masks or references differ, is drawn in software,
 which is slow.
 
+## Counting samples
+
+Games ask how many samples a draw put on screen. The driver fills a place in
+memory with 0xFFFF_FFED, names it in register 0x2325, and sends packet 0x5B
+before and after the draws. It then waits without end for the first of the
+numbers to change. There are eight, little endian: total, failed depth, passed,
+failed stencil, each for both halves of EDRAM. **Tradeoff:** only the
+number that passed is filled in, all of it in the first half; the others are 0.
+
+The card counts from the first time a game asks, because its queries cost time.
+
 Missing in both: anisotropic filtering, shader memory export, polygon offset.

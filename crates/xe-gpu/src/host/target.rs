@@ -268,7 +268,7 @@ impl Targets {
         }
         let bind = group(&f.card.device, layout, &[f.edram.as_entire_binding(), f.window()]);
         let view = &self.list[me].view;
-        let mut pass = if key.depth() { begin(f.main(), &[], Some(view)) } else { begin(f.main(), &[Some(view)], None) };
+        let mut pass = if key.depth() { begin(f.main(), &[], Some(view), None) } else { begin(f.main(), &[Some(view)], None, None) };
         let (w, h) = key.size();
         let top = (rows.start * 16 >> key.msaa.1).min(h);
         pass.set_scissor_rect(0, top, w, (rows.end * 16 >> key.msaa.1).min(h) - top);
@@ -287,7 +287,12 @@ impl Targets {
 }
 
 /// A render pass that keeps what its targets hold.
-pub fn begin<'a>(e: &'a mut CommandEncoder, colors: &[Option<&TextureView>], depth: Option<&TextureView>) -> RenderPass<'a> {
+pub fn begin<'a>(
+    e: &'a mut CommandEncoder,
+    colors: &[Option<&TextureView>],
+    depth: Option<&TextureView>,
+    occlusion_query_set: Option<&QuerySet>,
+) -> RenderPass<'a> {
     fn keep<T>() -> Operations<T> {
         Operations { load: LoadOp::Load, store: StoreOp::Store }
     }
@@ -297,6 +302,7 @@ pub fn begin<'a>(e: &'a mut CommandEncoder, colors: &[Option<&TextureView>], dep
         label: None,
         color_attachments: &colors,
         depth_stencil_attachment: depth.map(|view| RenderPassDepthStencilAttachment { view, depth_ops: Some(keep()), stencil_ops: Some(keep()) }),
+        occlusion_query_set,
         ..Default::default()
     })
 }

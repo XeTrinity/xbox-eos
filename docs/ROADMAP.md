@@ -8,11 +8,12 @@
 | M3 Kernel | MMU, interrupts, threads, devices | Works, with USB and a wired controller, hard drive, DVD drive, tray, clock and analog audio. Missing: digital audio, network. |
 | M4 GPU | Command processor, shaders, EDRAM, display | Works in software and on the graphics card ([GRAPHICS.md](GRAPHICS.md)). Missing: anisotropic filtering, polygon offset, shader memory export, gamma ramp on scan-out. |
 | M5 Dashboard | It shows and can be used | Done. |
-| M6 Games | Speed, game discs | Packages can be installed on the hard drive, and the console lists them. None with a valid license has been tried. Data discs can be read. The hypervisor accepts the signature of a dumped game disc; to go on it needs `security_value` ([KEYS.md](KEYS.md)). |
+| M6 Games | Speed, game discs | Packages can be installed on the hard drive, and the console lists them. None with a valid license has been tried. Call of Duty 4 runs from a dumped disc into its first mission. Menus and videos keep up with the console, the mission does not. |
 
 ## Next steps
 
-1. Start a game from a disc image, once `security_value` is in `keys.toml`.
+1. Bring the first mission up to full speed (about 1500 draws a frame) and
+   play it through.
 2. Try a game with `--parallel`, and make that the viewer's default if it
    holds up. Only the boot, the dashboard and small test programs have run
    with it so far (`xe-machine/src/parallel.rs`).

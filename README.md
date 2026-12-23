@@ -18,7 +18,9 @@ which can be used with a controller. A hard drive can be formatted and holds
 profiles. PowerPC code is recompiled to host code, and drawing is done on the
 computer's graphics card or in software ([docs/GRAPHICS.md](docs/GRAPHICS.md)).
 
-Sound plays. Games can be installed on the hard drive, but none has run yet.
+Sound plays. Call of Duty 4 starts from a dump of its disc and gets into the
+first mission, at about a quarter of full speed there. No other game has been
+tried.
 
 ## Layout
 
@@ -98,4 +100,4 @@ viewer, drop an `.iso` on the window to change discs, and press E for the
 eject button. Data discs can be read. A game disc needs its security
 sector (2048 bytes) next to the image, as `FILE.security` or `FILE.ss`, an image
 of the whole disc (redumper with an OmniDrive makes both), and `security_value` in
-`keys.toml`. No game has started yet.
+`keys.toml` ([docs/KEYS.md](docs/KEYS.md)).

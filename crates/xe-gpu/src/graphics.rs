@@ -57,6 +57,7 @@ impl Graphics {
         if let Some(h) = self.host.as_mut().filter(|_| self.on_host) {
             h.settle(ram);
             h.save_edram(&self.soft.edram);
+            *self.soft.passed.get_mut() = h.passed();
             self.soft.memory_changed(ram);
             self.on_host = false;
         }
@@ -67,6 +68,7 @@ impl Graphics {
             self.soft.flush(ram);
             h.forget_memory();
             h.load_edram(&self.soft.edram);
+            h.count_from(*self.soft.passed.get_mut());
             self.on_host = true;
         }
     }
@@ -97,6 +99,27 @@ impl Graphics {
             self.enter_software(ram);
             self.soft.draw(regs, code, prim, indices, ram);
         }
+    }
+
+    /// Write how many samples have passed the depth and stencil tests. The
+    /// eight counts are little endian: total, failed depth, passed and failed
+    /// stencil, each for both halves of EDRAM. Only the number that passed is
+    /// known, and goes in the first half.
+    pub fn report_passed(&mut self, at: usize, ram: &mut [u8]) {
+        if at + 32 > ram.len() {
+            return;
+        }
+        if let Some(h) = &mut self.host {
+            h.start_counting();
+            if self.on_host {
+                h.report_passed(at, ram);
+                return;
+            }
+        }
+        self.soft.memory_changed(ram);
+        self.before_write(at, 32, ram);
+        ram[at..at + 32].fill(0);
+        ram[at + 16..at + 20].copy_from_slice(&self.soft.passed.get_mut().to_le_bytes());
     }
 
     /// Memory is about to change, or has changed since the last flush.
@@ -156,6 +179,7 @@ impl Graphics {
         if let Some(h) = self.host.as_mut().filter(|_| self.on_host) {
             h.settle(ram);
             h.save_edram(&self.soft.edram);
+            *self.soft.passed.get_mut() = h.passed();
         } else {
             self.soft.flush(ram);
         }
