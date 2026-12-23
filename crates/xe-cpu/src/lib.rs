@@ -14,6 +14,7 @@ pub mod bus;
 pub mod disasm;
 pub mod insn;
 mod interp;
+pub use interp::d3d;
 pub mod state;
 
 pub use bus::{Bus, BusFault, FlatRam};

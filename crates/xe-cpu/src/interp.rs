@@ -5,7 +5,7 @@ use crate::insn::{Insn, mask64};
 use crate::state::{Event, Thread, Xer, irq, msr, spr};
 use crate::Halt;
 
-mod d3d;
+pub mod d3d;
 mod fpu;
 mod round;
 mod vmx;

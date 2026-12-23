@@ -6,9 +6,9 @@
 
 use super::vmx::{from_words, words};
 
-const ONE: u32 = 0x3F80_0000;
-const THREE: u32 = 0x4040_0000;
-const QNAN: u32 = 0x7FC0_0000;
+pub const ONE: u32 = 0x3F80_0000;
+pub const THREE: u32 = 0x4040_0000;
+pub const QNAN: u32 = 0x7FC0_0000;
 
 pub const COLOR: u32 = 0;
 pub const SHORT2: u32 = 1;

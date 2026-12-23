@@ -9,9 +9,10 @@
 use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F32X4, I8, I8X16, I16X8, I32, I32X4};
+use cranelift_codegen::ir::types::{F32X4, I8, I8X16, I16X8, I32, I32X4, I64, I64X2};
 use cranelift_codegen::ir::{self, InstBuilder, MemFlagsData, Value};
 use xe_cpu::Thread;
+use xe_cpu::d3d;
 use xe_cpu::insn::Insn;
 
 use crate::translate::{CR, Tr};
@@ -66,6 +67,12 @@ impl Tr<'_, '_> {
 
     fn vword(&mut self, w: u32) -> Value {
         let c = self.b.func.dfg.constants.insert(w.to_le_bytes().repeat(4).into());
+        self.b.ins().vconst(I32X4, c)
+    }
+
+    /// Four words, element 0 first.
+    fn vwords(&mut self, w: [u32; 4]) -> Value {
+        let c = self.b.func.dfg.constants.insert(w.iter().rev().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>().into());
         self.b.ins().vconst(I32X4, c)
     }
 
@@ -299,21 +306,314 @@ impl Tr<'_, '_> {
         self.vset(d, r);
     }
 
-    /// Floats to fixed-point words. Saturating sets a sticky bit, so that
-    /// is left to the interpreter.
-    fn vto_int(&mut self, d: usize, b: usize, by: u32) {
+    /// Floats to fixed-point words. Saturating is rare here, so it is left
+    /// to the interpreter.
+    fn vto_int(&mut self, d: usize, b: usize, by: u32, signed: bool) {
         let x = self.vget(b, F32X4);
         let k = self.vword((2f32).powi(by as i32).to_bits());
         let k = self.vcast(F32X4, k);
         let x = self.b.ins().fmul(x, k);
-        let (hi, lo) = (self.vword((2f32).powi(31).to_bits()), self.vword((-(2f32).powi(31)).to_bits()));
+        let (hi, lo) = if signed { ((2f32).powi(31), -(2f32).powi(31)) } else { ((2f32).powi(32), 0.0) };
+        let (hi, lo) = (self.vword(hi.to_bits()), self.vword(lo.to_bits()));
         let (hi, lo) = (self.vcast(F32X4, hi), self.vcast(F32X4, lo));
         let over = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, hi);
         let under = self.b.ins().fcmp(FloatCC::LessThan, x, lo);
         let out = self.b.ins().bor(over, under);
         self.bail_if_any(out);
-        let r = self.b.ins().fcvt_to_sint_sat(I32X4, x);
+        let r = if signed { self.b.ins().fcvt_to_sint_sat(I32X4, x) } else { self.b.ins().fcvt_to_uint_sat(I32X4, x) };
         self.vset(d, r);
+    }
+
+    // ---- integers ------------------------------------------------------
+
+    /// Set the sticky bit if two vectors differ.
+    fn vsat(&mut self, a: Value, b: Value) {
+        let (a, b) = (self.vcast(I32X4, a), self.vcast(I32X4, b));
+        let diff = self.b.ins().bxor(a, b);
+        let any = self.b.ins().vany_true(diff);
+        let (set, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(set);
+        self.b.ins().brif(any, set, &[], on, &[]);
+        self.b.switch_to_block(set);
+        let f = MemFlagsData::trusted().with_alias_region(Some(self.vectors));
+        let at = offset_of!(Thread, vscr) as i32;
+        let old = self.b.ins().load(I32, f, self.thread, at);
+        let new = self.b.ins().bor_imm_u(old, 1);
+        self.b.ins().store(f, new, self.thread, at);
+        self.b.ins().jump(on, &[]);
+        self.b.switch_to_block(on);
+    }
+
+    fn vadd_saturating(&mut self, d: usize, a: usize, b: usize, ty: ir::Type, signed: bool, subtract: bool) {
+        let (x, y) = (self.vget(a, ty), self.vget(b, ty));
+        let r = match (signed, subtract) {
+            (false, false) => self.b.ins().uadd_sat(x, y),
+            (true, false) => self.b.ins().sadd_sat(x, y),
+            (false, true) => self.b.ins().usub_sat(x, y),
+            (true, true) => self.b.ins().ssub_sat(x, y),
+        };
+        let plain = if subtract { self.b.ins().isub(x, y) } else { self.b.ins().iadd(x, y) };
+        self.vset(d, r);
+        self.vsat(r, plain);
+    }
+
+    /// Unsigned words, which the host has no saturating operation for.
+    fn vadd_words(&mut self, d: usize, a: usize, b: usize, subtract: bool) {
+        let (x, y) = (self.vget(a, I32X4), self.vget(b, I32X4));
+        let plain = if subtract { self.b.ins().isub(x, y) } else { self.b.ins().iadd(x, y) };
+        let past = self.b.ins().icmp(IntCC::UnsignedGreaterThan, if subtract { y } else { x }, if subtract { x } else { plain });
+        let r = if subtract { self.b.ins().band_not(plain, past) } else { self.b.ins().bor(plain, past) };
+        self.vset(d, r);
+        self.vsat(r, plain);
+    }
+
+    /// Shift the whole register by the octets or bits its last byte says.
+    fn vshift_all(&mut self, d: usize, a: usize, b: usize, octets: bool, left: bool) {
+        let y = self.vget(b, I8X16);
+        let n = self.b.ins().extractlane(y, 0);
+        let r = if octets {
+            let x = self.vget(a, I8X16);
+            let n = self.b.ins().ushr_imm_u(n, 3);
+            let n = self.b.ins().band_imm_u(n, 15);
+            let (n, k) = (self.b.ins().splat(I8X16, n), self.vbytes(LANES));
+            let from = if left { self.b.ins().isub(k, n) } else { self.b.ins().iadd(k, n) };
+            self.b.ins().swizzle(x, from)
+        } else {
+            let x = self.vget(a, I64X2);
+            let n = self.b.ins().band_imm_u(n, 7);
+            let back = self.b.ins().bxor_imm_u(n, 63);
+            let bytes = self.vcast(I8X16, x);
+            let zero = self.vbytes([0; 16]);
+            // The half that bits come from, in the place they go to.
+            let next = self.pick(bytes, zero, |g| if left { g + 8 } else if g < 8 { 16 } else { g - 8 });
+            let next = self.vcast(I64X2, next);
+            let one = self.b.ins().iconst(I8, 1);
+            let (main, carry) = if left {
+                let c = self.b.ins().ushr(next, one);
+                (self.b.ins().ishl(x, n), self.b.ins().ushr(c, back))
+            } else {
+                let c = self.b.ins().ishl(next, one);
+                (self.b.ins().ushr(x, n), self.b.ins().ishl(c, back))
+            };
+            self.b.ins().bor(main, carry)
+        };
+        self.vset(d, r);
+    }
+
+    /// Elements of `from` bytes to half of that. `clamp` has the least and
+    /// the most they can be, and whether they are signed.
+    fn vpack(&mut self, d: usize, a: usize, b: usize, from: usize, clamp: Option<(i32, i32, bool)>) {
+        let ty = if from == 2 { I16X8 } else { I32X4 };
+        let mut v = [self.vget(a, ty), self.vget(b, ty)];
+        let whole = v;
+        if let Some((lo, hi, signed)) = clamp {
+            let mut all = |n: i32| self.vword(if from == 2 { (n as u32 & 0xFFFF) * 0x1_0001 } else { n as u32 });
+            let (lo, hi) = (all(lo), all(hi));
+            let (lo, hi) = (self.vcast(ty, lo), self.vcast(ty, hi));
+            v = v.map(|x| {
+                if signed {
+                    let x = self.b.ins().smin(x, hi);
+                    self.b.ins().smax(x, lo)
+                } else {
+                    self.b.ins().umin(x, hi)
+                }
+            });
+        }
+        let [x, y] = v.map(|x| self.vcast(I8X16, x));
+        let half = from / 2;
+        let r = self.pick(x, y, |g| g / half * from + half + g % half);
+        self.vset(d, r);
+        if clamp.is_some() {
+            let [p, q] = [0, 1].map(|k| self.b.ins().bxor(whole[k], v[k]));
+            let diff = self.b.ins().bor(p, q);
+            let zero = self.vword(0);
+            self.vsat(diff, zero);
+        }
+    }
+
+    /// The packs, by the bits 6 to 8 the opcode-4 ones have there.
+    fn vpack_kind(&mut self, d: usize, a: usize, b: usize, kind: u32) {
+        let from = if kind & 1 == 0 { 2 } else { 4 };
+        let bits = 4 * from as u32;
+        let most = (1i32 << bits) - 1;
+        let clamp = match kind >> 1 {
+            0 => None,
+            1 => Some((0, most, false)),
+            2 => Some((0, most, true)),
+            _ => Some((-(1 << (bits - 1)), (1 << (bits - 1)) - 1, true)),
+        };
+        self.vpack(d, a, b, from, clamp);
+    }
+
+    fn vunpack(&mut self, d: usize, b: usize, from: usize, high: bool) {
+        let x = self.vget(b, if from == 1 { I8X16 } else { I16X8 });
+        let r = if high { self.b.ins().swiden_high(x) } else { self.b.ins().swiden_low(x) };
+        self.vset(d, r);
+    }
+
+    // ---- Direct3D vertex formats (see xe_cpu::d3d) ---------------------
+
+    /// Half floats in the low halves of words to floats.
+    fn from_halves(&mut self, x: Value) -> Value {
+        let (s, e, m) = (self.vword(0x8000), self.vword(0x7C00), self.vword(0x7FFF));
+        let (sixteen, thirteen) = (self.b.ins().iconst(I32, 16), self.b.ins().iconst(I32, 13));
+        let sign = self.b.ins().band(x, s);
+        let sign = self.b.ins().ishl(sign, sixteen);
+        let exp = self.b.ins().band(x, e);
+        let zero = self.vword(0);
+        let none = self.b.ins().icmp(IntCC::Equal, exp, zero);
+        let v = self.b.ins().band(x, m);
+        let v = self.b.ins().ishl(v, thirteen);
+        let bias = self.vword(112 << 23);
+        let v = self.b.ins().iadd(v, bias);
+        let v = self.b.ins().band_not(v, none);
+        self.b.ins().bor(v, sign)
+    }
+
+    /// Floats to half floats in the low halves of words.
+    fn to_halves(&mut self, x: Value) -> Value {
+        let (sixteen, thirteen) = (self.b.ins().iconst(I32, 16), self.b.ins().iconst(I32, 13));
+        let s = self.vword(0x8000);
+        let sign = self.b.ins().ushr(x, sixteen);
+        let sign = self.b.ins().band(sign, s);
+        let m = self.vword(0x7FFF_FFFF);
+        let a = self.b.ins().band(x, m);
+        let (most, least) = (self.vword(0x47FF_E000), self.vword(113 << 23));
+        let big = self.b.ins().icmp(IntCC::SignedGreaterThan, a, most);
+        let small = self.b.ins().icmp(IntCC::SignedLessThan, a, least);
+        let bias = self.vword(112 << 23);
+        let v = self.b.ins().isub(a, bias);
+        let v = self.b.ins().ushr(v, thirteen);
+        let v = self.b.ins().band_not(v, small);
+        let full = self.vword(0x7FFF);
+        let v = self.b.ins().bitselect(big, full, v);
+        self.b.ins().bor(v, sign)
+    }
+
+    fn vunpack_d3d(&mut self, d: usize, b: usize, kind: u32) -> bool {
+        const ONE: u32 = d3d::ONE;
+        const THREE: u32 = d3d::THREE;
+        let v = self.vget(b, I8X16);
+        let zero = self.vbytes([0; 16]);
+        // Two or four halves at the register's end, sign-extended.
+        let halves = |t: &mut Self, two: bool| {
+            let h = t.vcast(I16X8, v);
+            let w = t.b.ins().swiden_low(h);
+            if !two {
+                return w;
+            }
+            let w = t.vcast(I8X16, w);
+            let w = t.pick(w, zero, |g| g + 8);
+            t.vcast(I32X4, w)
+        };
+        let r = match kind {
+            d3d::COLOR => {
+                let x = self.pick(v, zero, |g| if g % 4 == 3 { [13, 14, 15, 12][g / 4] } else { 16 });
+                let (x, one) = (self.vcast(I32X4, x), self.vword(ONE));
+                self.b.ins().bor(x, one)
+            }
+            d3d::SHORT2 | d3d::SHORT4 => {
+                let two = kind == d3d::SHORT2;
+                let s = halves(self, two);
+                let from = self.vwords(if two { [THREE, THREE, 0, ONE] } else { [THREE; 4] });
+                self.centred(s, from, [-0x8000i32 as u32; 4])
+            }
+            d3d::HALF2 | d3d::HALF4 => {
+                let two = kind == d3d::HALF2;
+                let h = halves(self, two);
+                let f = self.from_halves(h);
+                if two {
+                    let one = self.vwords([0, 0, 0, ONE]);
+                    self.b.ins().bor(f, one)
+                } else {
+                    f
+                }
+            }
+            d3d::PACKED32 | d3d::PACKED64 => {
+                let (n, top) = if kind == d3d::PACKED32 { (10, 2) } else { (20, 4) };
+                let v = self.vcast(I64X2, v);
+                let v = self.b.ins().extractlane(v, 0);
+                let mut s = zero;
+                s = self.vcast(I32X4, s);
+                for k in 0..3 {
+                    let x = self.b.ins().ishl_imm_u(v, 64 - n * (k as i64 + 1));
+                    let x = self.b.ins().sshr_imm_u(x, 64 - n);
+                    let x = self.b.ins().ireduce(I32, x);
+                    s = self.b.ins().insertlane(s, x, 3 - k);
+                }
+                let x = self.b.ins().ushr_imm_u(v, 3 * n);
+                let x = self.b.ins().band_imm_u(x, (1 << top) - 1);
+                let x = self.b.ins().ireduce(I32, x);
+                s = self.b.ins().insertlane(s, x, 0);
+                let from = self.vwords([THREE, THREE, THREE, ONE]);
+                let least = (-1i32 << (n - 1)) as u32;
+                self.centred(s, from, [least, least, least, u32::MAX])
+            }
+            _ => return false,
+        };
+        self.vset(d, r);
+        true
+    }
+
+    /// `from` + `s`, or a NaN where `s` is `least`.
+    fn centred(&mut self, s: Value, from: Value, least: [u32; 4]) -> Value {
+        let r = self.b.ins().iadd(s, from);
+        let least = self.vwords(least);
+        let odd = self.b.ins().icmp(IntCC::Equal, s, least);
+        let nan = self.vword(d3d::QNAN);
+        self.b.ins().bitselect(odd, nan, r)
+    }
+
+    fn vpack_d3d(&mut self, w: u32, d: usize, b: usize) -> bool {
+        let (kind, size, shift) = (w >> 18 & 7, w >> 16 & 3, (w >> 6 & 3) as u8);
+        // Bits for each element, element 0 first, and where they go.
+        let (bits, at): ([u32; 4], [i64; 4]) = match kind {
+            d3d::COLOR => ([8; 4], [16, 8, 0, 24]),
+            d3d::SHORT2 | d3d::HALF2 => ([16, 16, 0, 0], [16, 0, 0, 0]),
+            d3d::PACKED32 => ([10, 10, 10, 2], [0, 10, 20, 30]),
+            d3d::SHORT4 | d3d::HALF4 => ([16; 4], [48, 32, 16, 0]),
+            d3d::PACKED64 => ([20, 20, 20, 4], [0, 20, 40, 60]),
+            _ => return false,
+        };
+        if size == 0 {
+            return false;
+        }
+        let v = self.vget(b, I32X4);
+        let v = if matches!(kind, d3d::HALF2 | d3d::HALF4) {
+            self.to_halves(v)
+        } else {
+            let unsigned = |k: usize| kind == d3d::COLOR || k == 3 && matches!(kind, d3d::PACKED32 | d3d::PACKED64);
+            let most = |k: usize| if bits[k] == 0 { 0 } else if unsigned(k) { (1 << bits[k]) - 1 } else { (1 << (bits[k] - 1)) - 1 };
+            let hi = self.vwords(std::array::from_fn(|k| d3d::THREE + most(k)));
+            let lo = self.vwords(std::array::from_fn(|k| if unsigned(k) { d3d::THREE } else { d3d::THREE - most(k) }));
+            let [f, l, h] = [v, lo, hi].map(|x| self.vcast(F32X4, x));
+            let fits = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, f, l);
+            let over = self.b.ins().fcmp(FloatCC::GreaterThan, f, h);
+            let x = self.b.ins().bitselect(fits, v, lo);
+            self.b.ins().bitselect(over, hi, x)
+        };
+        let mut all = self.imm(0);
+        for k in (0..4).filter(|&k| bits[k] != 0) {
+            let x = self.b.ins().extractlane(v, 3 - k as u8);
+            let x = self.b.ins().uextend(I64, x);
+            let x = self.b.ins().band_imm_u(x, (1 << bits[k]) - 1);
+            let x = self.b.ins().ishl_imm_u(x, at[k]);
+            all = self.b.ins().bor(all, x);
+        }
+        let lo = self.b.ins().ireduce(I32, all);
+        let hi = self.b.ins().ushr_imm_u(all, 32);
+        let hi = self.b.ins().ireduce(I32, hi);
+        let old = self.vget(d, I32X4);
+        let r = match (size, shift) {
+            (1, _) | (2, 3) => self.b.ins().insertlane(old, lo, shift),
+            (3, 3) => self.b.ins().insertlane(old, hi, 0u8),
+            _ => {
+                let x = self.b.ins().insertlane(old, lo, shift);
+                self.b.ins().insertlane(x, hi, shift + 1)
+            }
+        };
+        self.vset(d, r);
+        true
     }
 
     fn vfcmp(&mut self, d: usize, a: usize, b: usize, cc: FloatCC, rc: bool) {
@@ -548,7 +848,25 @@ impl Tr<'_, '_> {
             714 => self.vround(d, b, 0),
             778 => self.vfrom_int(d, b, a as u32, false),
             842 => self.vfrom_int(d, b, a as u32, true),
-            970 => self.vto_int(d, b, a as u32),
+            970 => self.vto_int(d, b, a as u32, true),
+            906 => self.vto_int(d, b, a as u32, false),
+            512 | 576 => self.vadd_saturating(d, a, b, ty, false, false),
+            768 | 832 => self.vadd_saturating(d, a, b, ty, true, false),
+            1536 | 1600 => self.vadd_saturating(d, a, b, ty, false, true),
+            1792 | 1856 => self.vadd_saturating(d, a, b, ty, true, true),
+            640 => self.vadd_words(d, a, b, false),
+            1664 => self.vadd_words(d, a, b, true),
+            1026 | 1090 => {
+                let (x, y) = (self.vget(a, ty), self.vget(b, ty));
+                let r = self.b.ins().avg_round(x, y);
+                self.vset(d, r);
+            }
+            452 => self.vshift_all(d, a, b, false, true),
+            708 => self.vshift_all(d, a, b, false, false),
+            1036 => self.vshift_all(d, a, b, true, true),
+            1100 => self.vshift_all(d, a, b, true, false),
+            14 | 78 | 142 | 206 | 270 | 334 | 398 | 462 => self.vpack_kind(d, a, b, xo >> 6),
+            526 | 590 | 654 | 718 => self.vunpack(d, b, 1 + (xo >> 6 & 1) as usize, xo & 128 == 0),
             _ => return false,
         }
         true
@@ -587,6 +905,16 @@ impl Tr<'_, '_> {
             0x2D0 => self.vlogic(d, a, b, Logic::Or),
             0x310 => self.vlogic(d, a, b, Logic::Xor),
             0x350 => self.vsel(d, a, b, d),
+            0x390 => self.vshift_all(d, a, b, true, true),
+            0x3D0 => self.vshift_all(d, a, b, true, false),
+            0x200 => self.vpack_kind(d, a, b, 6),
+            0x240 => self.vpack_kind(d, a, b, 4),
+            0x280 => self.vpack_kind(d, a, b, 7),
+            0x2C0 => self.vpack_kind(d, a, b, 5),
+            0x300 => self.vpack_kind(d, a, b, 0),
+            0x340 => self.vpack_kind(d, a, b, 2),
+            0x380 => self.vpack_kind(d, a, b, 1),
+            0x3C0 => self.vpack_kind(d, a, b, 3),
             _ => return false,
         }
         true
@@ -597,7 +925,9 @@ impl Tr<'_, '_> {
         let imm = w >> 16 & 31;
         if w & 0x230 == 0x230 {
             match w & 0x7F0 {
-                0x230 => self.vto_int(d, b, imm),
+                0x230 => self.vto_int(d, b, imm, true),
+                0x270 => self.vto_int(d, b, imm, false),
+                0x7F0 => return self.vunpack_d3d(d, b, imm >> 2),
                 0x2B0 => self.vfrom_int(d, b, imm, true),
                 0x2F0 => self.vfrom_int(d, b, imm, false),
                 0x330 | 0x370 | 0x3B0 | 0x3F0 => self.vround(d, b, w >> 6 & 3),
@@ -635,7 +965,7 @@ impl Tr<'_, '_> {
                 let r = self.pick(old, v, |g| if imm & (8 >> (g / 4)) != 0 { 16 + (g + 4 * z) % 16 } else { g });
                 self.vset(d, r);
             } else {
-                return false;
+                return w & 0x730 == 0x610 && self.vpack_d3d(w, d, b);
             }
             return true;
         }
@@ -647,6 +977,7 @@ impl Tr<'_, '_> {
             0x200 | 0x240 => self.vicmp(d, a, b, I32X4, IntCC::Equal, rc),
             0x280 => self.vminmax(d, a, b, true),
             0x2C0 => self.vminmax(d, a, b, false),
+            0x380 | 0x3C0 => self.vunpack(d, b, if w & 0x420 == 0x420 { 2 } else { 1 }, w & 0x40 == 0),
             0x300 | 0x340 => {
                 let r = self.merge(a, b, 4, w & 0x40 == 0);
                 self.vset(d, r);
