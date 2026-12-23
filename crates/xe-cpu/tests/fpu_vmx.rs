@@ -282,3 +282,35 @@ fn vmx128_word_shifts_reach_every_register() {
         assert_eq!(t.vr[6], vwords([0x8000_0010, 0x0800_0001, 0x0800_0001, 1]), "vsrw128 v{a}");
     }
 }
+
+#[test]
+fn directed_rounding_modes() {
+    let third = f(1.0 / 3.0);
+    let single = |v: f32| f(v as f64);
+    let step = |v: f32, up: i32| single(f32::from_bits(v.to_bits().wrapping_add_signed(up)));
+    // Nearest, toward zero, up, down.
+    let want = [
+        [third, f(-1.0 / 3.0), single(0.1), f(1.0), f(f64::INFINITY), 0],
+        [third, f(-1.0 / 3.0), step(0.1, -1), f(1.0), f(f64::MAX), 0],
+        [third + 1, f(-1.0 / 3.0), single(0.1), f(1.0) + 1, f(f64::INFINITY), 1],
+        [third, f(-1.0 / 3.0) + 1, step(0.1, -1), f(1.0), f(f64::MAX), 0],
+    ];
+    for (mode, want) in want.into_iter().enumerate() {
+        let mut t = thread();
+        t.fpscr = mode as u32;
+        for (r, v) in [(1, 1.0), (2, 3.0), (3, -1.0), (4, 0.1), (5, 1e-30), (6, 1e300), (7, 5e-324)] {
+            t.fpr[r] = f(v);
+        }
+        run(&mut t, &[
+            a_form(63, 10, 1, 2, 0, 18), // fdiv 1/3
+            a_form(63, 11, 3, 2, 0, 18), // fdiv -1/3
+            x_form(63, 12, 0, 4, 12),    // frsp 0.1
+            a_form(63, 13, 5, 1, 5, 29), // fmadd 1e-30 * 1e-30 + 1
+            a_form(63, 14, 6, 0, 6, 25), // fmul 1e600
+            a_form(63, 15, 7, 0, 5, 25), // fmul far below the smallest number
+        ]);
+        assert_eq!(t.fpr[10..16], want, "mode {mode}");
+        assert_eq!(t.fpscr >> 28 & 1, 1, "overflow, mode {mode}");
+        assert_eq!(t.fpscr & 3, mode as u32);
+    }
+}

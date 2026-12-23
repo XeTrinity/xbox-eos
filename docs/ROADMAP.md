@@ -3,7 +3,7 @@
 | Milestone | Goal | State |
 |---|---|---|
 | M0 NAND tool | Parse, verify and decrypt a real dump | Done for Corona 16MB, except CF/CG in the tool (CD decrypts them in the emulator). |
-| M1 CPU | PowerPC, FPU, VMX/VMX128 | Interpreter and recompiler with identical results. Missing: FPU rounding modes other than nearest. |
+| M1 CPU | PowerPC, FPU, VMX/VMX128 | Interpreter and recompiler with identical results. Missing: exact inexact flags (XX, FR, FI) and floating-point traps. |
 | M2 Boot harness | Run the console's own bootloaders from reset | Done: CB_A, CB_B, CD, hypervisor. |
 | M3 Kernel | MMU, interrupts, threads, devices | Works, with USB and a wired controller, hard drive, DVD drive, tray and clock. Missing: audio, network. |
 | M4 GPU | Command processor, shaders, EDRAM, display | Works in software. Missing: anisotropic filtering, shader memory export, gamma ramp on scan-out. |

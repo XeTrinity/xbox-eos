@@ -166,6 +166,8 @@ fn insn(g: &mut Rng, at: usize) -> u32 {
         _ => match g.below(5) {
             0 => form(63, (g.below(8) as u32) << 2, any(g), any(g), g.pick(&[0, 32]) << 1),
             1 => (g.pick(&[48, 50, 52, 54])) << 26 | any(g) << 21 | base(g) << 16 | g.below(0x200) as u32,
+            // mtfsfi to the field with the rounding mode.
+            2 if g.below(3) == 0 => form(63, 7 << 2, 0, (g.below(4) as u32) << 1, 134 << 1),
             2 => g.pick(&[2, 3]) << 26 | g.pick(&[1, 2, 4, 8, 16]) << 21 | any(g) << 16 | g.below(0x1_0000) as u32,
             _ => form(63, any(g), any(g), any(g), g.pick(&[12, 14, 15, 814, 815, 846, 40, 72, 136, 264, 583]) << 1),
         },
@@ -244,6 +246,7 @@ fn setup(seed: u64) -> (Thread, FlatRam) {
     t.xer.ca = g.below(2) != 0;
     t.xer.so = g.below(8) == 0;
     t.ctr = g.below(5);
+    t.fpscr = g.below(4) as u32 & g.below(4) as u32;
     t.lr = CODE + 4 * g.below(LEN as u64);
     t.msr |= msr::FP | msr::VMX;
     t.vscr = if g.below(16) == 0 { 0 } else { 0x1_0000 };

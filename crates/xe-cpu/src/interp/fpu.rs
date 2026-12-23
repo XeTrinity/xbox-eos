@@ -1,12 +1,12 @@
 //! Scalar floating point: primary opcodes 59 (single) and 63 (double).
 //!
-//! Arithmetic runs on the host's IEEE doubles with round-to-nearest. The
-//! FPSCR keeps its sticky exception bits, the result class (FPRF) and the
-//! summary bits. Tradeoffs: the rounding-mode field is honoured only by
-//! the float-to-integer conversions, and inexact results do not set
-//! XX/FR/FI. Enabled-exception traps are not raised: the kernel runs
-//! with them masked.
+//! Arithmetic runs on the host's IEEE doubles. The FPSCR keeps its sticky
+//! exception bits, the result class (FPRF) and the summary bits. Tradeoffs:
+//! inexact results do not set XX/FR/FI, single-precision fused operations
+//! round to double first, and enabled-exception traps are not raised: the
+//! kernel runs with them masked.
 
+use super::round::{Op, Rounded};
 use super::{R, program, srr1};
 use crate::insn::Insn;
 use crate::state::Thread;
@@ -79,13 +79,9 @@ fn class(d: u64) -> u32 {
     }
 }
 
-/// Round a double to single precision and widen it back.
-fn round_single(d: u64) -> u64 {
-    if is_nan(d) {
-        // Keep the payload's top bits, as a single-precision NaN would.
-        return d & 0xFFFF_FFFF_E000_0000;
-    }
-    ((f64::from_bits(d) as f32) as f64).to_bits()
+/// A NaN as a single holds it: only the payload's top bits stay.
+fn single_nan(d: u64) -> u64 {
+    d & 0xFFFF_FFFF_E000_0000
 }
 
 impl Thread {
@@ -139,18 +135,19 @@ impl Thread {
     /// Finish an arithmetic result: single rounding, FPRF, overflow and
     /// underflow flags. `finite`: every operand was finite and no divisor
     /// was zero, so an infinite result means overflow.
-    fn fp_result(&mut self, i: Insn, frt: usize, r: f64, single: bool, finite: bool) {
-        let mut d = r.to_bits();
-        if is_nan(d) {
+    fn fp_result(&mut self, i: Insn, frt: usize, r: Rounded, single: bool, finite: bool) {
+        let Rounded { value: mut f, mut overflow } = r;
+        if f.is_nan() {
             // A NaN made here (not propagated) is the default quiet NaN;
             // hosts disagree on its sign.
-            d = QNAN;
+            f = f64::from_bits(QNAN);
+        } else if single {
+            let r = self.fp_op(Op::ToSingle(f));
+            f = r.value;
+            overflow |= r.overflow;
         }
-        if single {
-            d = round_single(d);
-        }
-        let f = f64::from_bits(d);
-        if f.is_infinite() && finite {
+        let d = f.to_bits();
+        if (f.is_infinite() || overflow) && finite {
             self.fp_raise(fpscr::OX | fpscr::XX);
         }
         if f != 0.0 && f.is_finite() && f.abs() < if single { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE } {
@@ -161,9 +158,14 @@ impl Thread {
         self.fp_record(i);
     }
 
+    /// Do one operation in the FPSCR's rounding mode.
+    fn fp_op(&self, op: Op) -> Rounded {
+        op.round(self.fpscr & fpscr::RN)
+    }
+
     /// Store a propagated or default NaN result.
     fn fp_nan(&mut self, i: Insn, frt: usize, d: u64, single: bool) {
-        let d = if single { round_single(d) } else { d };
+        let d = if single { single_nan(d) } else { d };
         self.fpr[frt] = d;
         self.set_fprf(d);
         self.fp_record(i);
@@ -212,7 +214,7 @@ impl Thread {
                 if let Some(n) = self.nan_result(&[b]) {
                     self.fp_nan(i, frt, n, true);
                 } else {
-                    self.fp_result(i, frt, f64::from_bits(b), true, !is_inf(b));
+                    self.fp_result(i, frt, Rounded { value: f64::from_bits(b), overflow: false }, true, !is_inf(b));
                 }
             }
             14 | 15 | 814 | 815 => {
@@ -249,7 +251,7 @@ impl Thread {
             }
             846 => {
                 // fcfid
-                let r = (b as i64) as f64;
+                let r = self.fp_op(Op::FromInt(b as i64));
                 self.fp_result(i, frt, r, false, true);
             }
             40 => {
@@ -349,7 +351,7 @@ impl Thread {
                 } else if is_zero(b) {
                     self.fp_raise(fpscr::ZX);
                 }
-                self.fp_result(i, frt, x / y, single, x.is_finite() && !is_zero(b));
+                self.fp_result(i, frt, self.fp_op(Op::Div(x, y)), single, x.is_finite() && !is_zero(b));
             }
             20 | 21 => {
                 // fsub, fadd
@@ -363,7 +365,7 @@ impl Thread {
                 if x.is_infinite() && y.is_infinite() && x.signum() != y.signum() {
                     self.fp_raise(fpscr::VXISI);
                 }
-                self.fp_result(i, frt, x + y, single, x.is_finite() && y.is_finite());
+                self.fp_result(i, frt, self.fp_op(Op::Add(x, y)), single, x.is_finite() && y.is_finite());
             }
             22 => {
                 // fsqrt
@@ -376,7 +378,7 @@ impl Thread {
                 if y < 0.0 {
                     self.fp_raise(fpscr::VXSQRT);
                 }
-                self.fp_result(i, frt, y.sqrt(), single, false);
+                self.fp_result(i, frt, self.fp_op(Op::Sqrt(y)), single, false);
             }
             23 => {
                 // fsel: no exceptions, no FPRF.
@@ -394,7 +396,7 @@ impl Thread {
                 if is_zero(b) {
                     self.fp_raise(fpscr::ZX);
                 }
-                self.fp_result(i, frt, 1.0 / y, single, !is_zero(b));
+                self.fp_result(i, frt, self.fp_op(Op::Div(1.0, y)), single, !is_zero(b));
             }
             25 => {
                 // fmul: frA * frC
@@ -407,7 +409,7 @@ impl Thread {
                 if (is_inf(a) && is_zero(c)) || (is_zero(a) && is_inf(c)) {
                     self.fp_raise(fpscr::VXIMZ);
                 }
-                self.fp_result(i, frt, x * z, single, x.is_finite() && z.is_finite());
+                self.fp_result(i, frt, self.fp_op(Op::Mul(x, z)), single, x.is_finite() && z.is_finite());
             }
             26 => {
                 // frsqrte
@@ -422,7 +424,7 @@ impl Thread {
                 } else if is_zero(b) {
                     self.fp_raise(fpscr::ZX);
                 }
-                self.fp_result(i, frt, 1.0 / y.sqrt(), single, false);
+                self.fp_result(i, frt, Rounded { value: 1.0 / y.sqrt(), overflow: false }, single, false);
             }
             28..=31 => {
                 // fmsub, fmadd, fnmsub, fnmadd: frA * frC +/- frB
@@ -443,13 +445,14 @@ impl Thread {
                         self.fp_raise(fpscr::VXISI);
                     }
                 }
-                let mut r = x.mul_add(z, addend);
+                let mut r = self.fp_op(Op::MulAdd(x, z, addend));
                 if single {
                     // Round to single before negating, as the hardware does.
-                    r = f64::from_bits(round_single(r.to_bits()));
+                    let s = self.fp_op(Op::ToSingle(r.value));
+                    r = Rounded { value: s.value, overflow: r.overflow || s.overflow };
                 }
-                if neg && !r.is_nan() {
-                    r = -r;
+                if neg {
+                    r.value = -r.value;
                 }
                 self.fp_result(i, frt, r, single, x.is_finite() && y.is_finite() && z.is_finite());
             }
