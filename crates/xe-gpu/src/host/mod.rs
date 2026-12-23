@@ -36,7 +36,7 @@ use std::time::Instant;
 use rustc_hash::FxHashMap;
 use wgpu::*;
 
-pub use device::{Card, Timings, descriptor, rank, suits};
+pub use device::{BACKENDS, Card, Timings, descriptor, rank, suits};
 pub use pages::{Claims, Held, Pages, Slots};
 
 use back::{Back, Batch, Count, Slot, What, Work};
