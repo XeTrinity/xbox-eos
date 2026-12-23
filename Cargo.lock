@@ -4592,7 +4592,9 @@ dependencies = [
 name = "xe-gpu"
 version = "0.1.0"
 dependencies = [
+ "pollster",
  "rayon",
+ "wgpu",
  "xe-state",
 ]
 
@@ -4639,8 +4641,10 @@ dependencies = [
  "eframe",
  "gilrs",
  "image",
+ "wgpu",
  "xe-boot",
  "xe-cpu",
+ "xe-gpu",
  "xe-machine",
 ]
 
@@ -4652,6 +4656,7 @@ dependencies = [
  "xe-boot",
  "xe-cpu",
  "xe-crypto",
+ "xe-gpu",
  "xe-machine",
  "xe-nand",
 ]

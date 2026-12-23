@@ -90,4 +90,17 @@ impl Edram {
     }
 }
 
+impl Edram {
+    /// Replace everything with the bytes of little-endian words.
+    pub fn fill(&self, bytes: &[u8]) {
+        for (w, b) in self.words.iter().zip(bytes.as_chunks().0) {
+            w.store(u32::from_le_bytes(*b), Relaxed);
+        }
+    }
+
+    pub fn copy(&self) -> Vec<u32> {
+        self.words.iter().map(|w| w.load(Relaxed)).collect()
+    }
+}
+
 xe_state::state!(Edram { words });

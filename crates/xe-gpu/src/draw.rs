@@ -12,7 +12,7 @@ use crate::format::{self, Endian, target};
 use crate::simd::{self, F};
 use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, V, export};
 
-mod reg {
+pub(crate) mod reg {
     pub const SCREEN_SCISSOR_TL: usize = 0x200E;
     pub const SCREEN_SCISSOR_BR: usize = 0x200F;
     pub const SURFACE_INFO: usize = 0x2000;
@@ -42,6 +42,7 @@ mod reg {
     pub const POINT_SIZE: usize = 0x2280;
     pub const LINE_CNTL: usize = 0x2282;
     pub const VTX_CNTL: usize = 0x2302;
+    pub const USER_CLIP: usize = 0x2388;
     pub const COPY_CONTROL: usize = 0x2318;
     pub const COPY_DEST_BASE: usize = 0x2319;
     pub const COPY_DEST_PITCH: usize = 0x231A;
@@ -54,11 +55,11 @@ mod reg {
     pub const SHADER_END: usize = 0x4928;
 }
 
-fn bits(v: u32, at: u32, n: u32) -> u32 {
+pub(crate) fn bits(v: u32, at: u32, n: u32) -> u32 {
     (v >> at) & ((1 << n) - 1)
 }
 
-fn sbits(v: u32, at: u32, n: u32) -> i32 {
+pub(crate) fn sbits(v: u32, at: u32, n: u32) -> i32 {
     ((v << (32 - at - n)) as i32) >> (32 - n)
 }
 
@@ -72,7 +73,7 @@ pub enum Indices {
 const INTERPS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
-struct Vertex {
+pub(crate) struct Vertex {
     /// Clip space, or window space with 1 in w when there is no transform.
     pos: [f32; 4],
     v: [[f32; 4]; INTERPS],
@@ -103,8 +104,8 @@ struct Screen {
 struct Triangle {
     v: [Screen; 3],
     back: bool,
-    /// Position inside a point sprite rather than interpolated values.
-    sprite: bool,
+    /// The first or second half of a point sprite, or 0.
+    sprite: u8,
 }
 
 /// A texture kept from one draw to the next.
@@ -553,9 +554,13 @@ impl Renderer {
             if let Some(n) = s.param_gen {
                 // Position with the facing and point flags in the signs.
                 let place = |v: &[i32; LANES], minus: bool| v.map(|v| if minus { -(v as f32) } else { v as f32 });
-                let st = if t.sprite { [w[1] + w[2], w[2]] } else { [F::splat(0.0); 2] };
+                let st = match t.sprite {
+                    0 => [F::splat(0.0); 2],
+                    1 => [w[1] + w[2], w[2]],
+                    _ => [w[1], w[1] + w[2]],
+                };
                 state.r[n][0] = place(&batch.x, t.back);
-                state.r[n][1] = place(&batch.y, t.sprite);
+                state.r[n][1] = place(&batch.y, t.sprite != 0);
                 st[0].store(&mut state.r[n][2]);
                 st[1].store(&mut state.r[n][3]);
             }
@@ -790,82 +795,36 @@ impl Renderer {
 
     /// Copy a rectangle of embedded DRAM to memory and/or clear it.
     fn resolve(&mut self, regs: &[u32], window: &Window, verts: &HashMap<u32, Vertex>, ram: &mut [u8]) {
-        let points: Vec<Screen> = (0..3).filter_map(|n| verts.get(&n)).map(|v| window.place(v)).collect();
-        if points.len() < 3 {
+        let Some(Resolve { area: [x0, y0, x1, y1], msaa, command, picks, color, depth, float, format, dest, scale, swap, clear_color, clear_depth }) =
+            Resolve::new(regs, window, verts)
+        else {
             return;
-        }
-        let span = |f: fn(&Screen) -> f64| {
-            let v = points.iter().map(f);
-            let lo = v.clone().fold(f64::MAX, f64::min);
-            let hi = v.fold(f64::MIN, f64::max);
-            (lo.ceil() as i32, hi.ceil() as i32)
-        };
-        let ((x0, x1), (y0, y1)) = (span(|p| p.x), span(|p| p.y));
-        let c = scissor(regs);
-        let (x0, x1) = (x0.max(c[0]), x1.min(c[2]));
-        let (y0, y1) = (y0.max(c[1]), y1.min(c[3]));
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let msaa = msaa(regs);
-        let control = regs[reg::COPY_CONTROL];
-        let source = control & 7;
-        let info = regs[reg::COPY_DEST_INFO];
-        let command = bits(control, 20, 2);
-        let depth = Surface::new(regs[reg::DEPTH_INFO] & 0xFFF, pitch(regs) << msaa.0, 1, true);
-        let float = regs[reg::DEPTH_INFO] >> 16 & 1 != 0;
-        let color = (source < 4).then(|| {
-            let ci = regs[reg::COLOR_INFO[source as usize]];
-            let f = bits(ci, 16, 4);
-            (Surface::new(ci & 0xFFF, pitch(regs) << msaa.0, target::words(f), false), f, sbits(ci, 20, 6))
-        });
-        let format = bits(info, 7, 6) as u8;
-        let endian = Endian::new(info & 7);
-        let dest = Dest {
-            base: regs[reg::COPY_DEST_BASE],
-            pitch: regs[reg::COPY_DEST_PITCH] & 0x3FFF,
-            height: bits(regs[reg::COPY_DEST_PITCH], 16, 14),
-            volume: info & 8 != 0,
-            slice: bits(info, 4, 3),
-            endian,
         };
         if command == 2 {
             self.note("resolve with constant one".into());
         }
-        let (clear_color, clear_depth) = (control >> 8 & 1 != 0, control >> 9 & 1 != 0);
         // A null copy reads the pixels without storing them; one that
         // clears is only there for the clear.
         if command < 2 || command == 3 && !clear_color && !clear_depth {
-            // Average of the samples the copy selects.
-            let select = bits(control, 4, 3);
-            let picks: &[u32] = match select {
-                0..=3 => &[[0], [1], [2], [3]][select as usize],
-                4 => &[0, 1],
-                5 => &[2, 3],
-                _ => &[0, 1, 2, 3],
-            };
             let samples = 1u32 << (msaa.0 + msaa.1);
             let place = |x: i32, y: i32, n: u32| {
                 let n = n % samples;
                 (((x as u32) << msaa.0) + (n & ((1 << msaa.0) - 1)), ((y as u32) << msaa.1) + (n >> msaa.0))
             };
-            let scale = (sbits(info, 16, 6) as f32).exp2();
-            let swap = info >> 24 & 1 != 0;
             let unknown = std::sync::atomic::AtomicBool::new(false);
             let memory = Memory(ram.as_mut_ptr(), ram.len());
             let row = |y: i32| -> u64 {
                 let mut hash = y as u64;
                 for x in x0..x1 {
-                    let (value, size) = if let Some((surface, f, bias)) = color {
+                    let (value, size) = if let Some((surface, f)) = color {
                         let mut v = [0f32; 4];
-                        for &n in picks {
+                        for n in picks.clone() {
                             let (sx, sy) = place(x, y, n);
                             let s = target::load(f, self.edram.load(&surface, sx, sy));
                             for c in 0..4 {
                                 v[c] += s[c] / picks.len() as f32;
                             }
                         }
-                        let scale = scale * (-bias as f32).exp2();
                         // The gamma format is copied still encoded.
                         let mut v = if f == 1 { [format::to_gamma(v[0]), format::to_gamma(v[1]), format::to_gamma(v[2]), v[3]] } else { v };
                         v = v.map(|c| c * scale);
@@ -880,7 +839,7 @@ impl Renderer {
                             }
                         }
                     } else {
-                        let (sx, sy) = place(x, y, picks[0]);
+                        let (sx, sy) = place(x, y, picks.start);
                         let raw = self.edram.load(&depth, sx, sy) as u32;
                         if format == 36 {
                             let z = if float { format::half::from_20e4(raw >> 8) } else { (raw >> 8) as f32 / 0xFF_FFFF as f32 };
@@ -915,7 +874,7 @@ impl Renderer {
                 }
             }
         };
-        if let (true, Some((s, _, _))) = (clear_color, &color) {
+        if let (true, Some((s, _))) = (clear_color, &color) {
             let hi = regs[reg::COLOR_CLEAR] as u64;
             fill(s, if s.words == 2 { hi << 32 | regs[reg::COLOR_CLEAR_LO] as u64 } else { hi });
         }
@@ -925,13 +884,94 @@ impl Renderer {
     }
 }
 
-struct Dest {
-    base: u32,
-    pitch: u32,
-    height: u32,
-    volume: bool,
-    slice: u32,
-    endian: Endian,
+/// What the copy registers ask for.
+pub(crate) struct Resolve {
+    /// Left, top, right, bottom in pixels.
+    pub area: [i32; 4],
+    pub msaa: (u32, u32),
+    /// 0 raw, 1 converted, 2 constant one, 3 nothing.
+    pub command: u32,
+    /// The samples to average.
+    pub picks: std::ops::Range<u32>,
+    /// Surface and format, unless depth is the source.
+    pub color: Option<(Surface, u32)>,
+    pub depth: Surface,
+    pub float: bool,
+    pub format: u8,
+    pub dest: Dest,
+    pub scale: f32,
+    pub swap: bool,
+    pub clear_color: bool,
+    pub clear_depth: bool,
+}
+
+impl Resolve {
+    /// None when it covers nothing.
+    pub fn new(regs: &[u32], window: &Window, verts: &HashMap<u32, Vertex>) -> Option<Resolve> {
+        let points: Vec<Screen> = (0..3).filter_map(|n| verts.get(&n)).map(|v| window.place(v)).collect();
+        if points.len() < 3 {
+            return None;
+        }
+        let span = |f: fn(&Screen) -> f64| {
+            let v = points.iter().map(f);
+            let lo = v.clone().fold(f64::MAX, f64::min);
+            let hi = v.fold(f64::MIN, f64::max);
+            (lo.ceil() as i32, hi.ceil() as i32)
+        };
+        let ((x0, x1), (y0, y1)) = (span(|p| p.x), span(|p| p.y));
+        let c = scissor(regs);
+        let area = [x0.max(c[0]), y0.max(c[1]), x1.min(c[2]), y1.min(c[3])];
+        if area[0] >= area[2] || area[1] >= area[3] {
+            return None;
+        }
+        let msaa = msaa(regs);
+        let control = regs[reg::COPY_CONTROL];
+        let info = regs[reg::COPY_DEST_INFO];
+        let source = control & 7;
+        let mut scale = (sbits(info, 16, 6) as f32).exp2();
+        let color = (source < 4).then(|| {
+            let ci = regs[reg::COLOR_INFO[source as usize]];
+            let f = bits(ci, 16, 4);
+            scale *= (-sbits(ci, 20, 6) as f32).exp2();
+            (Surface::new(ci & 0xFFF, pitch(regs) << msaa.0, target::words(f), false), f)
+        });
+        Some(Resolve {
+            area,
+            msaa,
+            command: bits(control, 20, 2),
+            picks: match bits(control, 4, 3) {
+                n @ 0..=3 => n..n + 1,
+                4 => 0..2,
+                5 => 2..4,
+                _ => 0..4,
+            },
+            color,
+            depth: Surface::new(regs[reg::DEPTH_INFO] & 0xFFF, pitch(regs) << msaa.0, 1, true),
+            float: regs[reg::DEPTH_INFO] >> 16 & 1 != 0,
+            format: bits(info, 7, 6) as u8,
+            dest: Dest {
+                base: regs[reg::COPY_DEST_BASE],
+                pitch: regs[reg::COPY_DEST_PITCH] & 0x3FFF,
+                height: bits(regs[reg::COPY_DEST_PITCH], 16, 14),
+                volume: info & 8 != 0,
+                slice: bits(info, 4, 3),
+                endian: Endian::new(info & 7),
+            },
+            scale,
+            swap: info >> 24 & 1 != 0,
+            clear_color: control >> 8 & 1 != 0,
+            clear_depth: control >> 9 & 1 != 0,
+        })
+    }
+}
+
+pub(crate) struct Dest {
+    pub base: u32,
+    pub pitch: u32,
+    pub height: u32,
+    pub volume: bool,
+    pub slice: u32,
+    pub endian: Endian,
 }
 
 /// Memory the rows of a resolve write to at the same time.
@@ -939,16 +979,21 @@ struct Memory(*mut u8, usize);
 unsafe impl Sync for Memory {}
 
 impl Dest {
-    /// # Safety
-    /// No other thread may touch the dwords the pixel lies in.
-    unsafe fn write(&self, ram: &Memory, x: u32, y: u32, value: u128, size: u32) {
+    /// The address of a pixel of `size` bytes.
+    pub fn at(&self, x: u32, y: u32, size: u32) -> usize {
         let log2 = size.trailing_zeros();
         let at = if self.volume {
             tiled_3d(x, y, self.slice, self.pitch, self.height, log2)
         } else {
             tiled_2d(x, y, self.pitch, log2)
         };
-        let at = (self.base.wrapping_add(at) & 0x1FFF_FFFF) as usize;
+        (self.base.wrapping_add(at) & 0x1FFF_FFFF) as usize
+    }
+
+    /// # Safety
+    /// No other thread may touch the dwords the pixel lies in.
+    unsafe fn write(&self, ram: &Memory, x: u32, y: u32, value: u128, size: u32) {
+        let at = self.at(x, y, size);
         let n = size as usize;
         // The swap covers the whole dword a small pixel lies in.
         let (start, len) = (at & !3, n.max(4));
@@ -968,12 +1013,12 @@ impl Dest {
     }
 }
 
-fn pitch(regs: &[u32]) -> u32 {
+pub(crate) fn pitch(regs: &[u32]) -> u32 {
     regs[reg::SURFACE_INFO] & 0x3FFF
 }
 
 /// log2 of the samples per pixel in x and y.
-fn msaa(regs: &[u32]) -> (u32, u32) {
+pub(crate) fn msaa(regs: &[u32]) -> (u32, u32) {
     match bits(regs[reg::SURFACE_INFO], 16, 2) {
         0 => (0, 0),
         1 => (0, 1),
@@ -982,7 +1027,7 @@ fn msaa(regs: &[u32]) -> (u32, u32) {
 }
 
 /// Pixel bounds: left, top, right, bottom (the last two exclusive).
-fn scissor(regs: &[u32]) -> [i32; 4] {
+pub(crate) fn scissor(regs: &[u32]) -> [i32; 4] {
     let (tl, br) = (regs[reg::WINDOW_SCISSOR_TL], regs[reg::WINDOW_SCISSOR_BR]);
     let (mut dx, mut dy) = (0, 0);
     if tl >> 31 == 0 {
@@ -1040,7 +1085,7 @@ fn depth_state(regs: &[u32], msaa: (u32, u32)) -> Option<Depth> {
 }
 
 /// Run the vertex shader once per distinct index.
-fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> HashMap<u32, Vertex> {
+pub(crate) fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> HashMap<u32, Vertex> {
     let offset = env.regs[reg::INDX_OFFSET];
     let mut unique: Vec<u32> = list.iter().copied().filter(|&i| Some(i) != reset).collect();
     unique.sort_unstable();
@@ -1073,7 +1118,7 @@ fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> H
 
 /// Split the index list into primitives of 1, 2 or 3 vertices. None for
 /// types that are not implemented.
-fn assemble(prim: u32, list: &[u32], reset: Option<u32>) -> Option<Vec<[u32; 3]>> {
+pub(crate) fn assemble(prim: u32, list: &[u32], reset: Option<u32>) -> Option<Vec<[u32; 3]>> {
     let mut out = Vec::new();
     for run in list.split(|i| Some(*i) == reset) {
         let n = run.len();
@@ -1108,21 +1153,21 @@ fn assemble(prim: u32, list: &[u32], reset: Option<u32>) -> Option<Vec<[u32; 3]>
 }
 
 /// Clip space to window space.
-struct Window {
-    scale: [f32; 3],
-    offset: [f32; 3],
+pub(crate) struct Window {
+    pub scale: [f32; 3],
+    pub offset: [f32; 3],
     /// The shader already divided xy, z by w.
-    xy_divided: bool,
-    z_divided: bool,
+    pub xy_divided: bool,
+    pub z_divided: bool,
     /// The shader exports w rather than 1/w.
-    w_plain: bool,
-    clip: bool,
-    half: f32,
-    shift: (i32, i32),
+    pub w_plain: bool,
+    pub clip: bool,
+    pub half: f32,
+    pub shift: (i32, i32),
 }
 
 impl Window {
-    fn new(regs: &[u32]) -> Window {
+    pub fn new(regs: &[u32]) -> Window {
         let vte = regs[reg::VTE_CNTL];
         let f = |n: usize| f32::from_bits(regs[reg::VPORT + n]);
         let on = |bit: u32| vte >> bit & 1 != 0;
@@ -1160,13 +1205,19 @@ impl Window {
         }
     }
 
-    /// Clip a polygon against the view volume (and w > 0).
-    fn clip(&self, tri: [Vertex; 3], gl: bool) -> Vec<Vertex> {
+    /// Clip a polygon against the view volume (and w > 0) and the planes the
+    /// game has set.
+    fn clip(&self, tri: [Vertex; 3], regs: &[u32]) -> Vec<Vertex> {
+        let gl = regs[reg::CLIP_CNTL] >> 19 & 1 == 0;
         let mut poly = tri.to_vec();
         // The guard band keeps window coordinates in the exact range.
         let guard = 16.0;
+        let user = |n: usize, p: &[f32; 4]| {
+            let on = regs[reg::CLIP_CNTL] >> n & 1 != 0;
+            if on { (0..4).map(|c| p[c] * f32::from_bits(regs[reg::USER_CLIP + 4 * n + c])).sum() } else { 1.0 }
+        };
         type Plane<'a> = &'a dyn Fn(&[f32; 4]) -> f32;
-        let planes: [Plane; 7] = [
+        let planes: [Plane; 13] = [
             &|p| p[3] - 1e-6,
             &|p| if gl { p[2] + p[3] } else { p[2] },
             &|p| p[3] - p[2],
@@ -1174,6 +1225,12 @@ impl Window {
             &|p| guard * p[3] + p[0],
             &|p| guard * p[3] - p[1],
             &|p| guard * p[3] + p[1],
+            &|p| user(0, p),
+            &|p| user(1, p),
+            &|p| user(2, p),
+            &|p| user(3, p),
+            &|p| user(4, p),
+            &|p| user(5, p),
         ];
         for f in planes {
             if poly.iter().all(|v| f(&v.pos) >= 0.0) {
@@ -1198,7 +1255,6 @@ impl Window {
     fn triangles(&self, regs: &[u32], prim: u32, prims: &[[u32; 3]], verts: &HashMap<u32, Vertex>) -> Vec<Triangle> {
         let mode = regs[reg::SC_MODE_CNTL];
         let (cull_front, cull_back, cw_front) = (mode & 1 != 0, mode & 2 != 0, mode & 4 != 0);
-        let gl = regs[reg::CLIP_CNTL] >> 19 & 1 == 0;
         // Clipping needs a real w; pre-transformed vertices skip it.
         let clip = self.clip && self.w_plain && !self.xy_divided;
         let mut out = Vec::with_capacity(prims.len());
@@ -1211,12 +1267,12 @@ impl Window {
                     let (hw, hh) = if v[0].size >= 0.0 { (v[0].size / 2.0, v[0].size / 2.0) } else { (w as f32 / 16.0, h as f32 / 16.0) };
                     let corner = |x: f32, y: f32| Screen { x: s.x + (x * hw) as f64, y: s.y + (y * hh) as f64, ..s };
                     let c = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
-                    out.push(Triangle { v: [c[0], c[1], c[2]], back: false, sprite: true });
-                    out.push(Triangle { v: [c[0], c[2], c[3]], back: false, sprite: true });
+                    out.push(Triangle { v: [c[0], c[1], c[2]], back: false, sprite: 1 });
+                    out.push(Triangle { v: [c[0], c[2], c[3]], back: false, sprite: 2 });
                     continue;
                 }
                 2 | 3 | 12 => {
-                    let ends = if clip { self.clip(v, gl) } else { v.to_vec() };
+                    let ends = if clip { self.clip(v, regs) } else { v.to_vec() };
                     if ends.len() < 2 {
                         continue;
                     }
@@ -1226,8 +1282,8 @@ impl Window {
                     let (dx, dy) = if (b.x - a.x).abs() >= (b.y - a.y).abs() { (0.0, half) } else { (half, 0.0) };
                     let mv = |s: Screen, k: f64| Screen { x: s.x + k * dx, y: s.y + k * dy, ..s };
                     let c = [mv(a, -1.0), mv(b, -1.0), mv(b, 1.0), mv(a, 1.0)];
-                    out.push(Triangle { v: [c[0], c[1], c[2]], back: false, sprite: false });
-                    out.push(Triangle { v: [c[0], c[2], c[3]], back: false, sprite: false });
+                    out.push(Triangle { v: [c[0], c[1], c[2]], back: false, sprite: 0 });
+                    out.push(Triangle { v: [c[0], c[2], c[3]], back: false, sprite: 0 });
                     continue;
                 }
                 8 => {
@@ -1245,13 +1301,13 @@ impl Window {
                         rhw: a.rhw + b.rhw - o.rhw,
                         v: std::array::from_fn(|n| std::array::from_fn(|c| a.v[n][c] + b.v[n][c] - o.v[n][c])),
                     };
-                    out.push(Triangle { v: [o, a, b], back: false, sprite: false });
-                    out.push(Triangle { v: [fourth, b, a], back: false, sprite: false });
+                    out.push(Triangle { v: [o, a, b], back: false, sprite: 0 });
+                    out.push(Triangle { v: [fourth, b, a], back: false, sprite: 0 });
                     continue;
                 }
                 _ => {}
             }
-            let poly = if clip { self.clip(v, gl) } else { v.to_vec() };
+            let poly = if clip { self.clip(v, regs) } else { v.to_vec() };
             let s: Vec<Screen> = poly.iter().map(|v| self.place(v)).collect();
             for i in 2..s.len() {
                 let t = [s[0], s[i - 1], s[i]];
@@ -1261,7 +1317,7 @@ impl Window {
                 if back && cull_back || !back && cull_front {
                     continue;
                 }
-                out.push(Triangle { v: t, back, sprite: false });
+                out.push(Triangle { v: t, back, sprite: 0 });
             }
         }
         out

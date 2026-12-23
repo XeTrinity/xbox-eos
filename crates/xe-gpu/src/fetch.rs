@@ -24,21 +24,21 @@ pub fn bytes<const N: usize>(ram: &[u8], addr: u32) -> [u8; N] {
 
 #[derive(Debug, Clone, Copy)]
 pub struct VertexFetch {
-    src: u8,
-    src_rel: bool,
-    src_comp: u8,
-    dst: u8,
-    dst_rel: bool,
-    dst_swiz: u32,
-    constant: u8,
-    round: bool,
-    signed: bool,
-    integer: bool,
-    no_zero: bool,
-    format: u8,
-    exp: i32,
-    stride: u32,
-    offset: i32,
+    pub(crate) src: u8,
+    pub(crate) src_rel: bool,
+    pub(crate) src_comp: u8,
+    pub(crate) dst: u8,
+    pub(crate) dst_rel: bool,
+    pub(crate) dst_swiz: u32,
+    pub(crate) constant: u8,
+    pub(crate) round: bool,
+    pub(crate) signed: bool,
+    pub(crate) integer: bool,
+    pub(crate) no_zero: bool,
+    pub(crate) format: u8,
+    pub(crate) exp: i32,
+    pub(crate) stride: u32,
+    pub(crate) offset: i32,
     pub mini: bool,
     pub pred: Option<bool>,
 }
@@ -211,7 +211,7 @@ impl State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TexOp {
+pub(crate) enum TexOp {
     Sample,
     Lod,
     Gradients,
@@ -223,24 +223,24 @@ enum TexOp {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TexFetch {
-    op: TexOp,
-    src: u8,
-    src_rel: bool,
-    src_swiz: [u8; 3],
-    dst: u8,
-    dst_rel: bool,
-    dst_swiz: u32,
+    pub(crate) op: TexOp,
+    pub(crate) src: u8,
+    pub(crate) src_rel: bool,
+    pub(crate) src_swiz: [u8; 3],
+    pub(crate) dst: u8,
+    pub(crate) dst_rel: bool,
+    pub(crate) dst_swiz: u32,
     pub slot: u8,
-    unnormalized: bool,
+    pub(crate) unnormalized: bool,
     /// Filters: 0 nearest, 1 linear, 2 base level only, 3 as the constant.
-    mag: u8,
-    min: u8,
-    mip: u8,
-    computed_lod: bool,
-    register_lod: bool,
-    register_gradients: bool,
-    lod_bias: f32,
-    offset: [f32; 3],
+    pub(crate) mag: u8,
+    pub(crate) min: u8,
+    pub(crate) mip: u8,
+    pub(crate) computed_lod: bool,
+    pub(crate) register_lod: bool,
+    pub(crate) register_gradients: bool,
+    pub(crate) lod_bias: f32,
+    pub(crate) offset: [f32; 3],
     pub pred: Option<bool>,
 }
 
@@ -317,34 +317,34 @@ pub fn tiled_3d(x: u32, y: u32, z: u32, pitch: u32, height: u32, log2: u32) -> u
 }
 
 /// Base address, pitch and height in blocks, position in a packed tail.
-type Place = (u32, u32, u32, (u32, u32));
+pub(crate) type Place = (u32, u32, u32, (u32, u32));
 
 /// A decoded texture fetch constant.
 #[derive(Debug, Clone)]
 pub struct Texture {
     pub format: u8,
-    endian: Endian,
-    tiled: bool,
-    pitch: u32,
-    base: u32,
-    mips: u32,
-    packed: bool,
+    pub(crate) endian: Endian,
+    pub(crate) tiled: bool,
+    pub(crate) pitch: u32,
+    pub(crate) base: u32,
+    pub(crate) mips: u32,
+    pub(crate) packed: bool,
     pub size: [u32; 3],
     /// 0 1D, 1 2D (or an array of them), 2 3D, 3 cube.
-    dimension: u8,
-    signs: [u8; 4],
-    integer: bool,
-    no_zero: bool,
-    swizzle: u32,
-    scale: f32,
-    clamp: [u8; 3],
-    mag: u8,
-    min: u8,
-    mip: u8,
-    mip_range: (u32, u32),
-    lod_bias: f32,
-    border: [f32; 4],
-    block: format::Block,
+    pub(crate) dimension: u8,
+    pub(crate) signs: [u8; 4],
+    pub(crate) integer: bool,
+    pub(crate) no_zero: bool,
+    pub(crate) swizzle: u32,
+    pub(crate) scale: f32,
+    pub(crate) clamp: [u8; 3],
+    pub(crate) mag: u8,
+    pub(crate) min: u8,
+    pub(crate) mip: u8,
+    pub(crate) mip_range: (u32, u32),
+    pub(crate) lod_bias: f32,
+    pub(crate) border: [f32; 4],
+    pub(crate) block: format::Block,
 }
 
 impl Texture {
@@ -386,7 +386,7 @@ impl Texture {
         })
     }
 
-    fn extent(&self, level: u32) -> [u32; 3] {
+    pub(crate) fn extent(&self, level: u32) -> [u32; 3] {
         let depth = if self.dimension == 2 { (self.size[2] >> level).max(1) } else { self.size[2] };
         [(self.size[0] >> level).max(1), (self.size[1] >> level).max(1), depth]
     }
@@ -420,7 +420,7 @@ impl Texture {
 
     /// Where a level's texels are: base address, pitch and height in
     /// blocks, and the position inside a packed mip tail.
-    fn level(&self, level: u32) -> Place {
+    pub(crate) fn level(&self, level: u32) -> Place {
         let b = &self.block;
         let slices = if self.dimension == 3 { 6 } else { self.size[2] };
         let blocks = |l: u32| {
@@ -486,16 +486,23 @@ impl Texture {
                     by * row + bx * b.bytes + slice
                 } else if self.dimension == 2 {
                     tiled_3d(bx, by, z, pitch, height, log2)
+                } else if log2 < 2 {
+                    // Tiles share their 4 KB with their neighbours.
+                    tiled_2d(bx, by, pitch, log2) + slice
                 } else {
                     let outer = ((bx >> 5) + (by >> 5) * (pitch >> 5)) << (log2 + 10);
                     outer + inner[((by & 31) << 5 | bx & 31) as usize] + slice
                 };
                 let mut raw = [0; 16];
                 let a = (base.wrapping_add(at) & 0x1FFF_FFFF) as usize;
-                if let Some(src) = ram.get(a..a + n) {
-                    raw[..n].copy_from_slice(src);
+                // The swap covers the whole dword a small texel lies in.
+                let len = n.max(4);
+                let start = if n < 4 { a & !3 } else { a };
+                if let Some(src) = ram.get(start..start + len) {
+                    raw[..len].copy_from_slice(src);
                 }
-                self.endian.apply(&mut raw[..n.max(4)]);
+                self.endian.apply(&mut raw[..len]);
+                raw.copy_within(a - start..len, 0);
                 format::decode(self.format, &raw, &mut texels);
                 for y in (by * b.h).max(top)..(by * b.h + b.h).min(bottom) {
                     for x in (bx * b.w).max(left)..(bx * b.w + b.w).min(right) {
@@ -568,12 +575,12 @@ impl Texture {
     }
 
     /// Mip levels a sampler can reach.
-    fn levels(&self) -> u32 {
+    pub(crate) fn levels(&self) -> u32 {
         if self.mip_range.1 == 0 || self.mips == 0 { 1 } else { self.size[0].max(self.size[1]).ilog2().min(self.mip_range.1) + 1 }
     }
 
     /// Bytes from a level's base address to its end.
-    fn span(&self, place: &Place) -> usize {
+    pub(crate) fn span(&self, place: &Place) -> usize {
         let (_, pitch, height, _) = *place;
         let (row, slices) = match (self.tiled, self.dimension) {
             (_, 3) => (pitch * self.block.bytes, 6),

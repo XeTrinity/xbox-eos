@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pollster = "1"
 rayon = "1"
+wgpu = "30"
 xe-state = { path = "../xe-state" }
 
 [lib]
