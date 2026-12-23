@@ -52,7 +52,7 @@ Without options it opens on your library. These start the console at once:
   --stats small|full   show frame times over the picture, as F3 does
   --look PATH          (again and again) give the console page these files
   --user DIR           keep settings and console files there
-  --cache DIR          keep recompiled code there instead of in the user's folder
+  --cache DIR          keep translated code and shaders there instead of in the user's folder
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
   --page library|drives|console|settings  --size WIDTHxHEIGHT

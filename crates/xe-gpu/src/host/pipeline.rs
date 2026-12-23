@@ -1,10 +1,12 @@
 //! Pipelines for guest draws: the shader text around two translated shaders,
 //! and the fixed-function state.
 
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
+use serde::{Deserialize, Serialize};
 use wgpu::*;
 
 use super::back::{module, storage_entry};
@@ -12,7 +14,7 @@ use super::target::uniform_entry;
 use crate::shader::export;
 use crate::shader::wgsl::Code;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Shape {
     Polygon,
     Rectangle,
@@ -21,7 +23,7 @@ pub enum Shape {
 }
 
 /// A pixel shader and what the state adds to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Pixels {
     pub id: u32,
     /// Interpolators passed on, and those that are flat.
@@ -36,7 +38,7 @@ pub struct Pixels {
 }
 
 /// Everything a pipeline is built from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Key {
     pub vertex: u32,
     pub pixels: Option<Pixels>,
@@ -50,7 +52,7 @@ pub struct Key {
     pub depth: Option<Depth>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Depth {
     pub format: TextureFormat,
     pub write: bool,
@@ -71,33 +73,60 @@ pub struct Pipeline {
 
 type Job = (Key, (Arc<Code>, u64), (Arc<Code>, u64), Sender<Pipeline>);
 
+#[derive(Default)]
+struct Waiting {
+    jobs: VecDeque<Job>,
+    over: bool,
+}
+
 /// Threads that build pipelines. The first use of one can take the graphics
 /// driver a tenth of a second, and a new scene wants dozens at once.
-pub struct Builders(Sender<Job>);
+pub struct Builders(Arc<(Mutex<Waiting>, Condvar)>);
 
 impl Builders {
     pub fn new(d: &Device) -> Builders {
-        let (jobs, queue) = channel::<Job>();
-        let queue = Arc::new(Mutex::new(queue));
+        let shared = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 8);
         for _ in 0..threads {
-            let (queue, d, common) = (queue.clone(), d.clone(), common_layout(d));
+            let (shared, d, common) = (shared.clone(), d.clone(), common_layout(d));
             let work = move || {
                 loop {
-                    let next = queue.lock().unwrap().recv();
-                    let Ok((key, vs, ps, done)) = next else { return };
+                    let (key, vs, ps, done) = {
+                        let w = shared.0.lock().unwrap();
+                        let mut w = shared.1.wait_while(w, |w| w.jobs.is_empty() && !w.over).unwrap();
+                        if w.over {
+                            return;
+                        }
+                        w.jobs.pop_front().unwrap()
+                    };
                     let _ = done.send(build(&d, &common, &key, vs, ps));
                 }
             };
             std::thread::Builder::new().name("shaders".into()).spawn(work).expect("a thread to build shaders on");
         }
-        Builders(jobs)
+        Builders(shared)
     }
 
     pub fn start(&self, key: Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Receiver<Pipeline> {
         let (done, pipeline) = channel();
-        self.0.send((key, vs, ps, done)).expect("the shader threads have stopped");
+        self.0.0.lock().unwrap().jobs.push_back((key, vs, ps, done));
+        self.0.1.notify_one();
         pipeline
+    }
+
+    /// Something waits for this one now.
+    pub fn hurry(&self, key: &Key) {
+        let jobs = &mut self.0.0.lock().unwrap().jobs;
+        if let Some(job) = jobs.iter().position(|j| j.0 == *key).and_then(|n| jobs.remove(n)) {
+            jobs.push_front(job);
+        }
+    }
+}
+
+impl Drop for Builders {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().over = true;
+        self.0.1.notify_all();
     }
 }
 

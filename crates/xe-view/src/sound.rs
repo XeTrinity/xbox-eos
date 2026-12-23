@@ -276,7 +276,7 @@ mod tests {
             let mut q = queue();
             for part in vec![[8000; 2]; 20 * RATE].chunks(made) {
                 q.add(part);
-                (0..100).for_each(|_| drop(q.pull(1.0)));
+                (0..100).for_each(|_| _ = q.pull(1.0));
                 assert!(q.frames.len() <= MOST, "{made}: {}", q.frames.len());
             }
             let late = q.frames.len();

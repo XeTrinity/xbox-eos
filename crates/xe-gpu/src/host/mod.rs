@@ -18,12 +18,14 @@
 
 mod back;
 mod device;
+mod history;
 mod pages;
 mod pipeline;
 mod target;
 mod texture;
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -45,6 +47,7 @@ use crate::format::{Endian, target as rt};
 use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
+use history::{History, Line};
 use pipeline::{Builders, Pixels, Shape};
 
 pub const MEMORY: u64 = 512 << 20;
@@ -96,6 +99,13 @@ pub struct Host {
     known: [FxHashMap<Vec<u32>, usize>; 2],
     pipelines: FxHashMap<pipeline::Key, usize>,
     builders: Builders,
+    /// Pipelines an earlier run has used and this one not yet.
+    ahead: FxHashMap<pipeline::Key, Receiver<pipeline::Pipeline>>,
+    /// Where to find those, until the first draw.
+    pub cache: Option<PathBuf>,
+    history: Option<History>,
+    /// Whether to go on without objects whose shaders are not built yet.
+    pub hasty: bool,
     /// Whether the card counts samples.
     counting: bool,
     /// Counts on their way to places in memory, oldest first.
@@ -142,6 +152,10 @@ impl Host {
             programs: Vec::new(),
             known: Default::default(),
             pipelines: Default::default(),
+            ahead: Default::default(),
+            cache: None,
+            history: None,
+            hasty: false,
             counting: false,
             reports: Vec::new(),
             beside: None,
@@ -370,6 +384,42 @@ impl Host {
         self.programs.len() - 1
     }
 
+    /// Start on the pipelines earlier runs have used.
+    fn build_ahead(&mut self, dir: &Path) {
+        let Ok(Some((mut history, lines))) = History::open(dir) else { return };
+        // Those of other games are of no interest here.
+        let notes = std::mem::take(&mut self.notes);
+        let mut programs = Vec::new();
+        for line in lines {
+            let (kind, words) = match line {
+                Line::Vertex(w) => (Kind::Vertex, w),
+                Line::Pixel(w) => (Kind::Pixel, w),
+                Line::Pipeline(mut key) => {
+                    let Some(&vertex) = programs.get(key.vertex as usize) else { continue };
+                    let mut part = |n: usize, volumes| {
+                        let p: &mut Program = &mut self.programs[n];
+                        (p.code(volumes), p.shader.exports)
+                    };
+                    let vs = part(vertex, key.volumes[0]);
+                    key.vertex = vertex as u32;
+                    let mut ps = Default::default();
+                    if let Some(p) = &mut key.pixels {
+                        let Some(&pixel) = programs.get(p.id as usize) else { continue };
+                        p.id = pixel as u32;
+                        ps = part(pixel, key.volumes[1]);
+                    }
+                    self.ahead.entry(key).or_insert_with(|| self.builders.start(key, vs, ps));
+                    continue;
+                }
+            };
+            let n = self.program(kind, &words);
+            history.number(n);
+            programs.push(n);
+        }
+        self.notes = notes;
+        self.history = Some(history);
+    }
+
     /// Carry out one draw. Memory must have no stale data the card wrote in
     /// what the draw's indices came from.
     pub fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: &Indices, ram: &mut [u8]) -> Result<(), Unable> {
@@ -377,6 +427,9 @@ impl Host {
         let writes = mode == 4 && regs[reg::COLOR_MASK] & 0xFFFF != 0 || regs[reg::DEPTHCONTROL] & 3 != 0;
         if !(4..=6).contains(&mode) || mode != 6 && !writes {
             return Ok(());
+        }
+        if let Some(dir) = self.cache.take() {
+            self.build_ahead(&dir);
         }
         let vertex = self.program(Kind::Vertex, &code[0]);
         if mode == 6 {
@@ -454,9 +507,23 @@ impl Host {
         let next = self.pipelines.len();
         let pipeline = *self.pipelines.entry(key).or_insert(next);
         if pipeline == next {
-            self.batch.work.push(Work::Pipeline(self.builders.start(key, (vs.clone(), exports[0]), (ps.clone(), exports[1]))));
+            let coming = match self.ahead.remove(&key) {
+                Some(p) => p,
+                None => {
+                    if let Some(h) = &mut self.history {
+                        // Without it the next run is slower, no more.
+                        let _ = h.add(key, [&code[0], &code[1]]);
+                    }
+                    self.builders.start(key, (vs.clone(), exports[0]), (ps.clone(), exports[1]))
+                }
+            };
+            self.builders.hurry(&key);
+            self.batch.work.push(Work::Pipeline(coming));
         }
 
+        // Without a clear, an effect or part of a menu the whole picture is
+        // wrong, and it may be kept. None of those look at depth.
+        let solid = d.shape == Shape::Polygon && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
         let b = &mut self.batch;
         let from = b.words.len();
         b.words.extend(prims.iter().flatten());
@@ -464,6 +531,7 @@ impl Host {
         d.uniforms(regs, [&vs, &ps], &textures, &mut b.words);
         let work = back::Draw {
             pipeline,
+            optional: self.hasty && solid,
             shape: d.shape,
             colors: d.colors,
             depth: d.depth,

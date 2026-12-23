@@ -198,7 +198,7 @@ pub mod tscr {
 
 pub const ERAT_SIZE: usize = 512;
 /// A multiple of ERAT_SIZE, so one page flush covers both.
-pub const FAST_SIZE: usize = 1024;
+pub const FAST_SIZE: usize = 2048;
 
 /// A page that loads and stores may reach directly. The tags are ERAT tags
 /// moved up to line up with an address: EA page << 12 | mode << 1 | valid.

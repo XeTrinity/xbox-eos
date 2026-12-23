@@ -30,11 +30,12 @@ pub trait Bus {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault>;
 
     /// The host address of the 4 KB page of plain memory at `addr`, for
-    /// recompiled code to use directly. None sends every access to `read`
-    /// and `write`. The pointer goes into this slot of [`Thread::fast`].
+    /// recompiled code to use directly, and whether it may write there too,
+    /// which it may if it asked to. None sends every access to `read` and
+    /// `write`. The pointer goes into this slot of [`Thread::fast`].
     ///
     /// [`Thread::fast`]: crate::Thread::fast
-    fn ram_page(&mut self, _addr: u64, _write: bool, _slot: usize) -> Option<*mut u8> {
+    fn ram_page(&mut self, _addr: u64, _write: bool, _slot: usize) -> Option<(*mut u8, bool)> {
         None
     }
     /// Where in RAM code fetched from `addr` lives, if it does.
@@ -134,9 +135,9 @@ impl Bus for FlatRam {
         self.mem[r].copy_from_slice(data);
         Ok(())
     }
-    fn ram_page(&mut self, addr: u64, write: bool, _slot: usize) -> Option<*mut u8> {
+    fn ram_page(&mut self, addr: u64, write: bool, _slot: usize) -> Option<(*mut u8, bool)> {
         let r = self.range(addr & !0xFFF, 0x1000, write).ok()?;
-        Some(self.mem[r].as_mut_ptr())
+        Some((self.mem[r].as_mut_ptr(), true))
     }
     fn code_addr(&self, addr: u64) -> Option<u32> {
         self.range(addr & !0xFFF, 0x1000, false).ok().map(|r| r.start as u32 + (addr & 0xFFF) as u32)

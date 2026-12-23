@@ -69,6 +69,10 @@ library.
 A quick save fits the hard drive as it was. Once the console has written to its
 drive, for example because the game saved, an older quick save is refused.
 
+The first time a game does something, its code and shaders have to be
+translated, which can make it stutter, and an object may be missing for a few
+frames. They are kept for the next time.
+
 ### 3. Add games
 
 In the library, add the folder with your disc images, then double-click one. An

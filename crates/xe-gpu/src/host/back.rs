@@ -82,6 +82,8 @@ pub enum What {
 
 pub struct Draw {
     pub pipeline: usize,
+    /// Leave it out if the pipeline is not built yet.
+    pub optional: bool,
     pub shape: Shape,
     pub colors: [Option<target::Key>; 4],
     pub depth: Option<target::Key>,
@@ -409,7 +411,7 @@ impl Back {
         Back {
             resolve: program(&[storage_entry(0, c, true), uniform, storage_entry(2, c, false)], include_str!("resolve.wgsl"), "resolve"),
             fill: program(&[storage_entry(0, c, false), uniform], include_str!("fill.wgsl"), "fill"),
-            targets: Targets::default(),
+            targets: Targets::new(d),
             textures: Textures::default(),
             pipelines: Vec::new(),
             groups: HashMap::default(),
@@ -518,6 +520,18 @@ impl Back {
 
     fn draw(&mut self, d: &Draw, b: &mut Batch) {
         let f = &mut self.core;
+        let pipe = &mut self.pipelines[d.pipeline];
+        if let Err(coming) = pipe {
+            let t = std::time::Instant::now();
+            let built = match coming.try_recv() {
+                Err(TryRecvError::Empty) if d.optional => return,
+                Err(TryRecvError::Empty) => coming.recv().ok(),
+                r => r.ok(),
+            };
+            *pipe = Ok(built.expect("the shader threads have stopped"));
+            f.card.timings.pipelines.fetch_add(1, Relaxed);
+            f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
         if f.counter.as_ref().is_some_and(|c| c.used == QUERIES) {
             f.tally();
         }
@@ -545,14 +559,7 @@ impl Back {
         }
         attachments.1 = d.depth.map(|key| self.targets.acquire(f, key, rows));
 
-        let pipe = &mut self.pipelines[d.pipeline];
-        if let Err(coming) = pipe {
-            let t = std::time::Instant::now();
-            *pipe = Ok(coming.recv().expect("the shader threads have stopped"));
-            f.card.timings.pipelines.fetch_add(1, Relaxed);
-            f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-        }
-        let Ok(pipe) = pipe else { unreachable!() };
+        let Ok(pipe) = &self.pipelines[d.pipeline] else { unreachable!() };
         if std::mem::take(&mut self.textures.dropped) || self.groups.len() > 4096 {
             self.groups.clear();
         }
@@ -676,11 +683,15 @@ pub fn module(d: &Device, text: &str) -> ShaderModule {
 }
 
 pub fn compute(d: &Device, layout: &BindGroupLayout, text: &str, name: &str) -> ComputePipeline {
+    compute_with(d, layout, &module(d, text), name)
+}
+
+pub fn compute_with(d: &Device, layout: &BindGroupLayout, module: &ShaderModule, name: &str) -> ComputePipeline {
     let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
     d.create_compute_pipeline(&ComputePipelineDescriptor {
         label: Some(name),
         layout: Some(&layout),
-        module: &module(d, text),
+        module,
         entry_point: Some(name),
         compilation_options: Default::default(),
         cache: None,

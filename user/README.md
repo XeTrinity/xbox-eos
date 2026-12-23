@@ -10,7 +10,7 @@ them here by hand. This folder is gitignored.
 | `keys.toml`, `fuses.txt` | Your keys and fuses, see `docs/KEYS.md` |
 | `settings.toml` | What you chose in the app |
 | `drives/` | Hard drives; `hdd.img` here is found as well |
-| `cache/` | The console's code, recompiled, so that the next start is quicker (up to 1 GB). It may be deleted |
+| `cache/` | The console's code and shaders, translated, so that the next start is quicker. It may be deleted |
 | `states/`, `covers/` | Quick saves, and pictures for the library |
 
 Nothing in this folder is ever committed or uploaded anywhere.

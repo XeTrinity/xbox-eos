@@ -34,8 +34,10 @@ impl Bus for Ram {
         }
         self.flat.write(Ram::place(addr), data)
     }
-    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
-        if write && addr & !0xFFF == WATCHED { None } else { self.flat.ram_page(Ram::place(addr), write, slot) }
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<(*mut u8, bool)> {
+        let writable = addr & !0xFFF != WATCHED;
+        let (host, _) = self.flat.ram_page(Ram::place(addr), write, slot)?;
+        (writable || !write).then_some((host, writable))
     }
     fn code_addr(&self, addr: u64) -> Option<u32> {
         self.flat.code_addr(Ram::place(addr))
@@ -201,7 +203,7 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
         16 => {
             let xo = g.pick(&[
                 21, 23, 87, 279, 341, 343, 149, 151, 215, 407, 532, 534, 790, 660, 662, 918, 535, 599, 663, 727, 983, 20, 150, 84, 214, 1014, 86,
-                598, 533,
+                246, 278, 598, 533,
             ]);
             form(31, reg(g), base(g), 4, xo << 1 | matches!(xo, 150 | 214) as u32)
         }

@@ -693,19 +693,22 @@ pub fn code_addr(addr: u64) -> Option<u32> {
 }
 
 impl Bus for Soc {
-    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<(*mut u8, bool)> {
         let at = self.code_addr(addr)? & !0xFFF;
-        if write && self.code.in_page(at) {
+        let code = self.code.in_page(at);
+        if write && code {
             return None;
         }
         Some(match (at as usize).checked_sub(phys::RAM_SIZE as usize) {
-            Some(o) => self.sram[o..].as_mut_ptr(),
+            Some(o) => (self.sram[o..].as_mut_ptr(), !code),
             None => {
                 self.before_access(at as usize, 0x1000, write);
-                if write && let Some(p) = self.gpu.renderer.pages() {
+                let pages = self.gpu.renderer.pages();
+                let writable = !code && pages.is_none_or(|p| !p.watched(at as usize, 0x1000));
+                if writable && let Some(p) = pages {
                     p.slots().hold(at as usize >> 12, slot);
                 }
-                self.ram[at as usize..].as_mut_ptr()
+                (self.ram[at as usize..].as_mut_ptr(), writable)
             }
         })
     }
