@@ -2,7 +2,7 @@ import clsx from "clsx";
 import type { ComponentProps } from "react";
 
 const looks = {
-  primary: "bg-ink text-ground hover:bg-ink/85 border-transparent",
+  primary: "bg-accent text-on-accent hover:bg-accent/85 border-transparent",
   secondary: "bg-ground text-ink border-line hover:bg-raised",
   ghost: "text-muted border-transparent hover:bg-raised hover:text-ink",
 };

@@ -134,7 +134,7 @@ fn volume(ui: &mut Ui, sound: &mut Sound) -> bool {
         ui.spacing_mut().slider_rail_height = 3.0;
         ui.spacing_mut().interact_size.y = 22.0;
         let v = ui.visuals_mut();
-        v.selection.bg_fill = INK;
+        v.selection.bg_fill = theme::accent();
         v.widgets.inactive.bg_fill = LINE;
         v.widgets.hovered.bg_fill = INK;
         v.widgets.active.bg_fill = INK;

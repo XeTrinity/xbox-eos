@@ -25,7 +25,7 @@ export function Sidebar({ onOpen, on, playing }: Props) {
       </div>
       <nav className="flex-1 space-y-0.5 p-2">
         <div className={clsx(row, "bg-raised")} aria-current="page">
-          <LayoutGrid className="size-4 shrink-0" />
+          <LayoutGrid className="size-4 shrink-0 text-accent" />
           <span className="max-[760px]:hidden">Library</span>
         </div>
         {elsewhere.map(({ page, name, icon: Icon }) => (

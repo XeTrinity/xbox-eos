@@ -7,6 +7,8 @@ use eframe::egui::{
     epaint, vec2,
 };
 pub use lucide_icons::Icon;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use xe_boot::settings::Accent;
 
 pub const GROUND: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
 pub const PANEL: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
@@ -19,6 +21,28 @@ pub const GOOD: Color32 = Color32::from_rgb(0x62, 0xC0, 0x73);
 pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xB2, 0x24);
 pub const BAD: Color32 = Color32::from_rgb(0xFF, 0x61, 0x66);
 pub const CORNER: u8 = 2;
+
+static ACCENT: AtomicU32 = AtomicU32::new(0);
+
+/// The colour the user has chosen for what can be pressed or is chosen.
+pub fn accent() -> Color32 {
+    let [_, r, g, b] = ACCENT.load(Relaxed).to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+fn on_accent() -> Color32 {
+    let [_, r, g, b] = ACCENT.load(Relaxed).to_be_bytes();
+    let [r, g, b] = Accent([r, g, b]).text().0;
+    Color32::from_rgb(r, g, b)
+}
+
+pub fn set_accent(ctx: &egui::Context, Accent([r, g, b]): Accent) {
+    ACCENT.store(u32::from_be_bytes([0, r, g, b]), Relaxed);
+    ctx.all_styles_mut(|s| {
+        s.visuals.hyperlink_color = accent();
+        s.visuals.widgets.active.bg_stroke.color = accent();
+    });
+}
 
 pub fn title(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("title".into()))
@@ -74,7 +98,6 @@ pub fn install(ctx: &egui::Context) {
         v.override_text_color = None;
         v.selection.bg_fill = Color32::from_rgb(0x3A, 0x3A, 0x3A);
         v.selection.stroke = Stroke::new(1.0, INK);
-        v.hyperlink_color = INK;
         v.warn_fg_color = WARN;
         v.error_fg_color = BAD;
         let w = &mut v.widgets;
@@ -82,7 +105,7 @@ pub fn install(ctx: &egui::Context) {
             (&mut w.noninteractive, PANEL, LINE, INK),
             (&mut w.inactive, RAISED, Color32::TRANSPARENT, INK),
             (&mut w.hovered, LINE, Color32::TRANSPARENT, INK),
-            (&mut w.active, LINE, BLUE, INK),
+            (&mut w.active, LINE, Color32::TRANSPARENT, INK),
             (&mut w.open, LINE, Color32::TRANSPARENT, INK),
         ] {
             w.bg_fill = fill;
@@ -109,7 +132,7 @@ pub fn small(text: impl Into<String>) -> RichText {
 
 /// The one button on a page that does what the page is for.
 pub fn primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).font(bold(14.0)).color(GROUND)).fill(INK).min_size(vec2(0.0, 32.0))
+    egui::Button::new(RichText::new(text).font(bold(14.0)).color(on_accent())).fill(accent()).min_size(vec2(0.0, 32.0))
 }
 
 /// A part of a page that stands out from its ground.

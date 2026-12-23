@@ -11,7 +11,8 @@ export type Game = {
   picture: string | null;
 };
 
-export type Library = { ready: boolean; games: Game[] };
+/** The colours are `#rrggbb`. */
+export type Library = { ready: boolean; accent: string; on_accent: string; games: Game[] };
 export type Running = { disc: string | null };
 /** Pages the emulator's own window still has. */
 export type OldPage = "drives" | "console" | "settings";

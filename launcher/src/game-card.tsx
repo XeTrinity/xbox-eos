@@ -50,7 +50,7 @@ export function GameCard({ game, playing, busy, onPlay }: Props) {
             onClick={onPlay}
             onDoubleClick={(e) => e.stopPropagation()}
             aria-label={`Play ${game.title}`}
-            className="group-hover:bg-ink group-hover:text-ground group-hover:hover:bg-ink/85"
+            className="group-hover:bg-accent group-hover:text-on-accent group-hover:hover:bg-accent/85"
           >
             <Play className="fill-current" />
             Play

@@ -26,6 +26,9 @@ export function App() {
   const look = useCallback(async () => {
     const [found, on] = await Promise.all([native.library(), native.running()]);
     setLibrary(found);
+    const { style } = document.documentElement;
+    style.setProperty("--color-accent", found.accent);
+    style.setProperty("--color-on-accent", found.on_accent);
     setRunning(on);
   }, []);
 

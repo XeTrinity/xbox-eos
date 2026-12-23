@@ -14,7 +14,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::BootConfig;
 use xe_boot::games::Kind;
-use xe_boot::settings::Settings;
+use xe_boot::settings::{Accent, Settings};
 use xe_boot::shelf::{self, Shelf};
 
 use console::Console;
@@ -38,6 +38,8 @@ struct Game {
 struct Library {
     /// Whether the console's files are there.
     ready: bool,
+    accent: Accent,
+    on_accent: Accent,
     games: Vec<Game>,
 }
 
@@ -59,7 +61,7 @@ fn library(home: State<'_, Home>) -> Library {
         };
         Game { path: e.path, title: e.title, bytes: e.bytes, disc: e.disc, kind, trouble, picture }
     });
-    Library { ready: has_console(home), games: games.collect() }
+    Library { ready: has_console(home), accent: settings.accent, on_accent: settings.accent.text(), games: games.collect() }
 }
 
 /// Let the user choose one more folder with disc images.

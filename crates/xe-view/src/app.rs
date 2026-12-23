@@ -130,6 +130,7 @@ impl App {
         theme::install(ctx);
         let home = options.home.clone();
         let (settings, trouble) = Settings::load(&home);
+        theme::set_accent(ctx, settings.accent);
         let mut sound = Sound::new(settings.mute || options.mute);
         sound.volume = settings.volume;
         let setup = Setup::new(&home);
@@ -540,7 +541,7 @@ impl App {
                 ui.add_space(6.0);
                 if here {
                     let y = r.rect.bottom() - 1.0;
-                    ui.painter().hline(r.rect.x_range().shrink(14.0), y, egui::Stroke::new(2.0, INK));
+                    ui.painter().hline(r.rect.x_range().shrink(14.0), y, egui::Stroke::new(2.0, theme::accent()));
                 }
                 if r.clicked() {
                     to = Some(page);
@@ -615,7 +616,7 @@ impl App {
         for i in 0..steps {
             let lit = ctx.animate_bool_with_time(egui::Id::unique(("step", i)), i <= reached, 0.3);
             let at = Rect::from_min_size(pos2(x - TRACK * 0.5 + i as f32 * step, y + 84.0), vec2(step - 3.0, 3.0));
-            p.rect_filled(at, 0.0, LINE.lerp_to_gamma(INK, lit));
+            p.rect_filled(at, 0.0, LINE.lerp_to_gamma(theme::accent(), lit));
         }
         // The console does not start a disc by itself.
         if game.is_some() {

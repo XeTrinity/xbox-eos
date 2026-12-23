@@ -9,7 +9,7 @@ use crate::app::Act;
 use crate::input::{self, CONTROLS, Control, Controls, Input, RESERVED};
 use crate::job::{self, Picked};
 use crate::pad_view;
-use xe_boot::settings::Settings;
+use xe_boot::settings::{Accent, Settings};
 use crate::sound::Sound;
 use crate::theme::{self, Icon, MUTED, INK, muted, small};
 
@@ -18,6 +18,8 @@ pub struct Page {
     /// The control that is waiting for a key or a button.
     asking: Option<usize>,
     picking: Option<Picked>,
+    /// A colour is being mixed, and kept once the mouse lets go.
+    mixing: bool,
 }
 
 pub struct World<'a> {
@@ -85,6 +87,11 @@ impl Page {
             egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 40 }).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(900.0));
                 ui.label(RichText::new("Settings").font(theme::title(23.0)));
+                section(ui, "Accent colour", |ui| {
+                    if self.accent(ui, s) {
+                        acts.push(Act::Keep);
+                    }
+                });
                 section(ui, "Controller", |ui| {
                     if self.controller(ui, s, w.input, w.controls) {
                         acts.push(Act::Keep);
@@ -166,6 +173,36 @@ impl Page {
             });
         });
         acts
+    }
+
+    fn accent(&mut self, ui: &mut Ui, s: &mut Settings) -> bool {
+        let before = s.accent;
+        ui.horizontal(|ui| {
+            for (name, a) in Accent::ALL {
+                let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+                let chosen = s.accent == a;
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
+                let [red, green, blue] = a.0;
+                ui.painter().rect_filled(rect.shrink(4.0), theme::CORNER, egui::Color32::from_rgb(red, green, blue));
+                if chosen || r.hovered() || r.has_focus() {
+                    let edge = egui::Stroke::new(1.5, if chosen { INK } else { MUTED });
+                    ui.painter().rect_stroke(rect, theme::CORNER, edge, egui::StrokeKind::Inside);
+                }
+                if r.on_hover_text(name).clicked() {
+                    s.accent = a;
+                }
+            }
+            ui.add_space(8.0);
+            let l = ui.label("Your own");
+            ui.color_edit_button_srgb(&mut s.accent.0).labelled_by(l.id);
+        });
+        if s.accent != before {
+            theme::set_accent(ui.ctx(), s.accent);
+            self.mixing = true;
+        }
+        let settled = self.mixing && !ui.input(|i| i.pointer.any_down());
+        self.mixing &= !settled;
+        settled
     }
 
     /// Take the key or button that was asked for. Returns whether something

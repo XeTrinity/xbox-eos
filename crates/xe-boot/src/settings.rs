@@ -8,9 +8,58 @@ use serde::{Deserialize, Serialize};
 
 const FILE: &str = "settings.toml";
 
+/// The colour of what can be pressed or is chosen, `#rrggbb` in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Accent(pub [u8; 3]);
+
+impl Accent {
+    pub const ALL: [(&str, Accent); 8] = [
+        ("Blue", Accent([0x52, 0xA8, 0xFF])),
+        ("Violet", Accent([0xA7, 0x8B, 0xFA])),
+        ("Pink", Accent([0xF4, 0x72, 0xB6])),
+        ("Red", Accent([0xFF, 0x6B, 0x6B])),
+        ("Orange", Accent([0xFF, 0x98, 0x4A])),
+        ("Green", Accent([0x5C, 0xCB, 0x74])),
+        ("Teal", Accent([0x2D, 0xD4, 0xBF])),
+        ("White", Accent([0xED, 0xED, 0xED])),
+    ];
+
+    /// The colour for text on it: near black or white, whichever stands out
+    /// more.
+    pub fn text(self) -> Accent {
+        let linear = self.0.map(|c| f32::from(c) / 255.0).map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
+        let light = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+        Accent(if light > 0.18 { [0x0A; 3] } else { [0xFF; 3] })
+    }
+}
+
+impl Default for Accent {
+    fn default() -> Self {
+        Self::ALL[0].1
+    }
+}
+
+impl From<Accent> for String {
+    fn from(Accent([r, g, b]): Accent) -> String {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl TryFrom<String> for Accent {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        let digits = s.strip_prefix('#').filter(|d| d.len() == 6 && d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let n = digits.and_then(|d| u32::from_str_radix(d, 16).ok()).ok_or_else(|| format!("{s} is not a colour like #52a8ff"))?;
+        Ok(Accent([(n >> 16) as u8, (n >> 8) as u8, n as u8]))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub accent: Accent,
     pub volume: f32,
     pub mute: bool,
     /// Draw without the graphics card.
@@ -35,6 +84,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            accent: Accent::default(),
             volume: 0.7,
             mute: false,
             software: false,
@@ -119,6 +169,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("xe-view-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let s = Settings {
+            accent: Accent([1, 0xA2, 0xFF]),
             volume: 0.25,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),
