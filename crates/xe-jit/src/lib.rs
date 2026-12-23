@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 use cache::{Cache, Hash};
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::ExternalName;
+use cranelift_codegen::ir::{ExternalName, MaybeRelSourceLoc, SourceLoc};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{MachReloc, RelocTarget};
@@ -39,7 +39,7 @@ use xe_cpu::{Bus, Halt, Thread, msr};
 
 pub use region::PAGE;
 use region::Region;
-use translate::{BAIL, Input, SYMBOLS, Symbol};
+use translate::{BAIL, Input, PREFETCH, SYMBOLS, Symbol};
 
 /// The machine state compiled code depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -597,7 +597,11 @@ impl Compiler {
             Ok(c) => c,
             Err(e) => panic!("{:?}\n{}", e.inner, e.func.display()),
         };
-        let bytes = code.code_buffer().to_vec();
+        let mut bytes = code.code_buffer().to_vec();
+        let marks = PREFETCH.map(|m| MaybeRelSourceLoc::abs(SourceLoc::new(m)));
+        for s in code.buffer.get_srclocs_sorted().iter().filter(|s| marks.contains(&s.loc)) {
+            translate::make_prefetch(&mut bytes[s.start as usize..s.end as usize]);
+        }
         let relocs = code.buffer.relocs().to_vec();
         let names = self.cctx.func.params.user_named_funcs();
         let symbols = relocs.iter().map(|r| match r {

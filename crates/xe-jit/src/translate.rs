@@ -162,6 +162,22 @@ pub enum Symbol {
 
 pub const SYMBOLS: usize = 6;
 
+/// Marks on two loads in a row that are to become prefetches, which Cranelift
+/// does not know. The mark goes on to the end of what the register allocator
+/// puts behind them, so they need different ones.
+pub const PREFETCH: [u32; 2] = [1, 2];
+
+/// Make a prefetch of the load of a byte that `code` starts with.
+pub fn make_prefetch(code: &mut [u8]) {
+    let rex = (code[0] & 0xF0 == 0x40) as usize;
+    let [escape, opcode, modrm, ..] = &mut code[rex..] else { panic!("no load") };
+    // movzx
+    assert_eq!((*escape, *opcode), (0x0F, 0xB6));
+    *opcode = 0x18;
+    // To all levels: prefetcht0.
+    *modrm = *modrm & !0x38 | 1 << 3;
+}
+
 pub struct Input<'a> {
     pub words: &'a [u32; PAGE],
     pub region: &'a Region,
@@ -980,6 +996,25 @@ impl Tr<'_, '_> {
         (self.b.ins().icmp(IntCC::Equal, tag, want), entry)
     }
 
+    /// Have the host fetch the 128 bytes around `ea`. Being about the wrong
+    /// page does no harm, so nothing is checked.
+    fn prefetch(&mut self, ea: &Ea) {
+        if !cfg!(target_arch = "x86_64") {
+            return;
+        }
+        let ea = self.address(ea);
+        let (_, entry) = self.lookup(ea, 1, false);
+        let f = self.state_flags();
+        let add = self.b.ins().load(I64, f, entry, offset_of!(Fast, add) as i32);
+        let host = self.b.ins().iadd(ea, add);
+        let host = self.b.ins().band_imm_s(host, -128);
+        for (at, mark) in [0, 64].into_iter().zip(PREFETCH) {
+            self.b.set_srcloc(ir::SourceLoc::new(mark));
+            self.b.ins().uload8(I64, MemFlagsData::new(), host, at);
+        }
+        self.b.set_srcloc(ir::SourceLoc::default());
+    }
+
     /// The host address of `ea`. Leaves the current position in the block
     /// where the page is known, with the slow path's still to be filled:
     /// (host address, slow block).
@@ -1764,7 +1799,11 @@ impl Tr<'_, '_> {
             598 if i.0 >> 21 & 3 == 0 => {
                 self.b.ins().fence();
             }
-            54 | 86 | 246 | 278 | 598 | 854 => {}
+            246 | 278 => {
+                let ea = self.indexed(i);
+                self.prefetch(&ea);
+            }
+            54 | 86 | 598 | 854 => {}
             1014 => {
                 let ea = self.indexed(i);
                 self.clear_line(ea);

@@ -85,6 +85,10 @@ The viewer plays the console's sound: M mutes, `-` and `=` change the volume,
 console, the sound has gaps. `xeos boot --wav FILE.wav` writes
 the same sound without either.
 
+The first time a game does something, its code and shaders have to be
+translated, which can make it stutter. They are kept in `user/cache` for the
+next launch. It can be deleted at any time.
+
 ### Hard drive and discs
 
 `xeos disk create` makes a blank 20 GB drive that takes only the space the
