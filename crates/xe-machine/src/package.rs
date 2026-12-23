@@ -135,8 +135,7 @@ impl Package {
         if v.exists(&[&place[..], &[&self.file]].concat())? {
             return Err(Error::new(ErrorKind::AlreadyExists, "it is on this hard drive already"));
         }
-        // 2008-01-01, for want of a date in the package.
-        let dates: [u8; 12] = std::array::from_fn(|i| [0x38, 0x21, 0, 0][i % 4]);
+        let dates = crate::fatx::SOME_DAY;
         if let Some(disc) = &self.disc {
             let (need, free) = (disc.bytes + (64 << 20), v.free_bytes());
             if free < need {

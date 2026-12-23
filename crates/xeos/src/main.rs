@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use xe_machine::{disk_image::DiskImage, fatx};
 use xe_nand::{Keys, Nand};
 
 const USAGE: &str = "\
@@ -31,12 +32,13 @@ USAGE:
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
-                      make a blank hard drive, by default 20 GB; the file
-                      only takes the space that is used
+                      make an empty hard drive, by default 20 GB, formatted as
+                      the console does it; the file only takes the space that
+                      is used
+  xeos disk list FILE list the files on a hard drive
   xeos disk install FILE PACKAGE
                       copy a signed package (a game, demo or add-on from a
-                      console's drive, or an .xcp) to a hard drive that the
-                      console has formatted
+                      console's drive, or an .xcp) to a hard drive
 
 --rtc sets the console's clock (UTC) at power-on, by default to the computer's
 time. Runs from power-on only repeat exactly with the same --rtc.
@@ -119,6 +121,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["boot"] => boot(&o),
         ["setup", paths @ ..] if !paths.is_empty() => setup(&o, paths),
         ["disk", "create", file] => disk_create(&o, file),
+        ["disk", "list", file] => disk_list(file),
         ["disk", "install", file, game] => disk_install(file, game),
         [] | ["help"] => {
             println!("{USAGE}");
@@ -299,13 +302,40 @@ fn disk_create(o: &Opts, file: &str) -> Result<(), String> {
     if !(8..=2000).contains(&gb) {
         return Err("--gb wants 8 to 2000 (the console keeps about 5 GB for itself)".into());
     }
-    xe_machine::disk_image::DiskImage::create(Path::new(file), gb * 1_000_000_000 / 512).map_err(|e| format!("{file}: {e}"))?;
-    println!("made {file}, a blank {gb} GB hard drive; format it in the console's storage settings");
+    let path = Path::new(file);
+    DiskImage::create(path, gb * 1_000_000_000 / 512)
+        .and_then(|()| fatx::format(&mut DiskImage::open(path, false)?))
+        .map_err(|e| format!("{file}: {e}"))?;
+    println!("made {file}, an empty {gb} GB hard drive");
     Ok(())
 }
 
+fn disk_list(file: &str) -> Result<(), String> {
+    fn show(v: &mut fatx::Volume, items: &[fatx::Item], depth: usize) -> std::io::Result<()> {
+        for i in items {
+            if i.directory {
+                println!("{:12}{:depth$}{}/", "", "", i.name);
+                let inside = v.list(i)?;
+                show(v, &inside, depth + 2)?;
+            } else {
+                println!("{:10}  {:depth$}{}", i.size, "", i.name);
+            }
+        }
+        Ok(())
+    }
+    let list = || {
+        let mut disk = DiskImage::open(Path::new(file), true)?;
+        let mut v = fatx::Volume::open(&mut disk, fatx::STORAGE)?;
+        let root = v.root()?;
+        show(&mut v, &root, 0)?;
+        println!("{} MB free of {}", v.free_bytes() / 1_000_000, v.bytes() / 1_000_000);
+        Ok(())
+    };
+    list().map_err(|e: std::io::Error| format!("{file}: {e}"))
+}
+
 fn disk_install(file: &str, game: &str) -> Result<(), String> {
-    let mut disk = xe_machine::disk_image::DiskImage::open(Path::new(file), false).map_err(|e| format!("{file}: {e}"))?;
+    let mut disk = DiskImage::open(Path::new(file), false).map_err(|e| format!("{file}: {e}"))?;
     let package = xe_machine::package::Package::open(Path::new(game)).map_err(|e| format!("{game}: {e}"))?;
     println!("{} ({:08X})", package.name, package.title);
     if !package.licensed() {

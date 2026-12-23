@@ -80,7 +80,7 @@ impl DiskImage {
     pub fn open(path: &Path, scratch: bool) -> Result<Self> {
         let mut file = OpenOptions::new().read(true).write(!scratch).open(path)?;
         let len = file.metadata()?.len();
-        let not_ours = || invalid("not a drive image made by `xeos disk create`; refusing to use it");
+        let not_ours = || invalid("not a hard drive made by xbox-eos; refusing to use it");
         let sectors = len.checked_sub(TRAILER).filter(|n| n.is_multiple_of(CHUNK)).ok_or_else(not_ours)? / SECTOR as u64;
         let mut t = [0u8; 60];
         file.seek(SeekFrom::Start(len - TRAILER))?;

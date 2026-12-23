@@ -25,7 +25,7 @@ pub struct BootConfig {
     pub stub_regs: Vec<(u64, u64)>,
     /// How many recent instructions the machine remembers.
     pub trace_len: usize,
-    /// A hard drive made by `xeos disk create`.
+    /// A hard drive made by [`DiskImage::create`].
     pub hdd: Option<PathBuf>,
     /// Keep the hard drive file as it is; writes last as long as the machine.
     pub hdd_scratch: bool,
