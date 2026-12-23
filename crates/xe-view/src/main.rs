@@ -31,7 +31,7 @@ const USAGE: &str = "\
 xe-view: the console in a window
 
 Without options it opens on your library. These start the console at once:
-  --disc FILE.iso      with this disc in the drive
+  FILE.iso             with this disc in the drive (or: --disc FILE.iso)
   --hdd FILE           with this hard drive; --hdd-scratch leaves its file as it
                        is, and keeps what the console writes in saved states
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
@@ -41,20 +41,20 @@ Without options it opens on your library. These start the console at once:
   --paused             but do not let it run yet
   --one-thread         with the CPU threads taking turns, so that runs repeat
   --strict             and stop at the first access to missing hardware
-  --renderer software  without the graphics card (or: gpu)
-  --mute               without sound
   --dev                in the developer view
-  --stats small|full   with frame times over the picture, as F3 shows them
   --pad AT:NAME=TO,... and move controls at these seconds of the console's time
   --bench SECONDS [--warm SECONDS] [--out FILE]
                        and measure frame times after a while, leave a report at
                        FILE and every frame in FILE.csv, and exit
 
+  --renderer software  draw without the graphics card (or: gpu)
+  --mute               no sound this time
+  --stats small|full   show frame times over the picture, as F3 does
   --look PATH          (again and again) give the console page these files
   --user DIR           keep settings and console files there
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
-  --page library|console  --size WIDTHxHEIGHT
+  --page library|drives|console|settings  --size WIDTHxHEIGHT
                        open the window there and like that; with a page, the console
                        waits to be started";
 
@@ -110,9 +110,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             // What used to be asked for with --lax is the rule now.
             "--lax" => {}
             "--strict" => o.strict = true,
-            "--mute" => o.mute = true,
             "--dev" => o.developer = true,
-            "--stats" => o.stats = if value()? == "small" { perf::Panel::Small } else { perf::Panel::Full },
             "--bench" => length = Some(seconds(value()?)?),
             "--warm" => warm = seconds(value()?)?,
             "--out" => out = value()?,
@@ -124,14 +122,17 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 };
                 o.script = value()?.split(',').map(event).collect::<Option<_>>().ok_or("--pad needs SECONDS:NAME=TO,...")?;
             }
-            "--renderer" => match value()?.as_str() {
-                "gpu" => {}
-                "software" => o.software = true,
-                other => return Err(format!("--renderer {other}: gpu or software")),
-            },
+            iso if !iso.starts_with('-') && iso.to_lowercase().ends_with(".iso") => o.disc = Some(iso.into()),
             other => {
                 starts = false;
                 match other {
+                    "--mute" => o.mute = true,
+                    "--stats" => o.stats = if value()? == "small" { perf::Panel::Small } else { perf::Panel::Full },
+                    "--renderer" => match value()?.as_str() {
+                        "gpu" => {}
+                        "software" => o.software = true,
+                        other => return Err(format!("--renderer {other}: gpu or software")),
+                    },
                     "--look" => o.look.push(value()?.into()),
                     "--user" => o.home = value()?.into(),
                     "--snap" => o.snap = Some((value()?, 0.0)),
@@ -257,6 +258,9 @@ mod tests {
     #[test]
     fn only_options_about_the_console_start_it() {
         assert!(!options("").unwrap().start);
+        assert!(!options("--mute --renderer software --stats small").unwrap().start);
+        let dropped = options("D:/Games/One.ISO").unwrap();
+        assert!(dropped.start && dropped.disc == Some("D:/Games/One.ISO".into()));
         assert!(!options("--page library --snap a.png --after 2").unwrap().start);
         let o = options("--lax --hdd a.img --disc b.iso --after 3 --snap c.png").unwrap();
         assert!(o.start);

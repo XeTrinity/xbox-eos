@@ -169,7 +169,9 @@ impl App {
             // Whatever the user has put there by hand.
             app.setup.take(ctx, vec![app.home.clone()].into_iter().filter(|h| h.is_dir()).collect());
         }
-        if app.options.start {
+        if app.options.start && !app.ready() {
+            app.say("Set up your console first.", false);
+        } else if app.options.start {
             app.start(app.options.resume.clone());
         }
         if let Some(page) = app.options.page {
