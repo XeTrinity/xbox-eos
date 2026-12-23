@@ -139,6 +139,13 @@ pub struct Thread {
     /// Host addresses of RAM pages for recompiled code. Not part of the
     /// thread's state: refilled on demand, dropped with the translations.
     pub fast: Box<[Fast; FAST_SIZE]>,
+    /// Where recompiled code goes on without returning. An entry counts
+    /// only while the code's page is in `erat_i`.
+    pub chain: Box<[Chain; CHAIN_SIZE]>,
+    /// The part of a valid [`Chain::tag`] above the mode.
+    pub chain_gen: u64,
+    /// Which of the recompiler's code the entries are about.
+    pub chain_epoch: u64,
     /// False while the thread is suspended (never started, or it cleared
     /// its own CTRL[TE] bit). The machine does not schedule it.
     pub running: bool,
@@ -197,6 +204,18 @@ pub struct Fast {
     pub write: u64,
     /// Host address minus effective address.
     pub add: u64,
+}
+
+pub const CHAIN_SIZE: usize = 2048;
+
+/// Recompiled code for a program address.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(32))]
+pub struct Chain {
+    pub pc: u64,
+    /// [`Thread::chain_gen`] | the mode the code is for.
+    pub tag: u64,
+    pub code: u64,
 }
 
 /// A cached translation: tag = EA page << 4 | mode << 1 | valid.
@@ -277,6 +296,9 @@ impl Thread {
             erat_i: Box::new([Erat::default(); ERAT_SIZE]),
             erat_d: Box::new([Erat::default(); ERAT_SIZE]),
             fast: Box::new([Fast::default(); FAST_SIZE]),
+            chain: Box::new([Chain::default(); CHAIN_SIZE]),
+            chain_gen: 0x100,
+            chain_epoch: 0,
             running: true,
             event: None,
             yield_hint: false,
@@ -294,6 +316,7 @@ impl Thread {
         if self.fetch_hrmor != self.sprs[spr::HRMOR as usize] {
             self.fetch_hrmor = self.sprs[spr::HRMOR as usize];
             self.erat_i.fill(Erat::default());
+            self.chain_flush();
         }
     }
 
@@ -301,7 +324,13 @@ impl Thread {
     /// HRMOR, RMOR or LPCR from outside the interpreter.
     pub fn mmu_changed(&mut self) {
         self.erat_i.fill(Erat::default());
+        self.chain_flush();
         self.erat_d_flush();
+    }
+
+    /// Make recompiled code return instead of going on to other code.
+    pub fn chain_flush(&mut self) {
+        self.chain_gen += 0x100;
     }
 
     pub fn erat_d_flush(&mut self) {
@@ -319,7 +348,10 @@ impl Thread {
         }
         let first = (va >> 12) as usize;
         for i in (first..first + pages).map(|p| p & (ERAT_SIZE - 1)) {
-            self.erat_i[i] = Erat::default();
+            if self.erat_i[i].tag != 0 {
+                self.erat_i[i] = Erat::default();
+                self.chain_flush();
+            }
             self.erat_d[i] = Erat::default();
             for f in (i..FAST_SIZE).step_by(ERAT_SIZE) {
                 self.fast[f] = Fast::default();
@@ -397,4 +429,4 @@ state!(TlbEntry { ea, size, pa, slot });
 state!(Thread {
     gpr, fpr, vr, cr, lr, ctr, xer, fpscr, vscr, msr, pc, sprs, tb, reservation, icount, irq, tlb, tlb_way, slb, fetch_hrmor,
     erat_i, erat_d, running, yield_hint, insn,
-} skip { event, fast });
+} skip { event, fast, chain, chain_gen, chain_epoch });
