@@ -12,3 +12,4 @@ xe-cpu = { path = "../xe-cpu" }
 xe-machine = { path = "../xe-machine" }
 xe-boot = { path = "../xe-boot" }
 gilrs = "0.11"
+cpal = "0.18"

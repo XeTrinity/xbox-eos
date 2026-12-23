@@ -29,6 +29,7 @@ well below real time.
 | `xe-gpu` | Xenos GPU: shader interpreter, textures, rasterizer, EDRAM, resolves |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
 | `xe-boot` | Builds a ready-to-boot machine from the user's files |
+| `xe-xma` | XMA audio decoder |
 | `xe-view` | Live viewer: watch the boot (egui) |
 | `xeos` | Command line |
 
@@ -49,6 +50,13 @@ target/release/xeos disasm FILE --offset 0x3e0
 target/release/xeos disk create user/hdd.img   # a blank hard drive
 target/release/xe-view --hdd user/hdd.img --disc FILE.iso
 ```
+
+### Sound
+
+The viewer plays the console's sound: M mutes, `-` and `=` change the volume,
+`--mute` starts it silent. When the emulator runs slower than the console,
+sound comes late and long pieces have gaps. `xeos boot --wav FILE.wav` writes
+the same sound without either.
 
 ### Hard drive and discs
 
