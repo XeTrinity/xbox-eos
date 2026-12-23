@@ -200,10 +200,10 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
         }
         16 => {
             let xo = g.pick(&[
-                21, 23, 87, 279, 341, 343, 149, 151, 215, 407, 532, 534, 790, 660, 662, 918, 535, 599, 663, 727, 983, 20, 150, 1014, 86,
+                21, 23, 87, 279, 341, 343, 149, 151, 215, 407, 532, 534, 790, 660, 662, 918, 535, 599, 663, 727, 983, 20, 150, 84, 214, 1014, 86,
                 598, 533,
             ]);
-            form(31, reg(g), base(g), 4, xo << 1 | (xo == 150) as u32)
+            form(31, reg(g), base(g), 4, xo << 1 | matches!(xo, 150 | 214) as u32)
         }
         17 => {
             let to = at as i64 + g.below(24) as i64 - 8;
@@ -380,7 +380,8 @@ fn check(seed: u64, jit: &mut Jit) {
         let y = run_compiled(jit, &mut b, &mut ram_b, steps, &mut Rng(seed | 1));
         let same = format!("{x:?}") == format!("{y:?}") && a.icount == b.icount && state(&mut a) == state(&mut b) 
             && ram_a.flat.mem == ram_b.flat.mem
-            && ram_a.heard == ram_b.heard;
+            && ram_a.heard == ram_b.heard
+            && a.reservation == b.reservation;
         (same, a, b, x, y)
     };
     const STEPS: u64 = 400;

@@ -150,6 +150,8 @@ enum Fprf {
 pub struct Helpers {
     pub read: usize,
     pub write: usize,
+    pub reserve: usize,
+    pub store_reserved: usize,
     pub interp: usize,
 }
 
@@ -1751,6 +1753,26 @@ impl Tr<'_, '_> {
             1014 => {
                 let ea = self.indexed(i);
                 self.clear_line(ea);
+            }
+            20 | 84 | 150 | 214 => {
+                let ea = self.indexed(i);
+                let ea = self.address(&ea);
+                let size = self.imm(if matches!(x, 20 | 150) { 4 } else { 8 });
+                let store = matches!(x, 150 | 214);
+                let v = if store { self.get(rt) } else { self.imm(0) };
+                let helpers = self.input.helpers;
+                self.slow_as(if store { helpers.store_reserved } else { helpers.reserve }, ea, size, v);
+                let f = self.state_flags();
+                let v = self.b.ins().load(I64, f, self.ctx, offset_of!(Ctx, value) as i32);
+                if store {
+                    let ok = self.low(v);
+                    let ok = self.b.ins().ishl_imm_u(ok, 1);
+                    let so = self.get(SO);
+                    let c = self.b.ins().bor(ok, so);
+                    self.set(CR, c);
+                } else {
+                    self.set(rt, v);
+                }
             }
             _ => return self.op31_vmx(i, x),
         }
