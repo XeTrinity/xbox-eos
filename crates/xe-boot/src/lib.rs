@@ -3,6 +3,8 @@
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
+pub mod setup;
+
 use std::path::{Path, PathBuf};
 
 use xe_machine::{Machine, Soc, disc::Disc, disk_image::DiskImage, fuses};
@@ -46,6 +48,18 @@ impl Default for BootConfig {
             hdd_scratch: false,
             disc: None,
             rtc: None,
+        }
+    }
+}
+
+impl BootConfig {
+    /// The console whose files are in `dir`.
+    pub fn in_folder(dir: &Path) -> Self {
+        BootConfig {
+            nand: find_default_nand(dir).unwrap_or_else(|| dir.join("nand.bin")),
+            keys: dir.join("keys.toml"),
+            fuses: dir.join("fuses.txt"),
+            ..Default::default()
         }
     }
 }

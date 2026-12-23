@@ -9,6 +9,9 @@ const USAGE: &str = "\
 xeos: Xbox 360 low-level emulator tools
 
 USAGE:
+  xeos setup PATH...  [--to DIR]
+                      tell what files are and whether they make a console;
+                      with --to, keep copies of what is needed in DIR
   xeos nand [info]    [--nand FILE] [--keys FILE]   inspect a NAND dump
   xeos nand extract   [--nand FILE] [--keys FILE] [--out DIR]
                       write decrypted keyvault and bootloaders
@@ -114,6 +117,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["nand", "extract"] => nand_extract(&o),
         ["disasm", file] => disasm(&o, file),
         ["boot"] => boot(&o),
+        ["setup", paths @ ..] if !paths.is_empty() => setup(&o, paths),
         ["disk", "create", file] => disk_create(&o, file),
         ["disk", "install", file, game] => disk_install(file, game),
         [] | ["help"] => {
@@ -121,6 +125,29 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(format!("unknown command\n\n{USAGE}")),
+    }
+}
+
+fn setup(o: &Opts, paths: &[&str]) -> Result<(), String> {
+    use xe_boot::setup::{Collection, State};
+    let mut c = Collection::default();
+    paths.iter().for_each(|p| c.add(Path::new(p)));
+    for (path, what) in c.found.iter().chain(&c.refused) {
+        println!("{}: {what}", path.display());
+    }
+    let v = c.verdict();
+    println!();
+    for (name, state) in [("NAND backup", &v.nand), ("Fuses", &v.fuses), ("1BL key", &v.onebl), ("Security value (for games)", &v.security_value)] {
+        match state {
+            State::Good(what) => println!("{name}: ok. {what}"),
+            State::Missing => println!("{name}: missing"),
+            State::Bad(why) => println!("{name}: {why}"),
+        }
+    }
+    v.warnings.iter().for_each(|w| println!("warning: {w}"));
+    match o.get("to") {
+        Some(dir) => c.store(&v, Path::new(dir)),
+        None => Ok(()),
     }
 }
 

@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 xe-nand = { path = "../xe-nand" }
 xe-machine = { path = "../xe-machine" }
+xe-crypto = { path = "../xe-crypto" }

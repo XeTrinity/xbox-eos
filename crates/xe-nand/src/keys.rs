@@ -1,7 +1,7 @@
 //! The user's keys, from `keys.toml`. Only a flat `name = "hex"` subset of
 //! TOML is accepted, which is all this file needs.
 
-use xe_crypto::parse_hex;
+use xe_crypto::{hex, parse_hex};
 
 #[derive(Debug, Clone, Default)]
 pub struct Keys {
@@ -56,6 +56,19 @@ impl Keys {
             }
         }
         Ok(k)
+    }
+
+    /// The text [`Keys::parse`] reads.
+    pub fn write(&self) -> String {
+        let value = self.security_value.map(u64::to_be_bytes);
+        let all: [(&str, Option<&[u8]>); 5] = [
+            ("cpu_key", self.cpu.as_ref().map(|k| &k[..])),
+            ("dvd_key", self.dvd.as_ref().map(|k| &k[..])),
+            ("onebl_key", self.onebl.as_ref().map(|k| &k[..])),
+            ("rom_pubkey", self.rom_pubkey.as_deref()),
+            ("security_value", value.as_ref().map(|v| &v[..])),
+        ];
+        all.iter().filter_map(|(name, k)| Some(format!("{name} = \"{}\"\n", hex((*k)?)))).collect()
     }
 }
 

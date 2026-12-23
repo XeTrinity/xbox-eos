@@ -1,0 +1,468 @@
+//! Works out what the files and typed keys a user brings are, whether they
+//! belong together, and what is still missing to start their console.
+
+use std::path::{Path, PathBuf};
+
+use xe_crypto::parse_hex;
+use xe_machine::fuses;
+use xe_nand::{Keys, Nand, NandImage, boot};
+
+type Key = [u8; 16];
+
+const SMALLEST_NAND: u64 = 1 << 20;
+const LARGEST_NAND: u64 = 600 << 20;
+const LARGEST_TEXT: u64 = 1 << 20;
+/// How many files of a folder are looked at.
+const MOST_FILES: usize = 20_000;
+
+/// A NAND backup by its own merits: nothing here depends on the keys.
+pub struct Backup {
+    pub path: PathBuf,
+    /// The size of the chip without spare data, in MB.
+    pub megabytes: usize,
+    /// Pages whose check bytes are wrong.
+    pub damaged: usize,
+    /// Shorter or longer than the chips consoles have.
+    pub odd_size: bool,
+    nand: Nand,
+    raw: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Label {
+    Cpu,
+    OneBl,
+    /// Typed, and nothing said what it is.
+    Typed,
+    /// The same in a file, which may be about something else.
+    Stray,
+}
+
+/// Everything found so far.
+#[derive(Default)]
+pub struct Collection {
+    backups: Vec<Backup>,
+    keys: Vec<(Label, Key)>,
+    fuses: Vec<[u64; 12]>,
+    security_values: Vec<u64>,
+    rom_pubkey: Option<Vec<u8>>,
+    /// What each file that was of use is, in the order they came.
+    pub found: Vec<(PathBuf, String)>,
+    /// Files that look right and are not, with the reason.
+    pub refused: Vec<(PathBuf, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// Here and checked, with what is known about it.
+    Good(String),
+    Missing,
+    /// Here, but it cannot be used.
+    Bad(String),
+}
+
+impl State {
+    pub fn good(&self) -> bool {
+        matches!(self, State::Good(_))
+    }
+}
+
+/// What a console needs, each checked against the others.
+pub struct Verdict {
+    pub nand: State,
+    pub fuses: State,
+    pub onebl: State,
+    /// Only games need it.
+    pub security_value: State,
+    /// Things that may go wrong later.
+    pub warnings: Vec<String>,
+    backup: Option<usize>,
+    rows: Option<[u64; 12]>,
+    keys: Keys,
+}
+
+impl Verdict {
+    /// Whether the console can be started.
+    pub fn ready(&self) -> bool {
+        self.nand.good() && self.fuses.good() && self.onebl.good()
+    }
+}
+
+/// The key with its last 22 bits, which check the others, worked out anew.
+fn with_check_bits(key: &Key) -> Key {
+    const COUNTED: usize = 106;
+    let (mut out, mut check, mut parity) = (*key, 0u32, 0);
+    for n in 0..128 {
+        let bit = if n < COUNTED {
+            let bit = (key[n / 8] >> (n % 8) & 1) as u32;
+            check ^= bit;
+            check ^= if check & 1 != 0 { 0x36_0325 } else { 0 };
+            bit
+        } else if n < 127 {
+            check & 1
+        } else {
+            parity
+        };
+        parity ^= bit;
+        check >>= 1;
+        out[n / 8] = out[n / 8] & !(1 << (n % 8)) | (bit as u8) << (n % 8);
+    }
+    out
+}
+
+/// Whether the bits of a CPU key agree with its own check bits, which rules
+/// out typing mistakes.
+pub fn valid_cpu_key(key: &Key) -> bool {
+    let counted = key[..13].iter().map(|b| b.count_ones()).sum::<u32>() + (key[13] & 3).count_ones();
+    counted == 53 && with_check_bits(key) == *key
+}
+
+fn hex_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
+    line.split(|c: char| !c.is_ascii_alphanumeric()).map(move |w| {
+        let at = w.as_ptr() as usize - line.as_ptr() as usize;
+        let digits = w.strip_prefix("0x").unwrap_or(w);
+        (at, if digits.bytes().all(|b| b.is_ascii_hexdigit()) { digits } else { "" })
+    })
+}
+
+fn read_fuses(text: &str) -> Option<[u64; 12]> {
+    let mut rows = [None; 12];
+    for line in text.lines() {
+        let Some((_, rest)) = line.to_ascii_lowercase().split_once("fuseset").map(|(a, b)| (a.len(), b.to_string())) else { continue };
+        let (n, value) = rest.split_once(':')?;
+        let row = rows.get_mut(n.trim().parse::<usize>().ok()?)?;
+        let value = hex_words(value).find(|w| w.1.len() == 16)?.1;
+        let value = u64::from_str_radix(value, 16).ok();
+        // A tool's guess at the fuses lists one row twice.
+        if row.is_some() && *row != value {
+            return None;
+        }
+        *row = value;
+    }
+    let rows: Vec<u64> = rows.into_iter().collect::<Option<_>>()?;
+    rows.try_into().ok()
+}
+
+impl Collection {
+    /// Take in a file, or every file in a folder and the folders in it.
+    pub fn add(&mut self, path: &Path) {
+        let mut left = MOST_FILES;
+        self.walk(path, &mut left, true);
+    }
+
+    fn walk(&mut self, path: &Path, left: &mut usize, asked_for: bool) {
+        if !path.is_dir() {
+            return self.file(path, asked_for);
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return self.refused.push((path.into(), "this folder cannot be opened".into()));
+        };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort_by_key(|p| (p.is_dir(), p.clone()));
+        for p in entries {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
+            // A link may lead back to where it is.
+            if !p.is_symlink() {
+                self.walk(&p, left, false);
+            }
+        }
+    }
+
+    fn file(&mut self, path: &Path, asked_for: bool) {
+        use std::io::Read;
+        let mut refuse = |why: String| self.refused.push((path.into(), why));
+        let opened = std::fs::File::open(path).and_then(|f| Ok((f.metadata()?.len(), f)));
+        let (len, file) = match opened {
+            Ok(f) => f,
+            Err(e) => return if asked_for { refuse(format!("it cannot be read: {e}")) },
+        };
+        let mut start = Vec::new();
+        if (&file).take(0x8000).read_to_end(&mut start).is_err() {
+            return;
+        }
+        if start.starts_with(&[0xFF, 0x4F]) || start.starts_with(&[0x0F, 0x4F]) {
+            if len < SMALLEST_NAND * 8 {
+                return refuse("only the start of a NAND, as tools make it to install XeLL. The whole backup is needed.".into());
+            }
+            if len > LARGEST_NAND {
+                return refuse("starts like a NAND backup, but is far too large".into());
+            }
+            return match std::fs::read(path).map_err(|e| e.to_string()).and_then(|raw| self.backup(path, raw)) {
+                Ok(()) => {}
+                Err(e) => self.refused.push((path.into(), e)),
+            };
+        }
+        if len == 0x8000 && self.boot_rom(&start) {
+            return self.found.push((path.into(), "boot ROM, with the 1BL key".into()));
+        }
+        let text = (len <= LARGEST_TEXT).then(|| std::fs::read(path).ok().filter(|t| !t.contains(&0))).flatten();
+        let mut what = Vec::new();
+        if let Some(t) = text.map(|t| String::from_utf8_lossy(&t).into_owned()) {
+            what = self.text(&t);
+            if what.is_empty() {
+                what.extend(self.bare(&t, Label::Stray).filter(|w| *w != "key").map(str::to_string));
+            }
+        }
+        if !what.is_empty() {
+            self.found.push((path.into(), what.join(", ")));
+        } else if asked_for {
+            self.refused.push((path.into(), "not a NAND backup, and there is no key or fuse listing in it".into()));
+        }
+    }
+
+    fn backup(&mut self, path: &Path, raw: Vec<u8>) -> Result<(), String> {
+        if self.backups.iter().any(|b| b.raw == raw) {
+            self.found.push((path.into(), "the same NAND backup again".into()));
+            return Ok(());
+        }
+        let nand = Nand::open(raw.clone(), &Keys::default())?;
+        if nand.chain.loaders.is_empty() {
+            return Err("a NAND backup without a bootloader in it: the backup is damaged".into());
+        }
+        let size = nand.image.data.len();
+        let megabytes = size >> 20;
+        let damaged = nand.image.check_edc().map_or(0, |r| r.bad_pages.len());
+        let odd_size = !matches!(size, 0x100_0000 | 0x300_0000 | 0x400_0000 | 0x1000_0000 | 0x2000_0000);
+        self.found.push((path.into(), format!("NAND backup, {megabytes} MB")));
+        self.backups.push(Backup { path: path.into(), megabytes, damaged, odd_size, nand, raw });
+        Ok(())
+    }
+
+    /// Take the key out of a dump of the processor's boot ROM.
+    fn boot_rom(&mut self, rom: &[u8]) -> bool {
+        let table = u32::from_be_bytes(rom[0xFC..0x100].try_into().unwrap()) as usize;
+        let Some(table) = rom.get(table..table + 0x158) else { return false };
+        let key: Key = table[0x148..].try_into().unwrap();
+        if table[..0x110].iter().filter(|&&b| b == 0).count() > 0x80 || key == [0; 16] {
+            return false;
+        }
+        self.keys.push((Label::OneBl, key));
+        self.rom_pubkey = Some(table[..0x110].to_vec());
+        true
+    }
+
+    /// Take in keys and fuses from text: a file, or what was typed. Tells
+    /// what was in it.
+    fn text(&mut self, text: &str) -> Vec<String> {
+        let mut what = Vec::new();
+        if let Some(rows) = read_fuses(text) {
+            self.fuses.push(rows);
+            what.push("fuses".to_string());
+        }
+        let mut note = |s: &str| if !what.iter().any(|w| w == s) { what.push(s.to_string()) };
+        for line in text.lines() {
+            let lower = line.to_ascii_lowercase();
+            for (at, word) in hex_words(line).filter(|w| matches!(w.1.len(), 16 | 32)) {
+                let before = &lower[..at];
+                let bytes = parse_hex(word).unwrap();
+                if let Ok(eight) = <[u8; 8]>::try_from(&bytes[..]) {
+                    if before.contains("security") {
+                        self.security_values.push(u64::from_be_bytes(eight));
+                        note("security value");
+                    }
+                    continue;
+                }
+                let label = if before.contains("1bl") || before.contains("onebl") {
+                    Label::OneBl
+                } else if before.contains("cpu") {
+                    Label::Cpu
+                } else {
+                    continue;
+                };
+                self.keys.push((label, bytes.try_into().unwrap()));
+                note(if label == Label::Cpu { "CPU key" } else { "1BL key" });
+            }
+        }
+        if let Ok(Some(k)) = Keys::parse(text).map(|k| k.rom_pubkey) {
+            self.rom_pubkey = Some(k);
+        }
+        what
+    }
+
+    /// Take in what the user typed or pasted. Tells what it is.
+    pub fn typed(&mut self, text: &str) -> Result<String, String> {
+        let what = self.text(text);
+        if !what.is_empty() {
+            return Ok(what.join(", "));
+        }
+        let digits = parse_hex(text).map_err(|_| "A key has only the digits 0 to 9 and the letters A to F.".to_string())?.len() * 2;
+        self.bare(text, Label::Typed).map(str::to_string).ok_or_else(|| {
+            format!("That has {digits} digits. The CPU key and the 1BL key have 32, the security value has 16.")
+        })
+    }
+
+    /// A key with nothing around it to say what it is.
+    fn bare(&mut self, text: &str, unknown: Label) -> Option<&'static str> {
+        let bytes = parse_hex(text).ok()?;
+        if unknown == Label::Typed
+            && let Ok(eight) = <[u8; 8]>::try_from(&bytes[..]) {
+            self.security_values.push(u64::from_be_bytes(eight));
+            return Some("security value");
+        }
+        let key: Key = bytes.try_into().ok()?;
+        if valid_cpu_key(&key) {
+            self.keys.push((Label::Cpu, key));
+            return Some("CPU key");
+        }
+        self.keys.push((unknown, key));
+        if self.backups.iter().any(|b| opens_loader(&b.nand, &key)) { Some("1BL key") } else { Some("key") }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backups.is_empty() && self.keys.is_empty() && self.fuses.is_empty() && self.security_values.is_empty()
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        let cpu_keys: Vec<Key> =
+            self.fuses.iter().map(fuses::cpu_key).chain(self.keys.iter().filter(|k| k.0 == Label::Cpu).map(|k| k.1)).collect();
+        // Tools name the images they make to be written back; the console's
+        // own is preferred.
+        let made = |b: &Backup| {
+            let name = b.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            name.contains("updflash") || name.contains("glitch") || name.contains("freeboot")
+        };
+        let opens = |b: &Backup| cpu_keys.iter().any(|k| opens_keyvault(&b.nand.image, &b.nand.header, k));
+        let backup = (0..self.backups.len()).min_by_key(|&i| {
+            let b = &self.backups[i];
+            (!opens(b), b.odd_size, made(b), b.damaged, i)
+        });
+        let b = backup.map(|i| &self.backups[i]);
+        let cpu = b.and_then(|b| cpu_keys.iter().find(|k| opens_keyvault(&b.nand.image, &b.nand.header, k)));
+        let onebl = b.and_then(|b| self.keys.iter().map(|k| k.1).find(|k| opens_loader(&b.nand, k)));
+        let rows = self.fuses.iter().find(|r| cpu.is_none_or(|c| *c == fuses::cpu_key(r))).copied();
+        let mut warnings = Vec::new();
+
+        let nand = match b {
+            None if self.refused.iter().any(|r| r.1.contains("NAND")) => State::Bad("None of the backups can be used.".into()),
+            None => State::Missing,
+            Some(b) => {
+                if b.damaged > 0 {
+                    warnings.push(format!(
+                        "{} of the backup's pages were read wrongly. If the console does not start, read the NAND again.",
+                        b.damaged
+                    ));
+                }
+                if b.odd_size {
+                    warnings.push(format!("The backup has {} MB, which is not the size of any console's NAND. It may be cut off.", b.megabytes));
+                }
+                State::Good(format!("{} MB", b.megabytes))
+            }
+        };
+        let fuses = match (b, rows, cpu) {
+            (Some(_), Some(_), Some(_)) => State::Good("The CPU key in them opens the NAND.".into()),
+            (None, Some(_), _) => State::Good("Not checked yet: that takes the NAND backup.".into()),
+            (Some(_), _, None) if !cpu_keys.is_empty() => {
+                State::Bad("The CPU key does not open this NAND. They are from two different consoles, or a digit is wrong.".into())
+            }
+            (_, None, _) if !cpu_keys.is_empty() => {
+                State::Bad("The CPU key alone is not enough: the console's boot code reads all twelve fuse rows.".into())
+            }
+            _ => State::Missing,
+        };
+        let claimed = self.keys.iter().any(|k| k.0 == Label::OneBl);
+        let onebl_state = match (b, onebl) {
+            (Some(_), Some(_)) => State::Good("It opens the first bootloader.".into()),
+            (None, _) if claimed => State::Good("Not checked yet: that takes the NAND backup.".into()),
+            (Some(_), None) if claimed || self.keys.iter().any(|k| k.0 == Label::Typed) => {
+                State::Bad("The key given does not open the first bootloader. Check it for a wrong digit.".into())
+            }
+            _ => State::Missing,
+        };
+        let security = self.security_values.last().copied();
+        Verdict {
+            nand,
+            fuses,
+            onebl: onebl_state,
+            security_value: security.map_or(State::Missing, |_| State::Good("It is only put to use when a game starts, so it cannot be checked here.".into())),
+            warnings,
+            backup,
+            rows,
+            keys: Keys { cpu: cpu.copied(), dvd: None, onebl, rom_pubkey: self.rom_pubkey.clone(), security_value: security },
+        }
+    }
+
+    /// Keep a copy of what the console needs in `dir`, under the names
+    /// [`crate::BootConfig::in_folder`] looks for. A different NAND backup that is
+    /// there already stays, under another name.
+    pub fn store(&self, v: &Verdict, dir: &Path) -> Result<(), String> {
+        let (Some(b), Some(rows), true) = (v.backup.map(|i| &self.backups[i]), v.rows, v.ready()) else {
+            return Err("something is still missing".into());
+        };
+        let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+        std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+        let write = |name: &str, data: &[u8]| {
+            let (to, part) = (dir.join(name), dir.join(format!("{name}.part")));
+            std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, &to)).map_err(|e| failed(&to, e))
+        };
+        let nand = dir.join("nand.bin");
+        if std::fs::read(&nand).ok().as_ref() != Some(&b.raw) {
+            if nand.exists() {
+                let free = (1..).map(|n| dir.join(format!("nand-old-{n}.bin"))).find(|p| !p.exists()).unwrap();
+                std::fs::rename(&nand, &free).map_err(|e| failed(&free, e))?;
+            }
+            write("nand.bin", &b.raw)?;
+        }
+        let listing: String = rows.iter().enumerate().map(|(i, r)| format!("fuseset {i:02}: {r:016X}\n")).collect();
+        write("fuses.txt", listing.as_bytes())?;
+        write("keys.toml", v.keys.write().as_bytes())
+    }
+}
+
+fn opens_loader(nand: &Nand, key: &Key) -> bool {
+    let Some(l) = nand.chain.loaders.first() else { return false };
+    let derived = boot::derive(key, &l.header.salt, None);
+    boot::code_score(&boot::decrypt_with(&l.raw, &derived), l.header.entry as usize) >= boot::PLAUSIBLE
+}
+
+fn opens_keyvault(image: &NandImage, header: &xe_nand::NandHeader, cpu_key: &Key) -> bool {
+    let Ok(sealed) = image.slice(header.kv_offset as usize, 0x4000) else { return false };
+    // Under a wrong key it is noise, with a zero in 256 bytes.
+    xe_nand::Keyvault::open(sealed, cpu_key, None).zero_fraction() > 0.05
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_wrong_digit_in_a_cpu_key_is_noticed() {
+        let key = with_check_bits(&std::array::from_fn(|i| if i < 13 { 0x3C } else { 1 }));
+        assert!(valid_cpu_key(&key));
+        for digit in 0..32 {
+            for change in 1..16 {
+                let mut typo = key;
+                typo[digit / 2] ^= change << (4 * (digit % 2));
+                assert!(!valid_cpu_key(&typo), "digit {digit} changed by {change:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn fuses_are_read_from_the_listings_tools_make() {
+        let rows = |f: &dyn Fn(usize) -> String| (0..12).map(f).collect::<String>();
+        let xell = rows(&|i| format!("fuseset {i:02}: {:016x}\r\n", i)) + "\r\nYour CPU key : 00112233445566778899AABBCCDDEEFF\n";
+        assert_eq!(read_fuses(&xell).unwrap()[11], 11);
+        let noted = rows(&|i| format!("  FUSESET {i:02}: {:016X} (retail)\n", i * 16));
+        assert_eq!(read_fuses(&noted).unwrap()[11], 176);
+        let guess = xell.clone() + "fuseset 02: 00000000000000F0 (allow cseq 2)\n";
+        assert_eq!(read_fuses(&guess), None);
+        assert_eq!(read_fuses("fuseset 00: 0000000000000000"), None);
+    }
+
+    #[test]
+    fn keys_are_found_by_the_names_tools_give_them() {
+        let mut c = Collection::default();
+        let hex = "00112233445566778899AABBCCDDEEFF";
+        assert_eq!(c.text(&format!("Cpu Key: {hex}\r\nDVD Key: {hex}\r\n")), ["CPU key"]);
+        assert_eq!(c.text(&format!("[options]\n1blkey = {hex}\n")), ["1BL key"]);
+        assert_eq!(c.text(&format!("1BL Key set to  : 0x{hex} sum: 0x983\nxex Key set to  : 0x{hex}")), ["1BL key"]);
+        assert_eq!(c.text(&format!("{hex} *nanddump1.bin")), [""; 0]);
+        assert_eq!(c.text(&format!("cpu_key = \"{hex}\"\nonebl_key = \"{hex}\"\nsecurity_value = \"0011223344556677\"")).len(), 3);
+        assert!(c.typed("0011").is_err());
+        assert!(c.typed("not a key").is_err());
+        assert_eq!(c.typed("00 11 22 33 44 55 66 77").unwrap(), "security value");
+    }
+}
