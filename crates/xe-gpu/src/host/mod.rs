@@ -493,7 +493,7 @@ impl Host {
                 p
             }
         };
-        if self.groups.len() > 4096 {
+        if std::mem::take(&mut self.textures.dropped) || self.groups.len() > 4096 {
             self.groups.clear();
         }
         let binds = self

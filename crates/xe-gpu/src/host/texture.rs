@@ -45,6 +45,8 @@ pub struct Textures {
     decoders: HashMap<(TextureFormat, bool), (BindGroupLayout, ComputePipeline)>,
     bytes: u64,
     next: u64,
+    /// Textures were dropped; bind groups with them still hold their memory.
+    pub dropped: bool,
 }
 
 /// The bits of a fetch constant that say what the texels are, not how they
@@ -114,6 +116,7 @@ impl Textures {
         while self.bytes > BUDGET {
             let Some((&k, _)) = self.images.iter().filter(|e| e.1.used != batch).min_by_key(|e| e.1.used) else { break };
             self.bytes -= self.images.remove(&k).unwrap().image.bytes;
+            self.dropped = true;
         }
         Some((image, guest))
     }
