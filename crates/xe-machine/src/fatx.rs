@@ -26,7 +26,12 @@ pub struct Item {
     /// Bytes, 0 for a directory.
     pub size: u32,
     first: u32,
+    depth: u8,
 }
+
+/// Deeper than any path the console allows: a damaged directory can hold
+/// itself.
+const DEEP: u8 = 24;
 
 struct Layout {
     /// Bytes of the table.
@@ -170,27 +175,30 @@ impl<'a> Volume<'a> {
         Ok(out)
     }
 
-    fn items(&mut self, dir: u32) -> Result<Vec<Item>> {
+    fn items(&mut self, dir: u32, depth: u8) -> Result<Vec<Item>> {
+        if depth > DEEP {
+            return Err(invalid("the hard drive's directories are damaged".into()));
+        }
         let clusters = self.directory(dir)?;
         let entries = clusters.iter().flat_map(|(_, bytes)| bytes.chunks_exact(ENTRY)).take_while(|e| !matches!(e[0], 0 | 0xFF));
         Ok(entries.filter_map(|e| {
             let name = String::from_utf8_lossy(entry_name(e)?).into_owned();
-            Some(Item { name, directory: e[1] & DIRECTORY != 0, size: be32(e, 48), first: be32(e, 44) })
+            Some(Item { name, directory: e[1] & DIRECTORY != 0, size: be32(e, 48), first: be32(e, 44), depth })
         }).collect())
     }
 
     fn find(&mut self, dir: u32, name: &str) -> Result<Option<Item>> {
-        Ok(self.items(dir)?.into_iter().find(|i| i.name.eq_ignore_ascii_case(name)))
+        Ok(self.items(dir, 0)?.into_iter().find(|i| i.name.eq_ignore_ascii_case(name)))
     }
 
     /// What the root holds.
     pub fn root(&mut self) -> Result<Vec<Item>> {
-        self.items(1)
+        self.items(1, 0)
     }
 
     /// What a directory holds.
     pub fn list(&mut self, dir: &Item) -> Result<Vec<Item>> {
-        if dir.directory { self.items(dir.first) } else { Ok(Vec::new()) }
+        if dir.directory { self.items(dir.first, dir.depth + 1) } else { Ok(Vec::new()) }
     }
 
     /// Copy the first `len` bytes of a file, telling `progress` how many each

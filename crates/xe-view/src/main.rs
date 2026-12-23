@@ -6,6 +6,7 @@
 
 mod app;
 mod console;
+mod drives;
 mod input;
 mod job;
 mod library;
@@ -137,6 +138,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
                         o.page = Some(match value()?.as_str() {
                             "library" => app::Page::Library,
                             "console" => app::Page::Setup,
+                            "drives" => app::Page::Drives,
                             other => return Err(format!("there is no page {other}")),
                         })
                     }

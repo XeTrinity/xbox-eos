@@ -24,6 +24,8 @@ pub struct Settings {
     pub folders: Vec<PathBuf>,
     /// The attached hard drive, relative to the user's folder if it is in it.
     pub drive: Option<PathBuf>,
+    /// Hard drives that are in neither the user's folder nor its `drives`.
+    pub drives: Vec<PathBuf>,
     /// Which keys, and which buttons of a gamepad, stand for each control, for
     /// those that were changed.
     pub keys: BTreeMap<String, Vec<String>>,
@@ -41,6 +43,7 @@ impl Default for Settings {
             fullscreen: false,
             folders: Vec::new(),
             drive: None,
+            drives: Vec::new(),
             keys: BTreeMap::new(),
             buttons: BTreeMap::new(),
         }
@@ -52,7 +55,12 @@ impl Settings {
     /// so that the next change does not wipe it out.
     pub fn load(home: &Path) -> (Self, Option<String>) {
         let path = home.join(FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else { return Default::default() };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            // Where the drive was before there were settings.
+            let old = Path::new("hdd.img");
+            let drive = home.join(old).exists().then(|| old.into());
+            return (Settings { drive, ..Default::default() }, None);
+        };
         match toml::from_str(&text) {
             Ok(s) => (s, None),
             Err(e) => {

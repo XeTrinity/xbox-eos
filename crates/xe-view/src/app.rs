@@ -9,6 +9,7 @@ use xe_boot::BootConfig;
 use xe_gpu::host::Card;
 
 use crate::console::{Console, Launch};
+use crate::drives::{self, Drives};
 use crate::input::{Controls, Input};
 use crate::job::{self, Picked};
 use crate::library::{self, Library};
@@ -23,6 +24,7 @@ use crate::{Options, machine};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Library,
+    Drives,
     Setup,
     /// The console's picture.
     Watch,
@@ -46,6 +48,13 @@ pub enum Act {
     Save,
     Load,
     Cover,
+    /// Put this hard drive into the console, or none.
+    Attach(Option<PathBuf>),
+    /// Take a hard drive off the list.
+    Forget(PathBuf),
+    /// Show a file in the system's file manager.
+    Reveal(PathBuf),
+    Say(String, bool),
     Fullscreen,
     Developer,
     /// The settings changed; keep them.
@@ -77,6 +86,9 @@ pub struct App {
     controls: Controls,
     setup: Setup,
     library: Library,
+    drives: Drives,
+    /// Whether a console had the drives a moment ago.
+    held: bool,
     /// The disc in the drive while the console is off.
     tray: Option<PathBuf>,
     picking_disc: Option<Picked>,
@@ -118,6 +130,8 @@ impl App {
             controls: Controls::default(),
             setup,
             library: Library::default(),
+            drives: Drives::default(),
+            held: false,
             tray: options.disc.clone(),
             picking_disc: None,
             question: None,
@@ -144,12 +158,15 @@ impl App {
         app.library.look(ctx, &app.home, &app.settings);
         if !app.ready() {
             app.page = Page::Setup;
+            // Whatever the user has put there by hand.
+            app.setup.take(ctx, vec![app.home.clone()].into_iter().filter(|h| h.is_dir()).collect());
         }
         if app.options.start {
             app.start(app.options.resume.clone());
         }
         if let Some(page) = app.options.page {
             app.page = page;
+            app.look_at_drives(ctx);
         }
         app
     }
@@ -232,12 +249,17 @@ impl App {
                 }
                 self.set_fullscreen(ctx, false);
                 self.page = p;
+                self.look_at_drives(ctx);
             }
             Act::Watch => self.watch(),
             Act::Start(disc) => {
                 if !self.ready() {
                     self.page = Page::Setup;
                     return self.say("Set up your console first.", false);
+                }
+                if self.drives.busy() {
+                    self.page = Page::Drives;
+                    return self.say("Wait until the hard drive is done.", false);
                 }
                 self.tray = disc;
                 self.start(None);
@@ -285,12 +307,44 @@ impl App {
                 }
             }
             Act::Cover => self.take_cover(ctx),
+            Act::Attach(drive) => {
+                self.settings.drive = drive.map(|d| d.strip_prefix(&self.home).map(Path::to_path_buf).unwrap_or(d));
+                self.options.hdd = None;
+                self.keep_settings();
+                self.look_at_drives(ctx);
+            }
+            Act::Forget(drive) => {
+                self.settings.drives.retain(|d| self.home.join(d) != drive);
+                self.keep_settings();
+                self.look_at_drives(ctx);
+            }
+            Act::Reveal(path) => library::reveal(&path),
+            Act::Say(text, bad) => self.say(text, bad),
             Act::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
             Act::Developer => {
                 self.developer ^= true;
                 self.page = Page::Watch;
             }
             Act::Keep => self.keep_settings(),
+        }
+    }
+
+    fn look_at_drives(&mut self, ctx: &egui::Context) {
+        if self.page == Page::Drives {
+            self.drives.look(ctx, &self.home, &self.settings, self.drive().as_deref());
+        }
+    }
+
+    /// Give a new console a hard drive, if there is none around.
+    fn first_drive(&mut self) {
+        if self.drive().is_none() && !self.home.join("drives").exists() {
+            match drives::make(&self.home, "Hard drive", drives::USUAL) {
+                Ok(d) => {
+                    self.settings.drive = d.strip_prefix(&self.home).ok().map(Path::to_path_buf);
+                    self.keep_settings();
+                }
+                Err(e) => self.say(format!("Your console is set up, but its hard drive could not be made. {e}"), true),
+            }
         }
     }
 
@@ -387,6 +441,12 @@ impl App {
         let disc = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")));
         match disc {
             Some(d) if self.ready() => self.act(ctx, frame, Act::Insert(d.clone())),
+            _ if self.page == Page::Drives => {
+                if self.drives.take(ctx, &self.home, &mut self.settings, paths) {
+                    self.keep_settings();
+                    self.look_at_drives(ctx);
+                }
+            }
             _ => {
                 if self.page != Page::Setup {
                     self.act(ctx, frame, Act::Go(Page::Setup));
@@ -424,7 +484,7 @@ impl App {
             theme::horizon(&p, Rect::from_min_size(rect.left_top() + vec2(0.0, 18.0), vec2(26.0, 2.0)), 1.0);
             ui.label(RichText::new("xbox-eos").font(theme::title(24.0)));
             ui.add_space(18.0);
-            for (page, name) in [(Page::Library, "Library"), (Page::Setup, "Console")] {
+            for (page, name) in [(Page::Library, "Library"), (Page::Drives, "Hard drives"), (Page::Setup, "Console")] {
                 let here = self.page == page;
                 let text = RichText::new(name).font(if here { theme::bold(16.0) } else { egui::FontId::proportional(16.0) });
                 let r = ui.add(egui::Button::new(text.color(if here { INK } else { MUTED })).frame(false));
@@ -623,6 +683,18 @@ fn save_part(img: &egui::ColorImage, r: Rect, scale: f32, to: &Path) -> Result<(
     picture.save(to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// Why a quick save or a disc was turned down.
+fn plain(why: &str) -> String {
+    let text = if why.contains("written to since") {
+        "This quick save does not fit any more. The console has written to its hard drive since, and going back would damage what is on it."
+    } else if why.contains("another hard drive") {
+        "This quick save was made with another hard drive in the console."
+    } else {
+        return why.into();
+    };
+    text.into()
+}
+
 /// The emulator's reason in words for someone who wants to play.
 fn explain(why: &str, never_started: bool) -> (&'static str, String) {
     let has = |s: &str| why.contains(s);
@@ -664,6 +736,9 @@ impl eframe::App for App {
             self.question = Some(Question::Close);
         }
         self.library.update();
+        if std::mem::replace(&mut self.held, self.console.holds_drives()) != self.held {
+            self.look_at_drives(&ctx);
+        }
         self.learn_name();
         self.dropped(&ctx, frame);
         self.hotkeys(&ctx, frame);
@@ -687,7 +762,7 @@ impl eframe::App for App {
                     Some("saved") => "Saved. F9 comes back to this moment.".into(),
                     Some("resumed") => "Back at the saved moment.".into(),
                     Some("inserted") => format!("{} is in the drive.", self.disc_name().unwrap_or_default()),
-                    _ => self.told.clone(),
+                    _ => plain(&self.told),
                 };
                 self.say(text, bad);
             }
@@ -734,9 +809,14 @@ impl eframe::App for App {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(NIGHT)).show(ui, |ui| match self.page {
                     Page::Setup => {
                         if self.setup.show(ui, frame, &self.home) {
-                            self.say("Your console is set up.", false);
+                            self.say("Your console is set up. Start it, or add your games.", false);
+                            self.first_drive();
                             acts.push(Act::Go(Page::Library));
                         }
+                    }
+                    Page::Drives => {
+                        let (drive, on) = (self.drive(), self.console.holds_drives());
+                        acts.extend(self.drives.show(ui, frame, &self.home, &mut self.settings, drive.as_deref(), on));
                     }
                     _ => acts.extend(self.library.show(ui, frame, &self.home, &mut self.settings, self.console.on())),
                 });

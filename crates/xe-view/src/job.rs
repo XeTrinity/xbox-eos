@@ -59,8 +59,3 @@ pub fn pick_files(ctx: &Context, frame: &eframe::Frame, title: &str, kinds: &[(&
     let picked = dialog.pick_files();
     Job::new(ctx, move || paths(pollster::block_on(picked)))
 }
-
-pub fn save_as(ctx: &Context, frame: &eframe::Frame, title: &str, name: &str) -> Picked {
-    let picked = AsyncFileDialog::new().set_parent(frame).set_title(title).set_file_name(name).save_file();
-    Job::new(ctx, move || paths(pollster::block_on(picked).map(|f| vec![f])))
-}

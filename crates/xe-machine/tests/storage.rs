@@ -75,6 +75,20 @@ fn a_file_that_is_not_our_drive_is_refused_and_left_alone() {
 }
 
 #[test]
+fn a_drive_in_use_says_so() {
+    let t = Temp::new("in-use");
+    DiskImage::create(&t.0, 1 << 11).unwrap();
+    let d = DiskImage::open(&t.0, false).unwrap();
+    for scratch in [false, true] {
+        assert_eq!(DiskImage::open(&t.0, scratch).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+    }
+    drop(d);
+    let _reader = DiskImage::open(&t.0, true).unwrap();
+    assert!(DiskImage::open(&t.0, true).is_ok(), "any number may only read it");
+    assert_eq!(DiskImage::open(&t.0, false).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
 fn a_dma_write_survives_and_reads_back_in_pieces() {
     let t = Temp::new("dma");
     DiskImage::create(&t.0, 1 << 11).unwrap();

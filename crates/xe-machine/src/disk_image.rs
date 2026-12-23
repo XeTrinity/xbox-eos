@@ -79,6 +79,9 @@ impl DiskImage {
     /// are kept in memory and the file stays as it is.
     pub fn open(path: &Path, scratch: bool) -> Result<Self> {
         let mut file = OpenOptions::new().read(true).write(!scratch).open(path)?;
+        // First, since on Windows a file that is locked cannot be read either.
+        let locked = if scratch { file.try_lock_shared() } else { file.try_lock() };
+        locked.map_err(|_| Error::new(ErrorKind::WouldBlock, "the drive image is in use by another emulator"))?;
         let len = file.metadata()?.len();
         let not_ours = || invalid("not a hard drive made by xbox-eos; refusing to use it");
         let sectors = len.checked_sub(TRAILER).filter(|n| n.is_multiple_of(CHUNK)).ok_or_else(not_ours)? / SECTOR as u64;
@@ -89,8 +92,6 @@ impl DiskImage {
         if &t[..16] != MAGIC || word(16) != sectors {
             return Err(not_ours());
         }
-        let locked = if scratch { file.try_lock_shared() } else { file.try_lock() };
-        locked.map_err(|_| Error::new(ErrorKind::WouldBlock, "the drive image is in use by another emulator"))?;
         Ok(DiskImage {
             sectors,
             serial: t[40..60].try_into().unwrap(),
