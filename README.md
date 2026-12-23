@@ -16,19 +16,26 @@ tried, so expect most to have problems. There is no network, and no Kinect.
 
 You need a 64-bit computer with a graphics card and a current driver for
 Vulkan or Direct3D 12. There are no finished downloads yet: install
-[Rust](https://rustup.rs), then
+[Rust](https://rustup.rs) and [Bun](https://bun.sh), then
 
 ```
 cargo build --release
+cd launcher
+bun install
+bun tauri build --no-bundle
 ```
 
-and open `target/release/xe-view` (`xe-view.exe` on Windows) with a double
-click.
+This makes two programs: the console, `target/release/xe-view`, and the launcher,
+`launcher/src-tauri/target/release/xbox-eos` (both `.exe` on Windows). Open the
+launcher with a double click. To keep them somewhere else, put both in one folder.
+
+The launcher has your games. The console runs in a window of its own. Hard
+drives, console files and settings still open in a separate window too.
 
 ### 1. Set up your console
 
-The first page asks for your console's files. Drop the folder with your backups
-on it. Every file is looked at, and the page says what is right, what is wrong
+"Set up your console" asks for your console's files. Drop the folder with your
+backups on it. Every file is looked at, and the page says what is right, what is wrong
 and what is still missing.
 
 | What | Where it comes from |
@@ -44,8 +51,8 @@ folder, saved states included, like your keys.
 
 ### 2. Start it
 
-The button at the bottom left turns the console on. A gamepad works as soon as it
-is plugged in. On the keyboard:
+"Dashboard" starts the console without a disc. A gamepad works as soon as it is
+plugged in. On the keyboard:
 
 | Console | Keys | | Console | Keys |
 |---|---|---|---|---|
@@ -55,8 +62,11 @@ is plugged in. On the keyboard:
 | D-pad | Arrow keys | | Triggers | E, U |
 
 The settings page has a controller that shows what you press, and changes any of
-these. In the console, Esc brings up its controls, and again goes back to the
-library.
+these before you start the console.
+
+Move the mouse, or press Esc, for the bar at the top of the console's window. It
+pauses, restarts, saves and loads, changes the disc, sets the volume and turns the
+console off. It goes away by itself; after Esc it stays until you press Esc again.
 
 | Key | |
 |---|---|
@@ -75,7 +85,7 @@ frames. They are kept for the next time.
 
 ### 3. Add games
 
-In the library, add the folder with your disc images, then double-click one. An
+In the launcher, add the folder with your disc images, then press Play on one. An
 image that cannot work says why.
 
 The console checks discs itself, and xbox-eos leaves that check alone. So an
@@ -83,7 +93,7 @@ image has to be of the whole disc (a `.iso`) and needs its security sector next
 to it: the same name with `.security` or `.ss`. redumper with an OmniDrive makes
 both. Your dump must come with the security value from step 1, too.
 
-Double-clicking a game turns the console on with the disc in its drive. When the
+Play turns the console on with the disc in its drive. When the
 dashboard is there, the game is already chosen: press A (Enter) to start it.
 
 Many games have their name and picture encrypted on the disc. The library learns
@@ -105,7 +115,7 @@ Microsoft's servers names nobody: the console lists it but does not start it.
 
 ### Taking it with you
 
-Make a folder called `user` next to the program. Settings, console files and
+Make a folder called `user` next to the programs. Settings, console files and
 drives are then kept in there, instead of in your account.
 
 ## For developers
@@ -125,10 +135,15 @@ to host code, and drawing is done on the graphics card or in software.
 | `xe-nand` | NAND images: spare/EDC, header, keyvault, boot chain decryption |
 | `xe-gpu` | Xenos GPU: shaders, textures, EDRAM and resolves, in software and on the graphics card |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
-| `xe-boot` | Builds a ready-to-boot machine from the user's files |
+| `xe-boot` | Builds a ready-to-boot machine from the user's files; the library and the settings |
 | `xe-xma` | XMA audio decoder |
-| `xe-view` | The app: library, set-up, hard drives, and the console in a window (egui) |
+| `xe-view` | The console in a window, and the pages for its files, drives and settings (egui) |
 | `xeos` | Command line |
+
+`launcher/` is the launcher: Tauri, React and Base UI. It is a workspace of its
+own, so the rest builds without web tools. It starts `xe-view --console`. Build it
+with `bun tauri build`; what a plain `cargo build` makes looks for a development
+server. `bun tauri dev` runs it with changes shown at once.
 
 ### Command line
 
