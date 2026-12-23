@@ -4613,6 +4613,7 @@ name = "xe-machine"
 version = "0.1.0"
 dependencies = [
  "des",
+ "windows-sys 0.61.2",
  "xe-cpu",
  "xe-crypto",
  "xe-gpu",

@@ -40,6 +40,13 @@ impl Keyvault {
         self.data.get(at..at + 16)?.try_into().ok()
     }
 
+    /// What the console's DVD drive answers to an INQUIRY, which follows
+    /// the "OSIG" tag and a version.
+    pub fn drive_inquiry(&self) -> Option<[u8; 36]> {
+        let at = self.data.windows(4).position(|w| w == b"OSIG")? + 8;
+        self.data.get(at..at + 36)?.try_into().ok()
+    }
+
     /// The console serial: the first run of 12 ASCII digits.
     pub fn serial(&self) -> Option<(usize, String)> {
         self.data.windows(12).enumerate().find_map(|(i, w)| {

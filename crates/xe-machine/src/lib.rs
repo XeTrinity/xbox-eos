@@ -5,8 +5,12 @@
 //! address no device claims stops the machine (in strict mode), so every
 //! halt names the next piece of hardware to build.
 
+pub mod ata;
 pub mod code;
+pub mod disk;
+pub mod disk_image;
 pub mod display;
+pub mod dvd;
 pub mod edram_link;
 pub mod enet;
 pub mod fuses;
@@ -16,8 +20,10 @@ pub mod hle;
 pub mod iic;
 pub mod pad;
 pub mod pci;
+pub mod sata;
 pub mod sfcx;
 pub mod soc;
+pub mod tray;
 pub mod usb;
 pub mod xsm3;
 
@@ -31,7 +37,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0003;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0020;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -549,6 +555,9 @@ impl Machine {
         if let Some(n) = self.soc.usb.next_event() {
             soonest = soonest.min(n);
         }
+        if let Some(n) = self.soc.sata_next_event() {
+            soonest = soonest.min(n);
+        }
         for t in 0..THREADS {
             let dec = self.cpus[t].sprs[spr::DEC as usize] as u32 as i32;
             if dec >= 0 && (self.cpus[t].running || self.wakes_on_dec(t)) {
@@ -567,6 +576,7 @@ impl Machine {
         self.clock(ticks);
         self.soc.display_tick(ticks);
         self.soc.usb_tick(ticks);
+        self.soc.sata_tick(ticks);
         self.gpu_acc += ticks;
         if self.gpu_acc >= GPU_POLL {
             self.gpu_acc = 0;
@@ -722,7 +732,7 @@ impl Machine {
             .filter(|&d| d >= 0)
             .map(|d| d as u64 + 1)
             .min();
-        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), dec].into_iter().flatten().collect();
+        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), self.soc.sata_next_event(), dec].into_iter().flatten().collect();
         waits.sort();
         let mut gone = 0;
         for w in waits {
@@ -751,6 +761,9 @@ impl Machine {
             self.stages.push((self.icount, st));
             if st == Stage::Hypervisor {
                 hle::trust_hv_signature_checks(self);
+            }
+            if st == Stage::Kernel && self.soc.hdd.unit.image.is_some() {
+                hle::trust_own_disk(self);
             }
         }
     }

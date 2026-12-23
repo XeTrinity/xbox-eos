@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use xe_machine::{Machine, Soc, fuses};
+use xe_machine::{Machine, Soc, disk_image::DiskImage, fuses};
 use xe_nand::{Keys, Nand};
 
 /// Where the user's files are. Defaults match the repo's gitignored
@@ -22,6 +22,10 @@ pub struct BootConfig {
     pub stub_regs: Vec<(u64, u64)>,
     /// How many recent instructions the machine remembers.
     pub trace_len: usize,
+    /// A hard drive made by `xeos disk create`.
+    pub hdd: Option<PathBuf>,
+    /// Keep the hard drive file as it is; writes last as long as the machine.
+    pub hdd_scratch: bool,
 }
 
 impl Default for BootConfig {
@@ -33,6 +37,8 @@ impl Default for BootConfig {
             strict: true,
             stub_regs: Vec::new(),
             trace_len: 48,
+            hdd: None,
+            hdd_scratch: false,
         }
     }
 }
@@ -115,9 +121,17 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     }
     if let Some(Ok(kv)) = &n.keyvault {
         use xe_nand::kv::{DEVICE_KEYS, WIRED_CONTROLLER_KEYS};
+        if let Some(i) = kv.drive_inquiry() {
+            soc.dvd.unit.inquiry = i;
+        }
         let pair = |at: [usize; 2]| Some([kv.key(at[0])?, kv.key(at[1])?]);
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
+    }
+    if let Some(p) = &cfg.hdd {
+        let image = DiskImage::open(p, cfg.hdd_scratch).map_err(|e| format!("{}: {e}", p.display()))?;
+        notes.push(format!("hard drive: {} ({} GB)", p.display(), image.sectors * 512 / 1_000_000_000));
+        soc.hdd.unit.image = Some(image);
     }
     let mut m = Machine::new(soc);
     m.trace_len = cfg.trace_len;

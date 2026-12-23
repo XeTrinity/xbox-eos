@@ -20,11 +20,17 @@ USAGE:
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--draws FILE.txt [--draw-images DIR]]
-                      [--blind FROM-TO] [--pad COUNT:plug|pull|BUTTON,...]
+                      [--blind FROM-TO] [--pad COUNT:plug|pull|eject|BUTTON,...]
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX]
+                      [--hdd FILE [--hdd-scratch]]
                       run the NAND boot chain from CB until it stops
+  xeos disk create FILE [--gb N]
+                      make a blank hard drive, by default 20 GB; the file
+                      only takes the space that is used
 
+--hdd-scratch leaves the hard drive file as it is: what the console writes lasts
+until the end of the run (and goes into --save states).
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch, --break and --interpret run every instruction in the
@@ -53,7 +59,7 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if a == "--lax" || a == "--interpret" {
+            if matches!(a.as_str(), "--lax" | "--interpret" | "--hdd-scratch") {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -91,6 +97,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["nand", "extract"] => nand_extract(&o),
         ["disasm", file] => disasm(&o, file),
         ["boot"] => boot(&o),
+        ["disk", "create", file] => disk_create(&o, file),
         [] | ["help"] => {
             println!("{USAGE}");
             Ok(())
@@ -242,6 +249,16 @@ fn disasm(o: &Opts, file: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn disk_create(o: &Opts, file: &str) -> Result<(), String> {
+    let gb = o.num("gb", 20)?;
+    if !(8..=2000).contains(&gb) {
+        return Err("--gb wants 8 to 2000 (the console keeps about 5 GB for itself)".into());
+    }
+    xe_machine::disk_image::DiskImage::create(Path::new(file), gb * 1_000_000_000 / 512).map_err(|e| format!("{file}: {e}"))?;
+    println!("made {file}, a blank {gb} GB hard drive; format it in the console's storage settings");
+    Ok(())
+}
+
 fn boot(o: &Opts) -> Result<(), String> {
     use xe_machine::{Stop, Watch};
 
@@ -254,6 +271,8 @@ fn boot(o: &Opts) -> Result<(), String> {
         fuses: o.path("fuses", "user/fuses.txt"),
         strict: o.get("lax").is_none(),
         trace_len: o.num("trace", 0)? as usize,
+        hdd: o.get("hdd").map(Into::into),
+        hdd_scratch: o.get("hdd-scratch").is_some(),
         ..Default::default()
     };
     for (name, v) in &o.flags {
@@ -311,6 +330,7 @@ fn boot(o: &Opts) -> Result<(), String> {
                 match event {
                     Do::Blind(on) => m.soc.gpu.blind = on,
                     Do::Plug(on) => m.soc.plug_pad(on),
+                    Do::Eject => m.soc.press_eject(),
                     Do::Press(button, down) => m.soc.usb.pad.press(button, down),
                 }
             }
@@ -418,6 +438,19 @@ fn boot(o: &Opts) -> Result<(), String> {
         );
         for (c, a) in m.soc.sfcx.log.iter().take(8) {
             println!("  cmd {c:#04x} at {a:#x}");
+        }
+    }
+    let (hdd, dvd) = (&m.soc.hdd, &m.soc.dvd);
+    if hdd.commands > 0 {
+        println!("\n-- hard drive: {} commands, {} bytes read, {} written", hdd.commands, hdd.read_bytes, hdd.written_bytes);
+        for t in &hdd.unit.trouble {
+            println!("  {t}");
+        }
+    }
+    if dvd.commands > 0 {
+        println!("\n-- DVD drive: {} commands, {} bytes read", dvd.commands, dvd.read_bytes);
+        for (cdb, sense) in &dvd.unit.log {
+            println!("  {} {}", cdb.map(|b| format!("{b:02x}")).join(" "), if *sense == 0 { String::new() } else { format!("sense {sense}") });
         }
     }
     let g = &m.soc.gpu;
@@ -591,11 +624,12 @@ fn boot(o: &Opts) -> Result<(), String> {
 enum Do {
     Blind(bool),
     Plug(bool),
+    Eject,
     Press(u16, bool),
 }
 
 /// The events of `--blind` and `--pad`, in order. A pad event is
-/// `plug`, `pull` or a button, which is held for five million instructions.
+/// `plug`, `pull`, `eject` (the console's button) or a button, which is held for five million instructions.
 fn timeline(o: &Opts) -> Result<Vec<(u64, Do)>, String> {
     let mut out = Vec::new();
     if let Some(r) = o.get("blind") {
@@ -607,6 +641,7 @@ fn timeline(o: &Opts) -> Result<Vec<(u64, Do)>, String> {
         let (at, what) = e.split_once(':').ok_or("--pad wants COUNT:EVENT,...")?;
         let at = parse_num(at)?;
         match what {
+            "eject" => out.push((at, Do::Eject)),
             "plug" | "pull" => out.push((at, Do::Plug(what == "plug"))),
             _ => {
                 let button = xe_machine::pad::NAMES.iter().find(|n| n.0 == what).ok_or(format!("--pad: no button {what}"))?.1;

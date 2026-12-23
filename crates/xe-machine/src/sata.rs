@@ -1,0 +1,63 @@
+//! The southbridge's two SATA ports on the bus: the DVD drive's and the hard
+//! drive's. The tray moves on the same clock.
+
+use crate::ata;
+use crate::soc::{MmioAccess, Soc};
+use crate::tray;
+
+pub const DVD: u64 = 0x200_EA00_1200;
+pub const HDD: u64 = 0x200_EA00_1300;
+/// Bridge interrupts, from the routes the kernel sets (priorities 0x24 and
+/// 0x20).
+const DVD_IRQ: u64 = 1;
+const HDD_IRQ: u64 = 2;
+
+pub fn handles(addr: u64) -> bool {
+    (DVD..HDD + ata::SIZE).contains(&addr)
+}
+
+impl Soc {
+    pub(crate) fn sata_access(&mut self, addr: u64, buf: &mut [u8], write: bool, data: &[u8]) {
+        let off = addr % ata::SIZE;
+        self.dvd.unit.tray_open = self.smc.tray.state != tray::state::CLOSED;
+        match (addr >= HDD, write) {
+            (true, true) => self.hdd.write(off, data, &mut self.ram),
+            (true, false) => self.hdd.read(off, buf),
+            (false, true) => self.dvd.write(off, data, &mut self.ram),
+            (false, false) => self.dvd.read(off, buf),
+        }
+        let bytes = if write { data } else { &*buf };
+        if off != 0 {
+            let value = bytes.iter().rev().fold(0, |v, &b| v << 8 | b as u64);
+            self.log_access(MmioAccess { addr, size: bytes.len(), write, value });
+        }
+        self.sata_irq();
+    }
+
+    pub fn sata_tick(&mut self, ticks: u64) {
+        self.hdd.tick(ticks, &mut self.ram);
+        self.dvd.tick(ticks, &mut self.ram);
+        self.sata_irq();
+        self.smc.tick(ticks);
+        self.smc_irq();
+    }
+
+    pub fn sata_next_event(&self) -> Option<u64> {
+        [self.hdd.next_event(), self.dvd.next_event(), self.smc.tray.next_event()].into_iter().flatten().min()
+    }
+
+    /// The eject button on the console's front.
+    pub fn press_eject(&mut self) {
+        self.smc.move_tray(matches!(self.smc.tray.state, tray::state::CLOSED | tray::state::CLOSING));
+        self.smc_irq();
+    }
+
+    fn sata_irq(&mut self) {
+        if std::mem::take(&mut self.hdd.irq_request) {
+            self.bridge_irq(HDD_IRQ);
+        }
+        if std::mem::take(&mut self.dvd.irq_request) {
+            self.bridge_irq(DVD_IRQ);
+        }
+    }
+}
