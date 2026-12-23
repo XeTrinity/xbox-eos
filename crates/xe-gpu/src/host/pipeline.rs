@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use wgpu::*;
 
-use super::storage_entry;
+use super::back::{module, storage_entry};
 use super::target::uniform_entry;
 use crate::shader::export;
 use crate::shader::wgsl::Code;
@@ -64,8 +64,6 @@ pub struct Pipeline {
     pub pipeline: RenderPipeline,
     /// The layout of the textures and samplers.
     pub textures: BindGroupLayout,
-    pub vertex: Arc<Code>,
-    pub pixel: Arc<Code>,
 }
 
 /// What guest shaders reach through group 0: memory, the uniforms and the
@@ -204,7 +202,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
 }
 
 pub fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
-    let module = super::module(d, &text(key, &vs.0, &ps.0, vs.1, ps.1));
+    let module = module(d, &text(key, &vs.0, &ps.0, vs.1, ps.1));
     let mut entries = Vec::new();
     for (visibility, code, volumes) in [(ShaderStages::VERTEX, &vs.0, key.volumes[0]), (ShaderStages::FRAGMENT, &ps.0, key.volumes[1])] {
         let mut add = |ty| {
@@ -256,5 +254,5 @@ pub fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u6
         multiview_mask: None,
         cache: None,
     });
-    Pipeline { pipeline, textures, vertex: vs.0, pixel: ps.0 }
+    Pipeline { pipeline, textures }
 }

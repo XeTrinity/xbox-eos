@@ -203,10 +203,11 @@ struct Session {
     post_seen: Vec<(u8, u64, Stage)>,
     stop: Option<String>,
     mips_history: Vec<f32>,
-    screen: Option<Arc<Screen>>,
-    /// Pictures for the window that it may be done with.
-    spare: Vec<Arc<Screen>>,
-    /// Swaps and draws when `screen` was read.
+    /// The newest picture that is complete.
+    screen: Arc<Mutex<Option<Arc<Screen>>>>,
+    /// Pictures on the graphics card. Nobody else has those that are free.
+    pictures: Vec<Arc<Screen>>,
+    /// Swaps and draws at the last [`Session::picture`].
     drawn: (u64, u64),
     fps: f32,
     message: String,
@@ -226,8 +227,8 @@ fn start(cfg: &Config) -> Result<Session, String> {
         post_seen: Vec::new(),
         stop: None,
         mips_history: Vec::new(),
-        screen: None,
-        spare: Vec::new(),
+        screen: Default::default(),
+        pictures: Vec::new(),
         drawn: (0, 0),
         fps: 0.0,
         message: String::new(),
@@ -235,15 +236,18 @@ fn start(cfg: &Config) -> Result<Session, String> {
 }
 
 impl Session {
-    /// The front buffer, without a trip through memory if there is a card.
-    fn picture(&mut self, f: &Front) -> Arc<Screen> {
+    /// Make a picture of the front buffer, without a trip through memory if
+    /// there is a card.
+    fn picture(&mut self, f: &Front) {
         let soc = &mut self.m.soc;
         let Some(card) = soc.gpu.renderer.card() else {
-            return Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Rgba(f.read(&soc.ram)) });
+            let picture = Picture::Rgba(f.read(&soc.ram));
+            *self.screen.lock().unwrap() = Some(Arc::new(Screen { width: f.width, height: f.height, picture }));
+            return;
         };
-        self.spare.retain(|s| (s.width, s.height) == (f.width, f.height));
-        let free = self.spare.iter().position(|s| Arc::strong_count(s) == 1);
-        let next = free.map(|n| self.spare.swap_remove(n)).unwrap_or_else(|| {
+        self.pictures.retain(|s| (s.width, s.height) == (f.width, f.height));
+        let free = self.pictures.iter().find(|s| Arc::strong_count(s) == 1).cloned();
+        let next = free.unwrap_or_else(|| {
             let texture = card.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("screen"),
                 size: wgpu::Extent3d { width: f.width, height: f.height, depth_or_array_layers: 1 },
@@ -254,12 +258,14 @@ impl Session {
                 usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Card(texture.create_view(&Default::default())) })
+            let new = Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Card(texture.create_view(&Default::default())) });
+            self.pictures.push(new.clone());
+            new
         });
+        let (done, screen) = (next.clone(), self.screen.clone());
         if let Picture::Card(view) = &next.picture {
-            soc.gpu.renderer.show(f, &soc.ram, view);
+            soc.gpu.renderer.show(f, &soc.ram, view, move || *screen.lock().unwrap() = Some(done));
         }
-        next
     }
 }
 
@@ -452,12 +458,11 @@ fn run(
                 RunState::Paused
             };
             let drawn = (s.m.soc.gpu.swaps, s.m.soc.gpu.draws);
-            if (s.screen.is_none() || drawn != s.drawn)
+            if drawn != s.drawn
                 && let Some(f) = s.m.soc.gpu.front()
             {
                 s.drawn = drawn;
-                let next = s.picture(&f);
-                s.spare.extend(s.screen.replace(next));
+                s.picture(&f);
             }
             let snap = capture(&mut s, state, if running { mips } else { 0.0 });
             *shared.lock().unwrap() = snap;
@@ -545,7 +550,7 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         slb_len: c.slb.len(),
         code,
         flow,
-        screen: s.screen.clone(),
+        screen: s.screen.lock().unwrap().clone(),
         fps: s.fps,
         message: s.message.clone(),
         threads: m

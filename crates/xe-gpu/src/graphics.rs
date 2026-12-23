@@ -185,10 +185,12 @@ impl Graphics {
         }
     }
 
-    /// Show the front buffer in a texture without reading it back. False
-    /// if there is no card.
-    pub fn show(&mut self, front: &Front, ram: &[u8], picture: &wgpu::TextureView) -> bool {
-        self.host.as_mut().map(|h| h.show(front, ram, picture)).is_some()
+    /// Show the front buffer in a texture without reading it back, if there
+    /// is a card. See [`Host::show`].
+    pub fn show(&mut self, front: &Front, ram: &[u8], picture: &wgpu::TextureView, done: impl FnOnce() + Send + 'static) {
+        if let Some(h) = &mut self.host {
+            h.show(front, ram, picture, done);
+        }
     }
 
     /// Colour target 0 as it is now, as packed RGBA with its size.

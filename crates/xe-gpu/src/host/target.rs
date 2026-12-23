@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use wgpu::*;
 
-use super::{Frame, group, texture_view};
+use super::back::{Core, compute, group, module, texture_view};
 use crate::edram::{Surface, TILES};
 
 const N: usize = TILES as usize;
@@ -144,7 +144,7 @@ impl Targets {
 
     /// Get the target of a surface ready to draw to pixel rows `y`, which it
     /// then has the only copy of.
-    pub fn acquire(&mut self, f: &mut Frame, key: Key, y: (u32, u32)) -> usize {
+    pub fn acquire(&mut self, f: &mut Core, key: Key, y: (u32, u32)) -> usize {
         let me = self.list.iter().position(|t| t.key == key).unwrap_or_else(|| self.create(f, key));
         let rows = key.rows(y);
         let mut missing = Box::new([false; N]);
@@ -168,14 +168,14 @@ impl Targets {
     }
 
     /// Bring the EDRAM buffer up to date for pixel rows `y` of a surface.
-    pub fn flush(&mut self, f: &mut Frame, key: Key, y: (u32, u32)) {
+    pub fn flush(&mut self, f: &mut Core, key: Key, y: (u32, u32)) {
         let mut want = Box::new([false; N]);
         key.tiles(key.rows(y)).for_each(|t| want[t] = true);
         self.store(f, |t| want[t]);
     }
 
     /// As [`Targets::flush`], for changing the buffer there.
-    pub fn replace(&mut self, f: &mut Frame, key: Key, y: (u32, u32)) {
+    pub fn replace(&mut self, f: &mut Core, key: Key, y: (u32, u32)) {
         self.flush(f, key, y);
         for t in key.tiles(key.rows(y)) {
             self.list.iter_mut().for_each(|o| o.valid[t] = false);
@@ -183,11 +183,11 @@ impl Targets {
     }
 
     /// Bring all of the EDRAM buffer up to date.
-    pub fn flush_all(&mut self, f: &mut Frame) {
+    pub fn flush_all(&mut self, f: &mut Core) {
         self.store(f, |_| true);
     }
 
-    fn create(&mut self, f: &mut Frame, key: Key) -> usize {
+    fn create(&mut self, f: &mut Core, key: Key) -> usize {
         // Surfaces nobody has tiles in any more make room.
         if self.list.len() >= 48
             && let Some(n) = (0..self.list.len()).find(|&n| !self.owner.contains(&Some(n)))
@@ -199,7 +199,7 @@ impl Targets {
         self.list.len() - 1
     }
 
-    fn build(f: &mut Frame, key: Key) -> Target {
+    fn build(f: &mut Core, key: Key) -> Target {
         let (width, height) = key.size();
         let texture = f.card.device.create_texture(&TextureDescriptor {
             label: Some("target"),
@@ -218,7 +218,7 @@ impl Targets {
 
     /// Copy the tiles `want` names to the buffer from the targets that own
     /// them.
-    fn store(&mut self, f: &mut Frame, want: impl Fn(usize) -> bool) {
+    fn store(&mut self, f: &mut Core, want: impl Fn(usize) -> bool) {
         for n in 0..self.list.len() {
             let key = self.list[n].key;
             let s = key.surface();
@@ -250,7 +250,7 @@ impl Targets {
     }
 
     /// Fill tiles of a target from the buffer.
-    fn load(&mut self, f: &mut Frame, me: usize, rows: &std::ops::Range<u32>, tiles: &Tiles) {
+    fn load(&mut self, f: &mut Core, me: usize, rows: &std::ops::Range<u32>, tiles: &Tiles) {
         let key = self.list[me].key;
         if self.layouts.is_empty() {
             self.layouts.push(load_layout(&f.card.device));
@@ -365,11 +365,11 @@ fn source(name: &str, access: &str, multi: bool) -> String {
 
 fn store_pipeline(d: &Device, layout: &BindGroupLayout, depth: bool, multi: bool) -> ComputePipeline {
     let name = if depth { "store_depth" } else { "store_color" };
-    super::compute(d, layout, &source(name, "read_write", multi), name)
+    compute(d, layout, &source(name, "read_write", multi), name)
 }
 
 fn load_pipeline(d: &Device, layout: &BindGroupLayout, key: &Key, bit: u32) -> RenderPipeline {
-    let module = super::module(d, &source("load", "read", false));
+    let module = module(d, &source("load", "read", false));
     let face = |pass_op| StencilFaceState { compare: CompareFunction::Always, fail_op: StencilOperation::Keep, depth_fail_op: StencilOperation::Keep, pass_op };
     let depth_stencil = key.depth().then(|| DepthStencilState {
         format: key.host(),

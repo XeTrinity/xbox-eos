@@ -1,4 +1,7 @@
 //! What the host GPU's copy of guest memory is worth, per 4 KB page.
+//!
+//! [`Pages`] is for the side that has guest memory, [`Copies`] for the thread
+//! that has the card.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,11 +18,7 @@ pub struct Pages {
     /// Shared with CPU threads, which use memory directly where they see 0,
     /// or read it where they see no PENDING.
     state: Arc<[AtomicU8]>,
-    /// The clock when the copy last changed.
-    changed: Vec<u32>,
-    /// The batch of commands that last used the copy.
-    used: Vec<u64>,
-    /// Counts changes to memory or the copy.
+    /// Counts changes to memory.
     pub clock: u32,
     /// Pages that memory does not have yet.
     pub pending: u32,
@@ -34,7 +33,7 @@ fn pages(at: usize, len: usize) -> Range<usize> {
 
 impl Pages {
     pub fn new(memory: usize) -> Pages {
-        Pages { state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(), changed: vec![0; memory >> SHIFT], used: vec![0; memory >> SHIFT], clock: 1, pending: 0, claimed: false }
+        Pages { state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(), clock: 1, pending: 0, claimed: false }
     }
 
     pub fn shared(&self) -> Arc<[AtomicU8]> {
@@ -78,14 +77,12 @@ impl Pages {
         if self.state[r.clone()].iter().all(|s| s.load(Relaxed) != 0) {
             return;
         }
-        self.clock += 1;
         self.claimed = true;
         let mut n = r.start;
         while n < r.end {
             let from = n;
             while n < r.end && self.state[n].load(Relaxed) == 0 {
                 self.state[n].store(CURRENT, Relaxed);
-                self.changed[n] = self.clock;
                 n += 1;
             }
             if n > from {
@@ -95,36 +92,13 @@ impl Pages {
         }
     }
 
-    /// Whether [`Pages::stale`] would copy over what commands in `batch` use.
-    pub fn replaces(&self, at: usize, len: usize, batch: u64) -> bool {
-        self.clip(at, len).any(|n| self.state[n].load(Relaxed) == 0 && self.used[n] == batch)
-    }
-
-    /// Commands in `batch` use this range.
-    pub fn using(&mut self, at: usize, len: usize, batch: u64) {
-        let r = self.clip(at, len);
-        self.used[r].fill(batch);
-    }
-
-    /// Whether [`Pages::stale`] would find anything.
-    pub fn any_stale(&self, at: usize, len: usize) -> bool {
-        self.state[self.clip(at, len)].iter().any(|s| s.load(Relaxed) == 0)
-    }
-
     /// The host GPU is writing this range, whose copy is current.
     pub fn resolved(&mut self, at: usize, len: usize) {
-        self.clock += 1;
         self.claimed = true;
         for n in self.clip(at, len) {
             self.pending += (self.state[n].load(Relaxed) & PENDING == 0) as u32;
             self.state[n].store(CURRENT | PENDING, Relaxed);
-            self.changed[n] = self.clock;
         }
-    }
-
-    /// When the copy of anything in this range last changed.
-    pub fn changed(&self, at: usize, len: usize) -> u32 {
-        self.changed[self.clip(at, len)].iter().copied().max().unwrap_or(0)
     }
 
     /// The pending ranges, as bytes. Call [`Pages::settled`] once memory has
@@ -160,6 +134,47 @@ impl Pages {
     }
 }
 
+/// When the copy of each page was changed and used.
+pub struct Copies {
+    changed: Vec<u32>,
+    /// The batch of commands that last used it.
+    used: Vec<u64>,
+    /// Counts changes.
+    pub clock: u32,
+}
+
+impl Copies {
+    pub fn new(memory: usize) -> Copies {
+        Copies { changed: vec![0; memory >> SHIFT], used: vec![0; memory >> SHIFT], clock: 1 }
+    }
+
+    fn clip(&self, at: usize, len: usize) -> Range<usize> {
+        let r = pages(at, len);
+        r.start.min(self.used.len())..r.end.min(self.used.len())
+    }
+
+    pub fn change(&mut self, at: usize, len: usize) {
+        self.clock += 1;
+        let r = self.clip(at, len);
+        self.changed[r].fill(self.clock);
+    }
+
+    /// When anything in this range last changed.
+    pub fn changed(&self, at: usize, len: usize) -> u32 {
+        self.changed[self.clip(at, len)].iter().copied().max().unwrap_or(0)
+    }
+
+    pub fn using(&mut self, at: usize, len: usize, batch: u64) {
+        let r = self.clip(at, len);
+        self.used[r].fill(batch);
+    }
+
+    /// Whether `batch` uses anything in this range.
+    pub fn uses(&self, at: usize, len: usize, batch: u64) -> bool {
+        self.used[self.clip(at, len)].contains(&batch)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,18 +191,6 @@ mod tests {
         got.clear();
         p.stale(PAGE, 3 * PAGE, |r| got.push(r));
         assert_eq!(got, [2 * PAGE..3 * PAGE]);
-    }
-
-    #[test]
-    fn only_what_the_batch_uses_is_in_the_way_of_a_copy() {
-        let mut p = Pages::new(16 * PAGE);
-        p.stale(0, 4 * PAGE, |_| ());
-        p.using(0, PAGE, 1);
-        p.using(PAGE, PAGE, 2);
-        assert!(!p.replaces(0, 4 * PAGE, 2));
-        p.written(0, 4 * PAGE);
-        assert!(p.replaces(0, 4 * PAGE, 2));
-        assert!(!p.replaces(0, PAGE, 2) && !p.replaces(2 * PAGE, PAGE, 2));
     }
 
     #[test]
