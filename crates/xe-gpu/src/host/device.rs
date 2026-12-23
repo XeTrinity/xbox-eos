@@ -1,6 +1,18 @@
 //! The connection to the host's graphics card.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
 use wgpu::{Features, Limits};
+
+/// What drawing has cost so far, for whoever looks for hold-ups.
+#[derive(Default, Debug)]
+pub struct Timings {
+    pub pipelines: AtomicU64,
+    pub pipeline_nanos: AtomicU64,
+    /// Time the console has waited for the drawing thread.
+    pub blocked_nanos: AtomicU64,
+}
 
 /// What the renderer draws with. xe-view shares its own with it, so that
 /// pictures can go straight to the window.
@@ -9,6 +21,7 @@ pub struct Card {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub name: String,
+    pub timings: Arc<Timings>,
 }
 
 const NEEDED: Features = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
@@ -61,7 +74,7 @@ impl Card {
     /// Share a device made with [`descriptor`].
     pub fn shared(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Card {
         let i = adapter.get_info();
-        Card { device: device.clone(), queue: queue.clone(), name: format!("{} ({:?})", i.name, i.backend) }
+        Card { device: device.clone(), queue: queue.clone(), name: format!("{} ({:?})", i.name, i.backend), timings: Default::default() }
     }
 
     /// The fastest suitable card, through Vulkan if possible.

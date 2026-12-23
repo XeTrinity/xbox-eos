@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use rustc_hash::FxHashMap;
@@ -458,7 +459,10 @@ impl Back {
             Work::Write { at, data } => f.write(at, &b.bytes[data]),
             Work::Pipeline(p) => {
                 let (key, vs, ps) = *p;
+                let t = std::time::Instant::now();
                 self.pipelines.push(pipeline::build(&f.card.device, &self.common, &key, vs, ps));
+                f.card.timings.pipelines.fetch_add(1, Relaxed);
+                f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             }
             Work::Draw(d) => self.draw(&d, b),
             Work::Resolve { from, rows, to, words, groups } => {

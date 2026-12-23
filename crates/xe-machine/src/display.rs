@@ -80,6 +80,11 @@ impl Display {
         self.update(regs)
     }
 
+    /// Ticks since scan-out began.
+    pub fn now(&self) -> u64 {
+        self.frames * FRAME + self.pos
+    }
+
     pub fn status(&self) -> u32 {
         self.status
     }

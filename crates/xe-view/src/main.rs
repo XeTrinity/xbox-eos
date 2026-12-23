@@ -4,6 +4,7 @@
 //!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
 //!                [--renderer gpu|software] [--one-thread]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
+//!                [--bench SECONDS [--warm SECONDS] [--out FILE] [--pad AT:NAME=TO,...]]
 //!
 //! `--hdd` attaches a hard drive made by `xeos disk create`; with
 //! `--hdd-scratch` nothing is written to its file. A state made with a hard
@@ -14,6 +15,11 @@
 //!
 //! `--load` resumes a state saved here or with `xeos boot --save`.
 //! `--snap` saves a screenshot of the window after the given time and exits.
+//!
+//! F3 shows frame times, small, in full or not at all, and so does
+//! `--stats small|full`. `--bench` measures them
+//! for a while and exits, leaving a report at FILE and every frame in FILE.csv.
+//! `--pad` moves controls at seconds of the console's time.
 //!
 //! Space runs/pauses, Tab switches between the screen and the machine's
 //! insides, F shows nothing but the screen, F5 saves and F9 loads. S steps
@@ -27,6 +33,7 @@
 //! that disc in the drive.
 
 mod input;
+mod perf;
 mod sound;
 mod worker;
 
@@ -70,10 +77,46 @@ fn main() -> eframe::Result {
     let mut resume = None;
     let mut software = false;
     let mut parallel = true;
+    let mut bench = None;
+    let (mut warm, mut out) = (0.0, String::from("user/out/bench.txt"));
+    let mut script = Vec::new();
+    let mut panel = perf::Panel::Off;
     let mut i = 0;
     while i < args.len() {
         let val = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
+            "--bench" => {
+                bench = val(i).parse::<f32>().ok();
+                i += 1;
+            }
+            "--stats" => {
+                panel = match val(i).as_str() {
+                    "small" => perf::Panel::Small,
+                    _ => perf::Panel::Full,
+                };
+                i += 1;
+            }
+            "--warm" => {
+                warm = val(i).parse().unwrap_or(0.0);
+                i += 1;
+            }
+            "--out" => {
+                out = val(i);
+                i += 1;
+            }
+            "--pad" => {
+                let event = |e: &str| {
+                    let (at, what) = e.split_once(':')?;
+                    let (name, to) = what.split_once('=').unwrap_or((what, "1"));
+                    Some((at.parse().ok()?, name.to_string(), to.parse().ok()?))
+                };
+                let events: Option<Vec<_>> = val(i).split(',').map(event).collect();
+                script = events.unwrap_or_else(|| {
+                    eprintln!("--pad wants SECONDS:NAME=TO,...");
+                    std::process::exit(2);
+                });
+                i += 1;
+            }
             "--nand" => {
                 cfg.nand = val(i).into();
                 nand_given = true;
@@ -168,10 +211,10 @@ fn main() -> eframe::Result {
                     None
                 }
             });
-            let cfg = worker::Config { boot: cfg, card, parallel };
+            let cfg = worker::Config { boot: cfg, card, parallel, script };
             let sound = sound::Sound::new(mute);
             let worker = worker::spawn(cfg, resume, autorun, sound.queue.clone(), move || ctx.request_repaint());
-            Ok(Box::new(Viewer { worker, sound, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))
+            Ok(Box::new(Viewer { worker, sound, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default(), panel, bench: bench.map(|b| Bench { length: b, warm, out, started: None }) }))
         }),
     )
 }
@@ -200,6 +243,13 @@ enum Tab {
 /// Where F5 and F9 keep their state: console data, so in the user's folder.
 const QUICK: &str = "user/out/quick.state";
 
+struct Bench {
+    length: f32,
+    warm: f32,
+    out: String,
+    started: Option<std::time::Instant>,
+}
+
 struct Viewer {
     worker: Worker,
     sound: sound::Sound,
@@ -218,6 +268,8 @@ struct Viewer {
     only_screen: bool,
     input: input::Input,
     controls: input::Controls,
+    panel: perf::Panel,
+    bench: Option<Bench>,
 }
 
 impl Viewer {
@@ -243,6 +295,32 @@ impl Viewer {
 }
 
 impl Viewer {
+    fn bench(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.bench else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        if self.t0.elapsed().as_secs_f32() < b.warm {
+            return;
+        }
+        let mut m = self.worker.meter.lock().unwrap();
+        let Some(t) = b.started else {
+            m.reset();
+            b.started = Some(std::time::Instant::now());
+            return;
+        };
+        if t.elapsed().as_secs_f32() < b.length {
+            return;
+        }
+        let report = m.report();
+        print!("{report}");
+        for (path, text) in [(b.out.clone(), report), (format!("{}.csv", b.out), m.csv())] {
+            if let Err(e) = std::fs::write(&path, text) {
+                eprintln!("{path}: {e}");
+            }
+        }
+        self.bench = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn send(&self, c: Cmd) {
         let _ = self.worker.tx.send(c);
     }
@@ -252,6 +330,10 @@ impl eframe::App for Viewer {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let s = self.worker.snap.lock().unwrap().clone();
         self.screenshot(ui);
+        self.bench(ui.ctx());
+        if ui.input(|i| i.key_pressed(egui::Key::F3)) {
+            self.panel = self.panel.next();
+        }
         // Arrows and Enter belong to the console, not to a focused button.
         ui.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
         let controls = self.input.read(ui.ctx());
@@ -423,6 +505,7 @@ impl Viewer {
             }
         };
         self.texture = Some((id, screen.clone()));
+        self.worker.meter.lock().unwrap().show();
     }
 
     /// The console's picture, as large as fits.
@@ -437,6 +520,7 @@ impl Viewer {
         let k = (rect.width() / f.width as f32).min(rect.height() / f.height as f32);
         let at = egui::Rect::from_center_size(rect.center(), vec2(f.width as f32 * k, f.height as f32 * k));
         p.image(*t, at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        perf::draw(p, rect, self.panel, &self.worker.meter.lock().unwrap());
         if !self.only_screen {
             let note = format!("{}x{}  {:.0} frames per second  {:.0}% speed", f.width, f.height, s.fps, 100.0 * s.speed);
             p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, note, FontId::monospace(11.0), DIM);

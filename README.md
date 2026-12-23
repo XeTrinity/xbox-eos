@@ -68,11 +68,21 @@ The viewer runs the console's six CPU threads side by side on several host
 threads, and `xeos boot` does with `--parallel`. Such a run does not repeat
 exactly, so look for bugs without it (`--one-thread` in the viewer).
 
+### Frame times
+
+F3 shows them over the picture: small, in full, or not at all. "1% low" is the
+rate that 99 of 100 frames reach. The full panel also tells what the emulator
+spent its time on, and the rate the game itself draws at.
+
+`xe-view --bench SECONDS --warm SECONDS --out FILE` measures after a warm-up,
+writes a report and every frame (`FILE.csv`), and exits. With `--load` and
+`--pad` it can play the same scene each time.
+
 ### Sound
 
 The viewer plays the console's sound: M mutes, `-` and `=` change the volume,
-`--mute` starts it silent. When the emulator runs slower than the console,
-sound comes late and long pieces have gaps. `xeos boot --wav FILE.wav` writes
+`--mute` starts it silent. When the emulator runs more than 5% slower than the
+console, the sound has gaps. `xeos boot --wav FILE.wav` writes
 the same sound without either.
 
 ### Hard drive and discs

@@ -146,6 +146,10 @@ pub struct Machine {
     jit_stops: Vec<u64>,
     /// When recompiled code was last sampled for `stage`.
     stage_at: u64,
+    /// Time base ticks since this machine was made or loaded.
+    pub ticks: u64,
+    /// [`Machine::run`] also stops when `ticks` gets here.
+    pub until: u64,
 }
 
 /// One recorded call.
@@ -306,6 +310,8 @@ impl Machine {
             jit_for: (0, 0),
             jit_stops: Vec::new(),
             stage_at: 0,
+            ticks: 0,
+            until: u64::MAX,
         };
         for core in 0..THREADS / 2 {
             m.update_ctrl(core);
@@ -348,7 +354,7 @@ impl Machine {
                 j.clear();
             }
         }
-        while self.icount < end {
+        while self.icount < end && self.ticks < self.until {
             let Some(t) = self.pick() else {
                 self.finish_graphics();
                 if !self.idle() {
@@ -680,6 +686,7 @@ impl Machine {
 
     /// Let `ticks` of machine time pass, delivering whatever comes due.
     fn elapse(&mut self, ticks: u64) {
+        self.ticks += ticks;
         for t in 0..THREADS {
             self.cpus[t].tick(ticks);
             self.check_dec_wake(t);
@@ -1017,4 +1024,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, parallel, in_parallel, entered, jit, jit_for, jit_stops, stage_at });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, parallel, in_parallel, entered, jit, jit_for, jit_stops, stage_at, ticks, until });

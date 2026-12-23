@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::input::Controls;
+use crate::perf::{Made, Meter, SoundState};
 use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
@@ -172,12 +173,16 @@ pub struct Config {
     pub card: Option<Card>,
     /// Run the CPU threads at the same time.
     pub parallel: bool,
+    /// Controls to move by themselves: seconds of the console's time from
+    /// the start, name and position.
+    pub script: Vec<(f64, String, i32)>,
 }
 
 pub struct Worker {
     pub tx: Sender<Cmd>,
     pub snap: Arc<Mutex<Snapshot>>,
     pub shown: Arc<Shown>,
+    pub meter: Arc<Mutex<Meter>>,
 }
 
 /// The newest picture that is complete.
@@ -210,11 +215,13 @@ pub fn spawn(
     let its = shown.clone();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
+    let meter = Arc::new(Mutex::new(Meter::new(cfg.card.as_ref().map(|c| c.timings.clone()))));
+    let measured = meter.clone();
     std::thread::Builder::new()
         .name("emulator".into())
-        .spawn(move || run(cfg, resume, autorun, rx, shared, sound, its))
+        .spawn(move || run(cfg, resume, autorun, rx, shared, sound, its, measured))
         .expect("spawn emulator thread");
-    Worker { tx, snap, shown }
+    Worker { tx, snap, shown, meter }
 }
 
 struct Session {
@@ -348,46 +355,35 @@ fn run(
     shared: Arc<Mutex<Snapshot>>,
     sound: Arc<Mutex<Queue>>,
     shown: Arc<Shown>,
+    meter: Arc<Mutex<Meter>>,
 ) {
     let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &shown) else { return };
+    let mut script = cfg.script.clone().into_iter().peekable();
     let cfg = Config { boot: BootConfig { hdd: None, disc: None, ..cfg.boot }, ..cfg };
     if let Some(p) = resume
         && let Err(e) = resume_from(&mut s, &cfg, &p)
     {
         s.message = e;
     }
+    let began = s.m.cpus[0].tb;
     let mut running = autorun;
     let mut frames = (Instant::now(), s.m.soc.gpu.swaps, s.m.cpus[0].tb);
-    // Instructions per slice, tuned to keep each slice near 4 ms: the
-    // controls and new pictures wait for its end.
-    let mut slice: u64 = 200_000;
     let mut mips = 0.0;
-    // A moment, and the console's time then.
-    let mut clock = (Instant::now(), 0u64);
+    let mut pace = Pace::new(s.m.ticks);
     let mut window = (Instant::now(), 0u64);
+    let mut swapped = Instant::now();
     let mut last_publish = Instant::now() - Duration::from_secs(1);
     let mut dirty = true;
 
     loop {
         // Commands: block while idle, poll while running.
         let now = s.m.cpus[0].tb;
-        let ahead = running && s.stop.is_none() && match sound.lock().unwrap().full() {
-            Some(full) => {
-                clock = (Instant::now(), now);
-                full
-            }
-            // Nobody listens, so go by the clock.
-            None => {
-                let made = Duration::from_micros(now.saturating_sub(clock.1) / 50);
-                let passed = clock.0.elapsed();
-                if passed.abs_diff(made) > Duration::from_millis(100) || now < clock.1 {
-                    clock = (Instant::now(), now);
-                }
-                made > passed
-            }
-        };
-        let cmd = if ahead {
-            rx.recv_timeout(Duration::from_millis(3)).ok()
+        let ahead = if running && s.stop.is_none() { pace.ahead(Instant::now(), s.m.ticks) } else { Duration::ZERO };
+        let cmd = if ahead > Duration::from_micros(200) {
+            let t = Instant::now();
+            std::thread::sleep(ahead.min(Duration::from_millis(4)));
+            meter.lock().unwrap().waited(t.elapsed());
+            rx.try_recv().ok()
         } else if running && s.stop.is_none() {
             match rx.try_recv() {
                 Ok(c) => Some(c),
@@ -456,15 +452,32 @@ fn run(
             }
         }
 
-        if running && !ahead && s.stop.is_none() {
+        if running && s.stop.is_none() && pace.ahead(Instant::now(), s.m.ticks) <= Duration::from_micros(200) {
+            while let Some((_, name, to)) = script.next_if(|e| now.saturating_sub(began) as f64 / 50e6 >= e.0) {
+                s.m.soc.usb.pad.hold(&name, to);
+            }
             let t0 = Instant::now();
             let before = s.m.icount;
+            let compiled = s.m.jit.as_ref().map_or(0, |j| j.stats.compiled);
+            s.m.soc.gpu.flips.get_or_insert_default();
             s.m.soc.audio.out.get_or_insert_default();
-            let stop = s.m.run(slice, &[]);
-            sound.lock().unwrap().push(&s.m.soc.audio.out.take().unwrap_or_default());
+            s.m.until = s.m.ticks + STEP;
+            let stop = s.m.run(MOST, &[]);
+            s.m.until = u64::MAX;
+            let heard = {
+                let mut q = sound.lock().unwrap();
+                q.push(&s.m.soc.audio.out.take().unwrap_or_default());
+                SoundState { delay: q.delay(), gaps: q.gaps }
+            };
+            {
+                let mut m = meter.lock().unwrap();
+                m.ran(t0.elapsed(), s.m.jit.as_ref().map_or(0, |j| j.stats.compiled) - compiled);
+                m.sound(heard);
+                for (at, console) in s.m.soc.gpu.flips.take().unwrap_or_default() {
+                    m.made(Made { at, console });
+                }
+            }
             let ran = s.m.icount - before;
-            let dt = t0.elapsed().as_secs_f64().max(1e-6);
-            slice = ((slice as f64) * (0.004 / dt)).clamp(10_000.0, 5_000_000.0) as u64;
             window.1 += ran;
             if window.0.elapsed() >= Duration::from_millis(500) {
                 mips = window.1 as f64 / window.0.elapsed().as_secs_f64() / 1e6;
@@ -486,6 +499,7 @@ fn run(
             }
             if s.m.soc.gpu.swaps != s.drawn.0 {
                 s.picture(&shown);
+                swapped = Instant::now();
             }
             dirty = true;
         }
@@ -497,7 +511,10 @@ fn run(
             s.post_seen.push((c, s.m.icount, s.m.stage));
         }
 
-        if dirty && last_publish.elapsed() >= Duration::from_millis(33) {
+        // While pictures come, the window is drawn again for those alone: a
+        // display in step with it would have to show the extra ones too.
+        let between = running && swapped.elapsed() < Duration::from_millis(100) && swapped < last_publish;
+        if dirty && !between && last_publish.elapsed() >= Duration::from_millis(33) {
             let state = if s.stop.is_some() {
                 RunState::Halted
             } else if running {
@@ -505,13 +522,46 @@ fn run(
             } else {
                 RunState::Paused
             };
-            s.picture(&shown);
+            if !running || swapped.elapsed() >= Duration::from_millis(100) {
+                s.picture(&shown);
+            }
             let snap = capture(&mut s, state, if running { mips } else { 0.0 });
             *shared.lock().unwrap() = snap;
             last_publish = Instant::now();
             dirty = false;
             (shown.repaint)();
         }
+    }
+}
+
+/// Time base ticks to run at a time: 1 ms. The controls and new pictures wait
+/// for the end of it.
+const STEP: u64 = 50_000;
+/// Instructions to run at most, if the console's time stands still.
+const MOST: u64 = 5_000_000;
+
+/// Keeps the console's time in step with real time.
+struct Pace {
+    at: Instant,
+    ticks: u64,
+}
+
+impl Pace {
+    /// How far behind the console may be and still catch up. The rest is
+    /// lost, or it would play too fast after every hold-up.
+    const BEHIND: Duration = Duration::from_millis(50);
+
+    fn new(ticks: u64) -> Pace {
+        Pace { at: Instant::now(), ticks }
+    }
+
+    /// How far the console, whose time is `ticks`, is ahead of real time.
+    fn ahead(&mut self, now: Instant, ticks: u64) -> Duration {
+        let due = self.at + Duration::from_nanos(ticks.saturating_sub(self.ticks) * 20);
+        if now.saturating_duration_since(due) > Pace::BEHIND {
+            *self = Pace { at: now - Pace::BEHIND, ticks };
+        }
+        due.saturating_duration_since(now)
     }
 }
 
@@ -610,5 +660,21 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             hdd: m.soc.hdd.unit.image.is_some().then_some([m.soc.hdd.read_bytes, m.soc.hdd.written_bytes]),
             trouble: m.soc.hdd.unit.trouble.iter().chain(&m.soc.dvd.unit.trouble).cloned().collect(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_hold_up_is_made_up_and_a_long_one_forgotten() {
+        let mut p = Pace::new(0);
+        let (t, ms) = (p.at, Duration::from_millis);
+        assert_eq!(p.ahead(t, 500_000), ms(10));
+        assert_eq!(p.ahead(t + ms(30), 500_000), Duration::ZERO);
+        assert_eq!(p.ahead(t + ms(30), 2_000_000), ms(10), "still by the first clock");
+        assert_eq!(p.ahead(t + ms(1000), 2_000_000), Duration::ZERO);
+        assert_eq!(p.ahead(t + ms(1000), 5_000_000), ms(10), "50 ms made up of 960");
     }
 }
