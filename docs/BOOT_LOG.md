@@ -176,3 +176,8 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - GPU register 0x281C bit 1 follows bit 24 of 0x6028. Registers 0x7950 and
   0x7954 are the video encoder's address and data; the kernel waits for the
   address to change after a write. Both are inferred from its polling loops.
+- **Sound.** The kernel starts both output channels before the animation and
+  refills them from their completion interrupt. Without that interrupt it
+  waits silently: nothing reports an error. Programs drive the XMA decoder's
+  registers themselves, with a library of their own; the kernel only hands
+  out contexts and acknowledges the interrupt.

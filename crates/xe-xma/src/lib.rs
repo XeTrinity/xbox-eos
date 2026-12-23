@@ -427,7 +427,7 @@ fn coefficients(r: &mut Reader, out: &mut [f32], grouped: usize, limited: bool) 
         let mut sizes = [0u32; 4];
         match tables::FOUR[BOOKS.four.read(r)?].1 {
             NONE => {
-                for pair in sizes.chunks_exact_mut(2) {
+                for pair in sizes.as_chunks_mut::<2>().0 {
                     match tables::TWO[BOOKS.two.read(r)?].1 {
                         NONE => {
                             for s in pair {
@@ -437,7 +437,7 @@ fn coefficients(r: &mut Reader, out: &mut [f32], grouped: usize, limited: bool) 
                                 }
                             }
                         }
-                        v => pair.copy_from_slice(&[v as u32 >> 4, v as u32 & 15]),
+                        v => *pair = [v as u32 >> 4, v as u32 & 15],
                     }
                 }
             }

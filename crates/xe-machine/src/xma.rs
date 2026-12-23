@@ -28,12 +28,13 @@ use xe_xma::{Format, Header, FRAME, HEADER_BITS, LENGTH_BITS, PACKET_BITS, PACKE
 pub const BASE: u64 = 0x200_EA00_1800;
 const BANK: u64 = 0x100;
 
+/// Word numbers within a bank.
 mod reg {
-    pub const CONTEXTS: usize = 0x00 / 4;
-    pub const CONTROL: usize = 0x04 / 4;
+    pub const CONTEXTS: usize = 0;
+    pub const CONTROL: usize = 1;
     /// Context in work and a busy bit: always idle here.
-    pub const CURRENT: usize = 0x18 / 4;
-    pub const ACTIVE: usize = 0x40 / 4;
+    pub const CURRENT: usize = 6;
+    pub const ACTIVE: usize = 16;
     pub const ACTIVE_WORDS: usize = 10;
 }
 

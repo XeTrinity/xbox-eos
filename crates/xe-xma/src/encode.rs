@@ -18,7 +18,7 @@ pub struct Bits {
 impl Bits {
     fn push(&mut self, v: u32, n: usize) {
         for i in (0..n).rev() {
-            if self.len % 8 == 0 {
+            if self.len.is_multiple_of(8) {
                 self.data.push(0);
             }
             self.data[self.len / 8] |= ((v >> i & 1) << (7 - self.len % 8)) as u8;
