@@ -2,12 +2,15 @@
 //!
 //! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax]
 //!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
-//!                [--renderer gpu|software] [--parallel]
+//!                [--renderer gpu|software] [--one-thread]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
 //!
 //! `--hdd` attaches a hard drive made by `xeos disk create`; with
 //! `--hdd-scratch` nothing is written to its file. A state made with a hard
 //! drive only loads while the drive's contents are the same.
+//!
+//! The console's CPU threads run side by side on several of the host's.
+//! `--one-thread` gives that up for runs that repeat exactly.
 //!
 //! `--load` resumes a state saved here or with `xeos boot --save`.
 //! `--snap` saves a screenshot of the window after the given time and exits.
@@ -66,7 +69,7 @@ fn main() -> eframe::Result {
     let mut nand_given = false;
     let mut resume = None;
     let mut software = false;
-    let mut parallel = false;
+    let mut parallel = true;
     let mut i = 0;
     while i < args.len() {
         let val = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
@@ -108,7 +111,7 @@ fn main() -> eframe::Result {
             "--paused" => autorun = false,
             "--mute" => mute = true,
             "--lax" => cfg.strict = false,
-            "--parallel" => parallel = true,
+            "--one-thread" => parallel = false,
             "--renderer" => {
                 software = match val(i).as_str() {
                     "gpu" => false,
@@ -121,7 +124,7 @@ fn main() -> eframe::Result {
                 i += 1;
             }
             other => {
-                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--parallel] [--load FILE.state]");
+                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--one-thread] [--load FILE.state]");
                 std::process::exit(2);
             }
         }
@@ -315,7 +318,7 @@ impl eframe::App for Viewer {
         if load {
             self.send(Cmd::Load(QUICK.into()));
         }
-        self.upload(ui.ctx(), frame, &s);
+        self.upload(ui.ctx(), frame);
         if self.only_screen && s.error.is_none() {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| self.screen(ui, &s));
             return;
@@ -391,8 +394,8 @@ impl eframe::App for Viewer {
 }
 
 impl Viewer {
-    fn upload(&mut self, ctx: &egui::Context, frame: &eframe::Frame, s: &Snapshot) {
-        let Some(screen) = &s.screen else {
+    fn upload(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(screen) = &self.worker.shown.get() else {
             self.texture = None;
             return;
         };
@@ -435,7 +438,7 @@ impl Viewer {
         let at = egui::Rect::from_center_size(rect.center(), vec2(f.width as f32 * k, f.height as f32 * k));
         p.image(*t, at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         if !self.only_screen {
-            let note = format!("{}x{}  {:.1} frames per second", f.width, f.height, s.fps);
+            let note = format!("{}x{}  {:.0} frames per second  {:.0}% speed", f.width, f.height, s.fps, 100.0 * s.speed);
             p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, note, FontId::monospace(11.0), DIM);
         }
     }

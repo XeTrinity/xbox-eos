@@ -18,7 +18,7 @@ use cpal::{ErrorKind, SampleFormat};
 const RATE: usize = xe_machine::audio::SAMPLE_RATE as usize;
 const CUSHION: std::ops::RangeInclusive<usize> = RATE / 16..=RATE;
 /// How far past the cushion the emulator may get.
-const AHEAD: usize = RATE / 10;
+const AHEAD: usize = RATE / 25;
 /// Silence that marks the end of a sound.
 const PAUSE: usize = RATE / 50;
 const FADE: f32 = 1.0 / 240.0;
@@ -76,9 +76,10 @@ impl Queue {
         self.frames.extend(frames);
     }
 
-    /// Whether the emulator should wait for the sound card.
-    pub fn full(&self) -> bool {
-        self.heard() && self.frames.len() > self.cushion + AHEAD
+    /// Whether the emulator should wait for the sound card. None if none is
+    /// taking the sound.
+    pub fn full(&self) -> Option<bool> {
+        self.heard().then(|| self.frames.len() > self.cushion + AHEAD)
     }
 
     /// Forget what is queued: the machine is not the one that made it.
@@ -291,9 +292,9 @@ mod tests {
         let mut q = queue();
         q.asked = Some(Instant::now());
         q.push(&vec![[0; 2]; RATE]);
-        assert!(q.full(), "silence counts too");
+        assert_eq!(q.full(), Some(true), "silence counts too");
         q.asked = None;
-        assert!(!q.full());
+        assert_eq!(q.full(), None);
         q.push(&[[1; 2]]);
         assert!(q.frames.is_empty());
     }

@@ -10,7 +10,6 @@ use crate::input::Controls;
 use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
-use xe_gpu::scanout::Front;
 use xe_machine::{Machine, Stage, Stop, disc::Disc, tray};
 
 pub enum Cmd {
@@ -92,9 +91,10 @@ pub struct Snapshot {
     pub code: Vec<(u64, u32, String)>,
     /// Most recent instructions executed, oldest first.
     pub flow: Vec<(u64, u32, String)>,
-    pub screen: Option<Arc<Screen>>,
     /// Frames the console has put on the screen each second.
     pub fps: f32,
+    /// The console's time over real time.
+    pub speed: f32,
     /// The outcome of the last save or load.
     pub message: String,
     pub threads: Vec<ThreadView>,
@@ -154,8 +154,8 @@ impl Default for Snapshot {
             slb_len: 0,
             code: Vec::new(),
             flow: Vec::new(),
-            screen: None,
             fps: 0.0,
+            speed: 0.0,
             message: String::new(),
             threads: Vec::new(),
             uart: String::new(),
@@ -177,6 +177,25 @@ pub struct Config {
 pub struct Worker {
     pub tx: Sender<Cmd>,
     pub snap: Arc<Mutex<Snapshot>>,
+    pub shown: Arc<Shown>,
+}
+
+/// The newest picture that is complete.
+pub struct Shown {
+    screen: Mutex<Option<Arc<Screen>>>,
+    /// Have the window drawn again.
+    repaint: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Shown {
+    fn set(&self, s: Option<Arc<Screen>>) {
+        *self.screen.lock().unwrap() = s;
+        (self.repaint)();
+    }
+
+    pub fn get(&self) -> Option<Arc<Screen>> {
+        self.screen.lock().unwrap().clone()
+    }
 }
 
 pub fn spawn(
@@ -184,16 +203,18 @@ pub fn spawn(
     resume: Option<PathBuf>,
     autorun: bool,
     sound: Arc<Mutex<Queue>>,
-    repaint: impl Fn() + Send + 'static,
+    repaint: impl Fn() + Send + Sync + 'static,
 ) -> Worker {
     let (tx, rx) = channel();
+    let shown = Arc::new(Shown { screen: Mutex::new(None), repaint: Box::new(repaint) });
+    let its = shown.clone();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
     std::thread::Builder::new()
         .name("emulator".into())
-        .spawn(move || run(cfg, resume, autorun, rx, shared, sound, repaint))
+        .spawn(move || run(cfg, resume, autorun, rx, shared, sound, its))
         .expect("spawn emulator thread");
-    Worker { tx, snap }
+    Worker { tx, snap, shown }
 }
 
 struct Session {
@@ -203,13 +224,12 @@ struct Session {
     post_seen: Vec<(u8, u64, Stage)>,
     stop: Option<String>,
     mips_history: Vec<f32>,
-    /// The newest picture that is complete.
-    screen: Arc<Mutex<Option<Arc<Screen>>>>,
     /// Pictures on the graphics card. Nobody else has those that are free.
     pictures: Vec<Arc<Screen>>,
     /// Swaps and draws at the last [`Session::picture`].
     drawn: (u64, u64),
     fps: f32,
+    speed: f32,
     message: String,
 }
 
@@ -227,23 +247,28 @@ fn start(cfg: &Config) -> Result<Session, String> {
         post_seen: Vec::new(),
         stop: None,
         mips_history: Vec::new(),
-        screen: Default::default(),
         pictures: Vec::new(),
         drawn: (0, 0),
         fps: 0.0,
+        speed: 0.0,
         message: String::new(),
     })
 }
 
 impl Session {
-    /// Make a picture of the front buffer, without a trip through memory if
-    /// there is a card.
-    fn picture(&mut self, f: &Front) {
+    /// Show the front buffer if it is a new one, without a trip through
+    /// memory if there is a card.
+    fn picture(&mut self, shown: &Arc<Shown>) {
         let soc = &mut self.m.soc;
+        let drawn = (soc.gpu.swaps, soc.gpu.draws);
+        if drawn == self.drawn {
+            return;
+        }
+        let Some(f) = &soc.gpu.front() else { return };
+        self.drawn = drawn;
         let Some(card) = soc.gpu.renderer.card() else {
             let picture = Picture::Rgba(f.read(&soc.ram));
-            *self.screen.lock().unwrap() = Some(Arc::new(Screen { width: f.width, height: f.height, picture }));
-            return;
+            return shown.set(Some(Arc::new(Screen { width: f.width, height: f.height, picture })));
         };
         self.pictures.retain(|s| (s.width, s.height) == (f.width, f.height));
         let free = self.pictures.iter().find(|s| Arc::strong_count(s) == 1).cloned();
@@ -262,9 +287,9 @@ impl Session {
             self.pictures.push(new.clone());
             new
         });
-        let (done, screen) = (next.clone(), self.screen.clone());
+        let (done, shown) = (next.clone(), shown.clone());
         if let Picture::Card(view) = &next.picture {
-            soc.gpu.renderer.show(f, &soc.ram, view, move || *screen.lock().unwrap() = Some(done));
+            soc.gpu.renderer.show(f, &soc.ram, view, move || shown.set(Some(done)));
         }
     }
 }
@@ -301,14 +326,14 @@ fn start_or_wait(
     cfg: &Config,
     rx: &Receiver<Cmd>,
     shared: &Mutex<Snapshot>,
-    repaint: &impl Fn(),
+    shown: &Shown,
 ) -> Option<Session> {
     loop {
         match start(cfg) {
             Ok(s) => return Some(s),
             Err(e) => {
                 shared.lock().unwrap().error = Some(e);
-                repaint();
+                (shown.repaint)();
                 while !matches!(rx.recv().ok()?, Cmd::Reset) {}
             }
         }
@@ -322,9 +347,9 @@ fn run(
     rx: Receiver<Cmd>,
     shared: Arc<Mutex<Snapshot>>,
     sound: Arc<Mutex<Queue>>,
-    repaint: impl Fn(),
+    shown: Arc<Shown>,
 ) {
-    let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+    let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &shown) else { return };
     let cfg = Config { boot: BootConfig { hdd: None, disc: None, ..cfg.boot }, ..cfg };
     if let Some(p) = resume
         && let Err(e) = resume_from(&mut s, &cfg, &p)
@@ -332,17 +357,35 @@ fn run(
         s.message = e;
     }
     let mut running = autorun;
-    let mut frames = (Instant::now(), s.m.soc.gpu.swaps);
-    // Instructions per slice, tuned to keep each slice near 25 ms.
+    let mut frames = (Instant::now(), s.m.soc.gpu.swaps, s.m.cpus[0].tb);
+    // Instructions per slice, tuned to keep each slice near 4 ms: the
+    // controls and new pictures wait for its end.
     let mut slice: u64 = 200_000;
     let mut mips = 0.0;
+    // A moment, and the console's time then.
+    let mut clock = (Instant::now(), 0u64);
     let mut window = (Instant::now(), 0u64);
     let mut last_publish = Instant::now() - Duration::from_secs(1);
     let mut dirty = true;
 
     loop {
         // Commands: block while idle, poll while running.
-        let ahead = running && s.stop.is_none() && sound.lock().unwrap().full();
+        let now = s.m.cpus[0].tb;
+        let ahead = running && s.stop.is_none() && match sound.lock().unwrap().full() {
+            Some(full) => {
+                clock = (Instant::now(), now);
+                full
+            }
+            // Nobody listens, so go by the clock.
+            None => {
+                let made = Duration::from_micros(now.saturating_sub(clock.1) / 50);
+                let passed = clock.0.elapsed();
+                if passed.abs_diff(made) > Duration::from_millis(100) || now < clock.1 {
+                    clock = (Instant::now(), now);
+                }
+                made > passed
+            }
+        };
         let cmd = if ahead {
             rx.recv_timeout(Duration::from_millis(3)).ok()
         } else if running && s.stop.is_none() {
@@ -374,14 +417,15 @@ fn run(
                     }
                 }
                 Cmd::Reset => {
-                    let Some(mut new) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+                    let Some(mut new) = start_or_wait(&cfg, &rx, &shared, &shown) else { return };
                     swap_drives(&mut s, &mut new);
+                    shown.set(None);
                     new.m.soc.dvd.unit.next = s.m.soc.dvd.unit.next.take();
                     s = new;
                     sound.lock().unwrap().clear();
                     running = autorun;
                     window = (Instant::now(), 0);
-                    frames = (Instant::now(), 0);
+                    frames = (Instant::now(), 0, 0);
                     mips = 0.0;
                 }
                 Cmd::Save(p) => {
@@ -396,7 +440,7 @@ fn run(
                     } else {
                         sound.lock().unwrap().clear();
                     }
-                    frames = (Instant::now(), s.m.soc.gpu.swaps);
+                    frames = (Instant::now(), s.m.soc.gpu.swaps, s.m.cpus[0].tb);
                 }
                 Cmd::Plug(on) => s.m.soc.plug_pad(on),
                 Cmd::Eject => s.m.soc.press_eject(),
@@ -420,7 +464,7 @@ fn run(
             sound.lock().unwrap().push(&s.m.soc.audio.out.take().unwrap_or_default());
             let ran = s.m.icount - before;
             let dt = t0.elapsed().as_secs_f64().max(1e-6);
-            slice = ((slice as f64) * (0.025 / dt)).clamp(10_000.0, 5_000_000.0) as u64;
+            slice = ((slice as f64) * (0.004 / dt)).clamp(10_000.0, 5_000_000.0) as u64;
             window.1 += ran;
             if window.0.elapsed() >= Duration::from_millis(500) {
                 mips = window.1 as f64 / window.0.elapsed().as_secs_f64() / 1e6;
@@ -431,13 +475,17 @@ fn run(
                 window = (Instant::now(), 0);
             }
             if frames.0.elapsed() >= Duration::from_secs(1) {
-                let now = s.m.soc.gpu.swaps;
-                s.fps = now.saturating_sub(frames.1) as f32 / frames.0.elapsed().as_secs_f32();
-                frames = (Instant::now(), now);
+                let (swaps, time, passed) = (s.m.soc.gpu.swaps, s.m.cpus[0].tb, frames.0.elapsed().as_secs_f32());
+                s.fps = swaps.saturating_sub(frames.1) as f32 / passed;
+                s.speed = time.saturating_sub(frames.2) as f32 / 50e6 / passed;
+                frames = (Instant::now(), swaps, time);
             }
             note_stop(&mut s, stop);
             if s.stop.is_some() {
                 running = false;
+            }
+            if s.m.soc.gpu.swaps != s.drawn.0 {
+                s.picture(&shown);
             }
             dirty = true;
         }
@@ -457,18 +505,12 @@ fn run(
             } else {
                 RunState::Paused
             };
-            let drawn = (s.m.soc.gpu.swaps, s.m.soc.gpu.draws);
-            if drawn != s.drawn
-                && let Some(f) = s.m.soc.gpu.front()
-            {
-                s.drawn = drawn;
-                s.picture(&f);
-            }
+            s.picture(&shown);
             let snap = capture(&mut s, state, if running { mips } else { 0.0 });
             *shared.lock().unwrap() = snap;
             last_publish = Instant::now();
             dirty = false;
-            repaint();
+            (shown.repaint)();
         }
     }
 }
@@ -550,8 +592,8 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         slb_len: c.slb.len(),
         code,
         flow,
-        screen: s.screen.lock().unwrap().clone(),
         fps: s.fps,
+        speed: s.speed,
         message: s.message.clone(),
         threads: m
             .cpus
