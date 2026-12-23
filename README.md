@@ -19,8 +19,8 @@ profiles. PowerPC code is recompiled to host code, and drawing is done on the
 computer's graphics card or in software ([docs/GRAPHICS.md](docs/GRAPHICS.md)).
 
 Sound plays. Call of Duty 4 starts from a dump of its disc and gets into the
-first mission, at about a quarter of full speed there. No other game has been
-tried.
+first mission, which runs at about full speed on a fast computer. No other
+game has been tried.
 
 ## Layout
 
@@ -60,13 +60,13 @@ the first such access stops the machine and names the device.
 
 A gamepad on the computer works as the console's controller, and so does the
 keyboard. `--renderer software` draws without the graphics card.
+`xeos boot --pad` presses buttons and moves sticks at given times.
 `--save FILE.state` and `--load FILE.state` skip the boot. A state
 holds the console's memory, keys included, so treat it like the NAND dump.
 
-`--parallel` runs the console's six CPU threads side by side on several host
-threads. It helps when several are busy at once, as in the later part of the
-boot; the dashboard at rest gains nothing. Such a run does not repeat exactly,
-so look for bugs without it.
+The viewer runs the console's six CPU threads side by side on several host
+threads, and `xeos boot` does with `--parallel`. Such a run does not repeat
+exactly, so look for bugs without it (`--one-thread` in the viewer).
 
 ### Sound
 

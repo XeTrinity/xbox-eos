@@ -105,6 +105,25 @@ impl Pad {
         self.buttons = b;
     }
 
+    /// Move the control with this name, as [`NAMES`], `lt` and `rt` (0 to
+    /// 100) or the sticks' `lx`, `ly`, `rx` and `ry` (-100 to 100) have it.
+    /// Buttons are down unless it is 0. False if there is none.
+    pub fn hold(&mut self, name: &str, to: i32) -> bool {
+        let (buttons, mut triggers, mut sticks) = (self.buttons, self.triggers, self.sticks);
+        if let Some(n) = NAMES.iter().find(|n| n.0 == name) {
+            self.press(n.1, to != 0);
+        } else if let Some(t) = ["lt", "rt"].iter().position(|&n| n == name) {
+            triggers[t] = (to.clamp(0, 100) * 255 / 100) as u8;
+            self.set(buttons, triggers, sticks);
+        } else if let Some(s) = ["lx", "ly", "rx", "ry"].iter().position(|&n| n == name) {
+            sticks[s] = (to.clamp(-100, 100) * 32767 / 100) as i16;
+            self.set(buttons, triggers, sticks);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn set(&mut self, buttons: u16, triggers: [u8; 2], sticks: [i16; 4]) {
         self.changed |= (buttons, triggers, sticks) != (self.buttons, self.triggers, self.sticks);
         (self.buttons, self.triggers, self.sticks) = (buttons, triggers, sticks);
