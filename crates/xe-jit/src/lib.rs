@@ -124,7 +124,7 @@ pub struct Ran {
 
 /// Runs of a piece of code before it is compiled.
 const HOT: u8 = 100;
-const HEAT: usize = 1 << 16;
+const HEAT: usize = 1 << 20;
 const ARENA: usize = 512 << 20;
 /// Times an instruction is compiled as part of code that starts elsewhere.
 /// Less makes loops come apart, more fills the host's caches with copies.
@@ -196,7 +196,8 @@ pub struct Jit {
     /// Keys of the blocks in each page of code.
     pages: HashMap<u32, Vec<Key>>,
     /// How often code that is not compiled was wanted, by a hash of its key.
-    heat: Box<[AtomicU8]>,
+    heat: Arc<[AtomicU8]>,
+    kept: Arc<Kept>,
     pending: HashMap<Key, Pending>,
     last_id: u64,
     jobs: mpsc::Sender<Box<Job>>,
@@ -257,10 +258,16 @@ impl Jit {
         let (jobs, queue) = mpsc::channel::<Box<Job>>();
         let queue = Arc::new(Mutex::new(queue));
         let (finished, done) = mpsc::channel();
+        let heat: Arc<[AtomicU8]> = (0..HEAT).map(|_| AtomicU8::new(0)).collect();
         let mut compilers = Vec::new();
-        for _ in 0..threads {
+        for n in 0..threads {
             let (queue, finished, mut c) = (queue.clone(), finished.clone(), Compiler::new(isa.clone(), kept.clone()));
+            let first = (n == 0).then(|| heat.clone());
             let work = move || {
+                if let Some(heat) = first {
+                    c.kept.open(&c.isa);
+                    c.kept.warm(&heat);
+                }
                 loop {
                     let next = queue.lock().unwrap().recv();
                     let Ok(job) = next else { return };
@@ -281,7 +288,8 @@ impl Jit {
             blocks: HashMap::default(),
             homes: HashMap::default(),
             pages: HashMap::new(),
-            heat: (0..HEAT).map(|_| AtomicU8::new(0)).collect(),
+            heat,
+            kept,
             pending: HashMap::new(),
             last_id: 0,
             jobs,
@@ -298,7 +306,8 @@ impl Jit {
         self.blocks.clear();
         self.homes.clear();
         self.pages.clear();
-        self.heat.iter_mut().for_each(|h| *h.get_mut() = 0);
+        self.heat.iter().for_each(|h| h.store(0, Relaxed));
+        self.kept.warm(&self.heat);
         self.pending.clear();
     }
 
@@ -335,7 +344,7 @@ impl Jit {
             return Found::Code(Compiled(e.code));
         }
         // Counts that two host threads make at once may get lost.
-        let heat = &self.heat[hash(&key) & (HEAT - 1)];
+        let heat = &self.heat[hash(&key)];
         let n = heat.load(Relaxed) + 1;
         let hot = n >= HOT;
         heat.store(if hot { 0 } else { n }, Relaxed);
@@ -443,8 +452,9 @@ impl Drop for Jit {
     }
 }
 
+/// Where to count in [`Jit::heat`].
 fn hash(k: &Key) -> usize {
-    ((k.ea >> 2) ^ (k.ea >> 16)) as usize
+    ((k.ea >> 2) ^ (k.ea >> 16)) as usize & (HEAT - 1)
 }
 
 /// Keys are close together, and there are millions of lookups a second.
@@ -470,7 +480,7 @@ impl Hasher for KeyHasher {
     }
 }
 
-/// The cache, opened by the first compiler thread to need it.
+/// The cache, opened by a compiler thread.
 struct Kept {
     dir: Option<PathBuf>,
     cache: OnceLock<Option<Mutex<Cache>>>,
@@ -478,7 +488,7 @@ struct Kept {
 
 impl Kept {
     /// Without one things work as well, only slower.
-    fn cache(&self, isa: &OwnedTargetIsa) -> Option<&Mutex<Cache>> {
+    fn open(&self, isa: &OwnedTargetIsa) -> Option<&Mutex<Cache>> {
         let open = |dir: &PathBuf| {
             // Any change to the emulator may change what its code looks like.
             let mut id = Sha1::new();
@@ -488,6 +498,13 @@ impl Kept {
             Cache::open(dir, &id.finalize().into()).ok()?.map(Mutex::new)
         };
         self.cache.get_or_init(|| self.dir.as_ref().and_then(open)).as_ref()
+    }
+
+    /// What was hot before counts as hot from the start.
+    fn warm(&self, heat: &[AtomicU8]) {
+        if let Some(Some(c)) = self.cache.get() {
+            c.lock().unwrap().wanted().filter_map(|k| heat.get(k)).for_each(|h| h.store(HOT - 1, Relaxed));
+        }
     }
 }
 
@@ -551,7 +568,7 @@ impl Compiler {
             frontend: self.isa.frontend_config(),
         };
         let kept = self.kept.clone();
-        let cache = kept.cache(&self.isa);
+        let cache = kept.open(&self.isa);
         let name = cache.map(|_| name(&input));
         let old = cache.and_then(|c| Unlinked::load(&c.lock().unwrap().get(&name?)?));
         let found = old.is_some();
@@ -560,7 +577,7 @@ impl Compiler {
             let new = self.finish();
             if let (Some(c), Some(name)) = (cache, name) {
                 // It is no worse than not having it if the disk is full.
-                let _ = c.lock().unwrap().put(name, &new.save());
+                let _ = c.lock().unwrap().put(name, hash(&job.key), &new.save());
             }
             new
         });

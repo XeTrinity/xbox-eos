@@ -15,7 +15,7 @@ pub type Hash = [u8; 20];
 
 /// Beyond this nothing is added, and the next run starts over.
 const LIMIT: u64 = 1 << 30;
-const RECORD: usize = 20 + 20 + 8 + 4;
+const RECORD: usize = 20 + 20 + 8 + 4 + 4;
 
 /// Where a piece is, and what it has to hash to.
 #[derive(Clone, Copy)]
@@ -23,6 +23,8 @@ struct Record {
     check: Hash,
     at: u64,
     len: u32,
+    /// Where [`Jit`](crate::Jit) counts how often it is wanted.
+    heat: u32,
 }
 
 pub struct Cache {
@@ -53,7 +55,8 @@ impl Cache {
                 let record = Record {
                     check: r[20..40].try_into().unwrap(),
                     at: u64::from_le_bytes(r[40..48].try_into().unwrap()),
-                    len: u32::from_le_bytes(r[48..].try_into().unwrap()),
+                    len: u32::from_le_bytes(r[48..52].try_into().unwrap()),
+                    heat: u32::from_le_bytes(r[52..].try_into().unwrap()),
                 };
                 if record.at.checked_add(record.len as u64).is_some_and(|e| e <= end) {
                     known.insert(r[..20].try_into().unwrap(), record);
@@ -72,6 +75,11 @@ impl Cache {
         Ok(Some(Cache { code, index, end, known }))
     }
 
+    /// The place in [`Record::heat`] of everything there is.
+    pub fn wanted(&self) -> impl Iterator<Item = usize> {
+        self.known.values().map(|r| r.heat as usize)
+    }
+
     pub fn get(&mut self, key: &Hash) -> Option<Vec<u8>> {
         let r = *self.known.get(key)?;
         let mut data = vec![0; r.len as usize];
@@ -84,11 +92,11 @@ impl Cache {
         Some(data)
     }
 
-    pub fn put(&mut self, key: Hash, data: &[u8]) -> io::Result<()> {
+    pub fn put(&mut self, key: Hash, heat: usize, data: &[u8]) -> io::Result<()> {
         if self.end >= LIMIT || self.known.contains_key(&key) {
             return Ok(());
         }
-        let r = Record { check: Sha1::digest(data).into(), at: self.end, len: data.len() as u32 };
+        let r = Record { check: Sha1::digest(data).into(), at: self.end, len: data.len() as u32, heat: heat as u32 };
         self.code.seek(SeekFrom::Start(r.at))?;
         self.code.write_all(data)?;
         self.end += data.len() as u64;
@@ -96,7 +104,8 @@ impl Cache {
         record[..20].copy_from_slice(&key);
         record[20..40].copy_from_slice(&r.check);
         record[40..48].copy_from_slice(&r.at.to_le_bytes());
-        record[48..].copy_from_slice(&r.len.to_le_bytes());
+        record[52..].copy_from_slice(&r.heat.to_le_bytes());
+        record[48..52].copy_from_slice(&r.len.to_le_bytes());
         self.index.write_all(&record)?;
         self.known.insert(key, r);
         Ok(())
