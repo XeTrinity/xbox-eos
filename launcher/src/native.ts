@@ -27,3 +27,6 @@ export const openPage = (page: OldPage) => invoke<void>("open_page", { page });
 /** Tells when the console goes on or off, and its last words if it broke down. */
 export const onConsole = (then: (lastWords: string | null) => void) =>
   listen<string | null>("console", (e) => then(e.payload));
+
+/** Tells when a page in a separate window was closed. */
+export const onPageClosed = (then: () => void) => listen("page-closed", then);

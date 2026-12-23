@@ -62,7 +62,8 @@ plugged in. On the keyboard:
 | D-pad | Arrow keys | | Triggers | E, U |
 
 The settings page has a controller that shows what you press, and changes any of
-these before you start the console.
+these before you start the console. It also has the accent colour of
+the launcher and the console's window.
 
 Move the mouse, or press Esc, for the bar at the top of the console's window. It
 pauses, restarts, saves and loads, changes the disc, sets the volume and turns the

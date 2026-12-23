@@ -36,6 +36,7 @@ export function App() {
     void look();
     // The other windows change what is shown here.
     window.addEventListener("focus", look);
+    const closed = native.onPageClosed(look);
     const off = native.onConsole((lastWords) => {
       void look();
       if (lastWords !== null) {
@@ -45,6 +46,7 @@ export function App() {
     return () => {
       window.removeEventListener("focus", look);
       void off.then((stop) => stop());
+      void closed.then((stop) => stop());
     };
   }, [look]);
 

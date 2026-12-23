@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::BootConfig;
 use xe_boot::games::Kind;
@@ -90,10 +90,16 @@ fn reveal(path: PathBuf) {
     shelf::reveal(&path);
 }
 
-/// Open a page that is not here yet in the program that has it.
+/// Open a page that is not here yet in the program that has it. It may change
+/// what the library shows, so the page is told when it closes.
 #[tauri::command]
-fn open_page(home: State<'_, Home>, page: String) -> Result<(), String> {
-    console::command(&home.0)?.args(["--page", &page]).spawn().map(drop).map_err(|e| e.to_string())
+fn open_page(app: AppHandle, home: State<'_, Home>, page: String) -> Result<(), String> {
+    let mut child = console::command(&home.0)?.args(["--page", &page]).spawn().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = app.emit("page-closed", ());
+    });
+    Ok(())
 }
 
 fn main() {
