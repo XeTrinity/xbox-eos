@@ -7,6 +7,7 @@ use crate::Halt;
 
 mod d3d;
 mod fpu;
+mod round;
 mod vmx;
 
 

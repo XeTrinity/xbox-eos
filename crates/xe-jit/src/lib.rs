@@ -40,7 +40,9 @@ impl Mode {
         let bit = |b: u64, n: u8| ((m & b != 0) as u8) << n;
         // Vector code is compiled for non-Java mode only.
         let vmx = (m & msr::VMX != 0 && t.vscr & 0x1_0000 != 0) as u8;
-        Mode(bit(msr::DR, 0) | bit(msr::HV, 1) | bit(msr::SF, 2) | bit(msr::PR, 3) | bit(msr::IR, 4) | bit(msr::FP, 5) | vmx << 6)
+        // Floating-point code only for round-to-nearest.
+        let fp = (m & msr::FP != 0 && t.fpscr & 3 == 0) as u8;
+        Mode(bit(msr::DR, 0) | bit(msr::HV, 1) | bit(msr::SF, 2) | bit(msr::PR, 3) | bit(msr::IR, 4) | fp << 5 | vmx << 6)
     }
     fn sf(self) -> bool {
         self.0 & 4 != 0
