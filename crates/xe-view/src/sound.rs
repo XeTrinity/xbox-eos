@@ -1,12 +1,11 @@
-//! Plays the console's sound. The machine makes it at its own pace, the
-//! sound card takes it at a fixed one, and [`Queue`] sits between them:
-//! - Too much: the emulator waits ([`Queue::full`]), so the console never
-//!   runs ahead of its sound, silence included.
-//! - Too little: the sound fades out and waits until a cushion has built up
-//!   again. The cushion grows with every such gap and shrinks when there are
-//!   none. Waiting is free while the console is silent, so a short sound is
-//!   collected and then played whole, late rather than in pieces. Nothing
-//!   is stretched: sound longer than the cushion has gaps on a slow machine.
+//! Plays the console's sound. The console keeps to the clock and the sound
+//! card to its own, and [`Queue`] sits between them. It holds a cushion, which
+//! is also how late the sound is, so it stays small:
+//! - It plays a little faster or slower to keep the cushion as it should be.
+//!   That also hides a console that is slightly too slow.
+//! - When the sound runs out, it fades and waits for a new cushion, a larger
+//!   one up to a limit. A console that is much too slow has gaps, but its
+//!   sound never falls further behind the picture.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -16,20 +15,23 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat};
 
 const RATE: usize = xe_machine::audio::SAMPLE_RATE as usize;
-const CUSHION: std::ops::RangeInclusive<usize> = RATE / 16..=RATE;
-/// How far past the cushion the emulator may get.
-const AHEAD: usize = RATE / 25;
-/// Silence that marks the end of a sound.
-const PAUSE: usize = RATE / 50;
+const CUSHION: std::ops::RangeInclusive<usize> = RATE / 25..=RATE / 10;
+/// More than this is skipped.
+const MOST: usize = RATE / 5;
+/// How much faster or slower it may play.
+const BEND: f32 = 0.05;
 const FADE: f32 = 1.0 / 240.0;
 /// Sound without a gap after which the cushion halves.
 const SMOOTH: usize = 10 * RATE;
 
 pub struct Queue {
     frames: VecDeque<[i16; 2]>,
-    /// Silent frames at the end of `frames`.
-    quiet: usize,
     cushion: usize,
+    /// How many frames there are, evened out.
+    level: f32,
+    /// Between which two frames it is, and how far.
+    between: [[f32; 2]; 2],
+    at: f32,
     playing: bool,
     smooth: usize,
     last: [f32; 2],
@@ -38,14 +40,17 @@ pub struct Queue {
     volume: f32,
     /// When the sound card last asked for more.
     asked: Option<Instant>,
+    pub gaps: u32,
 }
 
 impl Queue {
     fn new(volume: f32) -> Self {
         Queue {
             frames: VecDeque::new(),
-            quiet: 0,
             cushion: *CUSHION.start(),
+            level: 0.0,
+            between: [[0.0; 2]; 2],
+            at: 0.0,
             playing: false,
             smooth: 0,
             last: [0.0; 2],
@@ -53,6 +58,7 @@ impl Queue {
             gain: volume,
             volume,
             asked: None,
+            gaps: 0,
         }
     }
 
@@ -70,53 +76,63 @@ impl Queue {
     }
 
     fn add(&mut self, frames: &[[i16; 2]]) {
-        for &f in frames {
-            self.quiet = if f == [0; 2] { self.quiet + 1 } else { 0 };
-        }
         self.frames.extend(frames);
+        if self.frames.len() > MOST {
+            self.frames.drain(..self.frames.len() - self.cushion);
+            self.level = self.cushion as f32;
+            self.fade = 0.0;
+        }
     }
 
-    /// Whether the emulator should wait for the sound card. None if none is
-    /// taking the sound.
-    pub fn full(&self) -> Option<bool> {
-        self.heard().then(|| self.frames.len() > self.cushion + AHEAD)
+    /// How far behind the console the sound is, in milliseconds.
+    pub fn delay(&self) -> f32 {
+        self.frames.len() as f32 * 1e3 / RATE as f32
     }
 
     /// Forget what is queued: the machine is not the one that made it.
     pub fn clear(&mut self) {
         self.frames.clear();
-        self.quiet = 0;
         self.playing = false;
+    }
+
+    /// The next sample for a card that takes `step` frames a sample.
+    fn pull(&mut self, step: f32) -> [f32; 2] {
+        let [from, to] = self.between;
+        let v = [0, 1].map(|c| from[c] + (to[c] - from[c]) * self.at);
+        self.level += (self.frames.len() as f32 - self.level) * (4.0 / RATE as f32);
+        // Changes smaller than what the card takes at once mean nothing.
+        let off = self.level / self.cushion as f32 - 1.0;
+        let off = off - off.clamp(-0.3, 0.3);
+        self.at += step * (1.0 + (off * 0.1).clamp(-BEND, BEND));
+        while self.at >= 1.0 {
+            self.at -= 1.0;
+            self.between = [self.between[1], self.next()];
+        }
+        v
     }
 
     fn next(&mut self) -> [f32; 2] {
         self.gain += (self.volume - self.gain) * FADE;
-        let front = self.frames.front().copied();
-        let enough = self.frames.len() >= self.cushion || self.quiet >= PAUSE.min(self.frames.len()).max(1);
-        if !self.playing {
-            self.playing = enough;
-        } else if front == Some([0; 2]) && !enough {
-            // Between sounds, waiting for the cushion is not heard.
-            self.playing = false;
-        } else if front.is_none() {
-            self.playing = false;
-            if self.last != [0.0; 2] {
-                self.cushion = (2 * self.cushion).min(*CUSHION.end());
-                self.smooth = 0;
-            }
+        if !self.playing && self.frames.len() >= self.cushion {
+            self.playing = true;
+            self.level = self.frames.len() as f32;
         }
         if self.playing
             && let Some(f) = self.frames.pop_front()
         {
-            self.quiet = self.quiet.min(self.frames.len());
             self.last = f.map(|s| s as f32 / 32768.0);
             self.fade = (self.fade + FADE).min(1.0);
-            self.smooth += (f != [0; 2]) as usize;
+            self.smooth += 1;
             if self.smooth == SMOOTH {
                 self.cushion = (self.cushion / 2).max(*CUSHION.start());
                 self.smooth = 0;
             }
         } else {
+            if std::mem::take(&mut self.playing) && self.last != [0.0; 2] {
+                self.gaps += 1;
+                self.cushion = (2 * self.cushion).min(*CUSHION.end());
+                self.smooth = 0;
+            }
             self.fade = (self.fade - FADE).max(0.0);
             if self.fade == 0.0 {
                 self.last = [0.0; 2];
@@ -194,17 +210,11 @@ fn play(queue: Arc<Mutex<Queue>>, lost: Arc<Mutex<Option<String>>>) -> Result<cp
     let config = config.config();
     let channels = config.channels as usize;
     let step = RATE as f32 / config.sample_rate as f32;
-    let (mut from, mut to, mut at) = ([0.0f32; 2], [0.0f32; 2], 0.0f32);
     let fill = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
         let mut q = queue.lock().unwrap();
         q.asked = Some(Instant::now());
         for out in out.chunks_exact_mut(channels) {
-            let v = [0, 1].map(|c| from[c] + (to[c] - from[c]) * at);
-            at += step;
-            while at >= 1.0 {
-                at -= 1.0;
-                (from, to) = (to, q.next());
-            }
+            let v = q.pull(step);
             out.fill(0.0);
             match out {
                 [one] => *one = (v[0] + v[1]) / 2.0,
@@ -236,7 +246,7 @@ mod tests {
         let mut out = Vec::new();
         for part in sound.chunks(made) {
             q.add(part);
-            out.extend((0..100).map(|_| q.next()[0]));
+            out.extend((0..100).map(|_| q.pull(1.0)[0]));
         }
         out
     }
@@ -246,29 +256,40 @@ mod tests {
         out.split(|&s| s == 0.0).map(<[f32]>::len).filter(|&n| n > 0).collect()
     }
 
-    fn sounds(length: usize, count: usize) -> Vec<[i16; 2]> {
-        let one = [vec![[8000; 2]; length], vec![[0; 2]; RATE]].concat();
-        [vec![[0; 2]; RATE], one.repeat(count)].concat()
-    }
-
     #[test]
     fn at_full_speed_everything_is_played_in_one_piece() {
-        let out = run(&mut queue(), &sounds(RATE / 2, 3), 100);
-        assert_eq!(stretches(&out), [RATE / 2; 3]);
+        let mut q = queue();
+        let out = run(&mut q, &vec![[8000; 2]; 20 * RATE], 100);
+        assert_eq!((stretches(&out).len(), q.gaps), (1, 0));
     }
 
     #[test]
-    fn at_half_speed_a_sound_shorter_than_the_cushion_is_still_whole() {
-        let out = run(&mut queue(), &sounds(RATE / 20, 3), 50);
-        assert_eq!(stretches(&out), [RATE / 20; 3]);
+    fn a_console_that_is_a_little_slow_is_still_whole() {
+        let mut q = queue();
+        run(&mut q, &vec![[8000; 2]; 20 * RATE], 97);
+        assert_eq!(q.gaps, 0);
     }
 
     #[test]
-    fn gaps_make_the_cushion_grow_until_a_sound_fits() {
-        let out = run(&mut queue(), &sounds(RATE / 4, 6), 50);
-        let s = stretches(&out);
-        assert!(s.len() > 6, "{s:?}");
-        assert_eq!(s[s.len() - 3..], [RATE / 4; 3], "{s:?}");
+    fn sound_is_never_late_by_more_than_the_largest_cushion() {
+        for made in [50, 90, 100, 110] {
+            let mut q = queue();
+            for part in vec![[8000; 2]; 20 * RATE].chunks(made) {
+                q.add(part);
+                (0..100).for_each(|_| drop(q.pull(1.0)));
+                assert!(q.frames.len() <= MOST, "{made}: {}", q.frames.len());
+            }
+            let late = q.frames.len();
+            assert!(made == 110 || late <= 3 * *CUSHION.end() / 2, "{made}: {late}");
+        }
+    }
+
+    #[test]
+    fn a_sound_card_that_starts_late_does_not_stay_late() {
+        let mut q = queue();
+        q.add(&vec![[8000; 2]; MOST]);
+        run(&mut q, &vec![[8000; 2]; 20 * RATE], 100);
+        assert!(q.frames.len() < 2 * *CUSHION.start(), "{}", q.frames.len());
     }
 
     #[test]
@@ -285,17 +306,5 @@ mod tests {
         q.cushion = *CUSHION.end();
         run(&mut q, &vec![[1000; 2]; 60 * RATE], 100);
         assert_eq!(q.cushion, *CUSHION.start());
-    }
-
-    #[test]
-    fn the_emulator_waits_only_while_someone_listens() {
-        let mut q = queue();
-        q.asked = Some(Instant::now());
-        q.push(&vec![[0; 2]; RATE]);
-        assert_eq!(q.full(), Some(true), "silence counts too");
-        q.asked = None;
-        assert_eq!(q.full(), None);
-        q.push(&[[1; 2]]);
-        assert!(q.frames.is_empty());
     }
 }

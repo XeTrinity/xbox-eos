@@ -2,7 +2,8 @@
 //! and the fixed-function state.
 
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use wgpu::*;
 
@@ -66,6 +67,38 @@ pub struct Pipeline {
     pub pipeline: RenderPipeline,
     /// The layout of the textures and samplers.
     pub textures: BindGroupLayout,
+}
+
+type Job = (Key, (Arc<Code>, u64), (Arc<Code>, u64), Sender<Pipeline>);
+
+/// Threads that build pipelines. The first use of one can take the graphics
+/// driver a tenth of a second, and a new scene wants dozens at once.
+pub struct Builders(Sender<Job>);
+
+impl Builders {
+    pub fn new(d: &Device) -> Builders {
+        let (jobs, queue) = channel::<Job>();
+        let queue = Arc::new(Mutex::new(queue));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 8);
+        for _ in 0..threads {
+            let (queue, d, common) = (queue.clone(), d.clone(), common_layout(d));
+            let work = move || {
+                loop {
+                    let next = queue.lock().unwrap().recv();
+                    let Ok((key, vs, ps, done)) = next else { return };
+                    let _ = done.send(build(&d, &common, &key, vs, ps));
+                }
+            };
+            std::thread::Builder::new().name("shaders".into()).spawn(work).expect("a thread to build shaders on");
+        }
+        Builders(jobs)
+    }
+
+    pub fn start(&self, key: Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Receiver<Pipeline> {
+        let (done, pipeline) = channel();
+        self.0.send((key, vs, ps, done)).expect("the shader threads have stopped");
+        pipeline
+    }
 }
 
 /// What guest shaders reach through group 0: memory, the uniforms and the
@@ -203,7 +236,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     s + if some { "return o;\n}\n" } else { "}\n" }
 }
 
-pub fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
+fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
     let module = module(d, &text(key, &vs.0, &ps.0, vs.1, ps.1));
     let mut entries = Vec::new();
     for (visibility, code, volumes) in [(ShaderStages::VERTEX, &vs.0, key.volumes[0]), (ShaderStages::FRAGMENT, &ps.0, key.volumes[1])] {

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use rustc_hash::FxHashMap;
@@ -17,7 +17,6 @@ use super::target::{self, Targets};
 use super::texture::Textures;
 use super::{Card, MEMORY};
 use crate::edram::TILES;
-use crate::shader::wgsl::Code;
 
 const EDRAM: u64 = TILES as u64 * 80 * 16 * 4;
 /// Most uniform data a shader sees at once.
@@ -43,8 +42,8 @@ pub struct Batch {
 pub enum Work {
     /// Memory has new content there.
     Write { at: usize, data: Range<usize> },
-    /// The next pipeline, with the code and exports of its shaders.
-    Pipeline(Box<(pipeline::Key, (Arc<Code>, u64), (Arc<Code>, u64))>),
+    /// The next pipeline, once it is built.
+    Pipeline(Receiver<Pipeline>),
     Draw(Box<Draw>),
     /// Copy from a surface to memory.
     Resolve { from: target::Key, rows: (u32, u32), to: Range<usize>, words: Range<usize>, groups: (u32, u32) },
@@ -365,8 +364,7 @@ pub(crate) struct Back {
     core: Core,
     targets: Targets,
     textures: Textures,
-    pipelines: Vec<Pipeline>,
-    common: BindGroupLayout,
+    pipelines: Vec<Result<Pipeline, Receiver<Pipeline>>>,
     bind: BindGroup,
     /// Textures and samplers, by pipeline and their numbers.
     groups: FxHashMap<Vec<u64>, BindGroup>,
@@ -416,7 +414,6 @@ impl Back {
             groups: HashMap::default(),
             wanted: Vec::new(),
             scanout: None,
-            common,
             bind,
             blank,
             core,
@@ -456,10 +453,7 @@ impl Back {
         let f = &mut self.core;
         match w {
             Work::Write { at, data } => f.write(at, &b.bytes[data]),
-            Work::Pipeline(p) => {
-                let (key, vs, ps) = *p;
-                self.pipelines.push(pipeline::build(&f.card.device, &self.common, &key, vs, ps));
-            }
+            Work::Pipeline(p) => self.pipelines.push(Err(p)),
             Work::Draw(d) => self.draw(&d, b),
             Work::Resolve { from, rows, to, words, groups } => {
                 f.room(0);
@@ -550,7 +544,14 @@ impl Back {
         }
         attachments.1 = d.depth.map(|key| self.targets.acquire(f, key, rows));
 
-        let pipe = &self.pipelines[d.pipeline];
+        let pipe = &mut self.pipelines[d.pipeline];
+        if let Err(coming) = pipe {
+            let t = std::time::Instant::now();
+            *pipe = Ok(coming.recv().expect("the shader threads have stopped"));
+            f.card.timings.pipelines.fetch_add(1, Relaxed);
+            f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
+        let Ok(pipe) = pipe else { unreachable!() };
         if std::mem::take(&mut self.textures.dropped) || self.groups.len() > 4096 {
             self.groups.clear();
         }

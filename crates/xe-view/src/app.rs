@@ -179,7 +179,7 @@ impl App {
     fn start(&mut self, resume: Option<PathBuf>) {
         let card = self.card.clone().filter(|_| !self.settings.software);
         self.told.clear();
-        self.console.start(Launch { boot: self.boot(), resume, paused: self.options.paused, parallel: self.settings.parallel, card });
+        self.console.start(Launch { boot: self.boot(), resume, paused: self.options.paused, parallel: self.settings.parallel, card, script: self.options.script.clone() });
         self.watch();
     }
 
@@ -296,6 +296,11 @@ impl App {
         }
     }
 
+    /// Whether the app closes by itself.
+    fn unattended(&self) -> bool {
+        self.options.snap.is_some() || self.options.bench.is_some()
+    }
+
     fn take_cover(&mut self, ctx: &egui::Context) {
         let Some(e) = self.disc_path().and_then(|p| self.library.entry(p)).cloned() else {
             return self.say("There is no game in the drive.", false);
@@ -343,6 +348,9 @@ impl App {
         }
         for a in acts {
             self.act(ctx, frame, a);
+        }
+        if on && pressed(Key::F3) {
+            self.options.stats = self.options.stats.next();
         }
     }
 
@@ -419,6 +427,9 @@ impl App {
             return;
         }
         self.console.shown_at = self.console.paint(ui, rect, dim);
+        if let Some(m) = self.console.meter() {
+            crate::perf::draw(ui.painter(), rect, self.options.stats, &m);
+        }
         if self.console.shown_at.is_none() {
             self.sunrise(ui, rect);
         } else if paused {
@@ -620,7 +631,10 @@ impl eframe::App for App {
         self.screenshot(&ctx);
         self.console.update(&ctx, frame, &self.sound.queue);
         self.sound.update();
-        if ctx.input(|i| i.viewport().close_requested()) && self.console.running() && !self.closing && self.options.snap.is_none() {
+        if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
+            b.update(&ctx, self.t0, &mut m);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.console.running() && !self.closing && !self.unattended() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.question = Some(Question::Close);
         }

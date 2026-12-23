@@ -250,6 +250,9 @@ pub struct Gpu {
     pub display_irq: bool,
     pub display: Display,
     pub swaps: u64,
+    /// When each new picture came, and the console's time then, if anyone
+    /// wants to know.
+    pub flips: Option<Vec<(std::time::Instant, u64)>>,
     /// Tile predication: packets with the predicate bit run only while
     /// these share a bit.
     bin_mask: u64,
@@ -288,6 +291,7 @@ impl Default for Gpu {
             display_irq: false,
             display: Display::default(),
             swaps: 0,
+            flips: None,
             bin_mask: !0,
             bin_select: !0,
             ana: BTreeMap::new(),
@@ -526,6 +530,10 @@ impl Gpu {
         }
         if r == reg::D1GRPH_PRIMARY_SURFACE_ADDRESS {
             self.swaps += 1;
+            let now = self.display.now();
+            if let Some(f) = &mut self.flips {
+                f.push((std::time::Instant::now(), now));
+            }
             if let Some(t) = &mut self.renderer.trace {
                 t.swap();
             }
@@ -975,7 +983,7 @@ xe_state::state!(Frame { base, size, pos, ring });
 xe_state::state!(Gpu {
     regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
     cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
-} skip { last_draws, blind, capture, capture_images, defer, kicked, behind, beside, announced });
+} skip { last_draws, blind, capture, capture_images, defer, kicked, behind, beside, announced, flips });
 
 #[cfg(test)]
 mod tests {

@@ -9,7 +9,9 @@ mod console;
 mod input;
 mod job;
 mod library;
+mod bench;
 mod machine;
+mod perf;
 mod settings;
 mod setup;
 mod sound;
@@ -39,6 +41,11 @@ Without options it opens on your library. These start the console at once:
   --renderer software  without the graphics card (or: gpu)
   --mute               without sound
   --dev                in the developer view
+  --stats small|full   with frame times over the picture, as F3 shows them
+  --pad AT:NAME=TO,... and move controls at these seconds of the console's time
+  --bench SECONDS [--warm SECONDS] [--out FILE]
+                       and measure frame times after a while, leave a report at
+                       FILE and every frame in FILE.csv, and exit
 
   --look PATH          (again and again) give the console page these files
   --user DIR           keep settings and console files there
@@ -66,6 +73,9 @@ pub struct Options {
     pub one_thread: bool,
     pub strict: bool,
     pub developer: bool,
+    pub stats: perf::Panel,
+    pub script: Vec<(f64, String, i32)>,
+    pub bench: Option<bench::Bench>,
     /// Files to look at on the console page.
     pub look: Vec<PathBuf>,
     pub page: Option<app::Page>,
@@ -77,6 +87,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options { home: settings::home(), ..Default::default() };
     let mut args = args.peekable();
     let mut after = 20.0;
+    let (mut length, mut warm, mut out) = (None, 0.0, String::from("user/out/bench.txt"));
+    let seconds = |s: String| s.parse::<f32>().map_err(|_| format!("{s} is not a number of seconds"));
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
         let mut starts = true;
@@ -96,6 +108,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--strict" => o.strict = true,
             "--mute" => o.mute = true,
             "--dev" => o.developer = true,
+            "--stats" => o.stats = if value()? == "small" { perf::Panel::Small } else { perf::Panel::Full },
+            "--bench" => length = Some(seconds(value()?)?),
+            "--warm" => warm = seconds(value()?)?,
+            "--out" => out = value()?,
+            "--pad" => {
+                let event = |e: &str| {
+                    let (at, what) = e.split_once(':')?;
+                    let (name, to) = what.split_once('=').unwrap_or((what, "1"));
+                    Some((at.parse().ok()?, name.to_string(), to.parse().ok()?))
+                };
+                o.script = value()?.split(',').map(event).collect::<Option<_>>().ok_or("--pad needs SECONDS:NAME=TO,...")?;
+            }
             "--renderer" => match value()?.as_str() {
                 "gpu" => {}
                 "software" => o.software = true,
@@ -107,7 +131,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
                     "--look" => o.look.push(value()?.into()),
                     "--user" => o.home = value()?.into(),
                     "--snap" => o.snap = Some((value()?, 0.0)),
-                    "--after" => after = value()?.parse().map_err(|_| "--after needs a number of seconds")?,
+                    "--after" => after = seconds(value()?)?,
                     "--page" => {
                         o.page = Some(match value()?.as_str() {
                             "library" => app::Page::Library,
@@ -126,6 +150,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         }
         o.start |= starts;
     }
+    o.bench = length.map(|l| bench::Bench::new(l, warm, out));
     if let Some(s) = &mut o.snap {
         s.1 = after;
     }

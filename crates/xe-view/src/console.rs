@@ -3,13 +3,14 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use eframe::egui::{self, Rect, Ui, pos2, vec2};
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
 
+use crate::perf::Meter;
 use crate::sound::Queue;
 use crate::worker::{self, Cmd, RunState, Snapshot, Worker};
 
@@ -20,6 +21,7 @@ pub struct Launch {
     pub paused: bool,
     pub parallel: bool,
     pub card: Option<Card>,
+    pub script: Vec<(f64, String, i32)>,
 }
 
 #[derive(Default)]
@@ -106,7 +108,7 @@ impl Console {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
         } else if let Some(l) = self.waiting.take() {
             let again = ctx.clone();
-            let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel };
+            let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel, script: l.script };
             sound.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.worker = Some(worker::spawn(cfg, l.resume, !l.paused, sound.clone(), move || again.request_repaint()));
         }
@@ -148,6 +150,13 @@ impl Console {
             }
         };
         self.texture = Some((id, screen));
+        if let Some(mut m) = self.meter() {
+            m.show();
+        }
+    }
+
+    pub fn meter(&self) -> Option<MutexGuard<'_, Meter>> {
+        self.worker.as_ref().map(|w| w.meter.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub fn has_picture(&self) -> bool {

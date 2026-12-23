@@ -25,13 +25,16 @@ mod texture;
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, channel, sync_channel};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use rustc_hash::FxHashMap;
 use wgpu::*;
 
-pub use device::{Card, descriptor, rank, suits};
+pub use device::{Card, Timings, descriptor, rank, suits};
 pub use pages::{Claims, Held, Pages, Slots};
 
 use back::{Back, Batch, Count, Slot, What, Work};
@@ -42,7 +45,7 @@ use crate::format::{Endian, target as rt};
 use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
-use pipeline::{Pixels, Shape};
+use pipeline::{Builders, Pixels, Shape};
 
 pub const MEMORY: u64 = 512 << 20;
 /// Bytes of a report of samples counted.
@@ -92,6 +95,7 @@ pub struct Host {
     /// Vertex and pixel shaders by their words.
     known: [FxHashMap<Vec<u32>, usize>; 2],
     pipelines: FxHashMap<pipeline::Key, usize>,
+    builders: Builders,
     /// Whether the card counts samples.
     counting: bool,
     /// Counts on their way to places in memory, oldest first.
@@ -106,6 +110,21 @@ pub struct Host {
     pub notes: Vec<String>,
 }
 
+/// Adds the time until it is dropped.
+struct Stopwatch(Arc<Timings>, fn(&Timings) -> &AtomicU64, Instant);
+
+impl Stopwatch {
+    fn new(t: &Arc<Timings>, field: fn(&Timings) -> &AtomicU64) -> Stopwatch {
+        Stopwatch(t.clone(), field, Instant::now())
+    }
+}
+
+impl Drop for Stopwatch {
+    fn drop(&mut self) {
+        (self.1)(&self.0).fetch_add(self.2.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
 /// Why the host cannot do a draw.
 pub struct Unable;
 
@@ -116,6 +135,7 @@ impl Host {
         let back = Back::new(card.clone());
         let thread = std::thread::Builder::new().name("drawing".into()).spawn(move || back.run(theirs, done)).expect("a thread to draw on");
         Host {
+            builders: Builders::new(&card.device),
             card,
             pages: Pages::new(MEMORY as usize),
             sources: Default::default(),
@@ -159,7 +179,10 @@ impl Host {
     fn send(&mut self) {
         let next = self.spare.try_recv().unwrap_or_default();
         let batch = std::mem::replace(&mut self.batch, next);
-        self.batches.as_ref().unwrap().send(batch).expect("the drawing thread has stopped");
+        if let Err(TrySendError::Full(batch)) = self.batches.as_ref().unwrap().try_send(batch) {
+            let _blocked = Stopwatch::new(&self.card.timings, |t| &t.blocked_nanos);
+            self.batches.as_ref().unwrap().send(batch).expect("the drawing thread has stopped");
+        }
     }
 
     fn push(&mut self, w: Work) {
@@ -174,6 +197,7 @@ impl Host {
         let (reply, answer) = channel();
         self.batch.work.push(work(reply));
         self.send();
+        let _blocked = Stopwatch::new(&self.card.timings, |t| &t.blocked_nanos);
         answer.recv().expect("the drawing thread has stopped")
     }
 
@@ -299,6 +323,7 @@ impl Host {
         self.reports = later;
         self.submit();
         for (at, count) in now {
+            let _blocked = Stopwatch::new(&self.card.timings, |t| &t.blocked_nanos);
             let c = count.recv().expect("the drawing thread has stopped");
             let _ = self.card.device.poll(PollType::Wait { submission_index: Some(c.submission), timeout: None });
             c.mapped.recv().expect("reading a count back from the graphics card");
@@ -429,7 +454,7 @@ impl Host {
         let next = self.pipelines.len();
         let pipeline = *self.pipelines.entry(key).or_insert(next);
         if pipeline == next {
-            self.batch.work.push(Work::Pipeline(Box::new((key, (vs.clone(), exports[0]), (ps.clone(), exports[1])))));
+            self.batch.work.push(Work::Pipeline(self.builders.start(key, (vs.clone(), exports[0]), (ps.clone(), exports[1]))));
         }
 
         let b = &mut self.batch;
