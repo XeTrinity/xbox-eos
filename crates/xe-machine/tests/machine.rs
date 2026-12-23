@@ -121,3 +121,21 @@ fn a_restored_machine_runs_on_identically() {
     assert_eq!(seen(&a), seen(&b));
     assert!(seen(&a).4 > Some(1900));
 }
+
+#[test]
+fn code_rewritten_by_another_thread_replaces_what_was_recompiled() {
+    const FUNCTION: u64 = 0x3000;
+    let mut m = machine(&[bl((FUNCTION - CODE) as i32), b(-4)]);
+    m.trace_len = 0;
+    for (i, w) in [li(3, 1), blr()].iter().enumerate() {
+        m.soc.write(FUNCTION + 4 * i as u64, &w.to_be_bytes()).unwrap();
+    }
+    while m.jit.as_ref().is_none_or(|j| j.stats.compiled < 2) {
+        assert!(matches!(m.run(10_000, &[]), Stop::Limit));
+    }
+    m.run(10_000, &[]);
+    assert_eq!(m.cpus[0].gpr[3], 1);
+    m.soc.write(FUNCTION, &li(3, 2).to_be_bytes()).unwrap();
+    m.run(1000, &[]);
+    assert_eq!(m.cpus[0].gpr[3], 2);
+}
