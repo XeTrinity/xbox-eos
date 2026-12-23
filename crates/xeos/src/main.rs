@@ -578,6 +578,7 @@ fn boot(o: &Opts) -> Result<(), String> {
     if let (Some(p), Some(frames)) = (o.get("wav"), &m.soc.audio.out) {
         std::fs::write(p, wav(frames)).map_err(|e| format!("{p}: {e}"))?;
         println!("wrote {:.2} s of sound to {p}", frames.len() as f64 / xe_machine::audio::SAMPLE_RATE as f64);
+        println!("decoded {} XMA frames, {} of them damaged", m.soc.xma.frames, m.soc.xma.damaged);
     }
     if let Some(p) = o.get("save") {
         m.save_file(p.as_ref()).map_err(|e| format!("{p}: {e}"))?;

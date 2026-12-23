@@ -67,7 +67,7 @@ macro_rules! ints {
         }
     )*};
 }
-ints!(u16 u32 u64 u128 i16 i32 i64);
+ints!(u16 u32 u64 u128 i16 i32 i64 f32);
 
 const PAGE: usize = 4096;
 

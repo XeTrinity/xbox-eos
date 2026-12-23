@@ -4618,6 +4618,7 @@ dependencies = [
  "xe-gpu",
  "xe-jit",
  "xe-state",
+ "xe-xma",
 ]
 
 [[package]]
@@ -4642,6 +4643,13 @@ dependencies = [
  "xe-boot",
  "xe-cpu",
  "xe-machine",
+]
+
+[[package]]
+name = "xe-xma"
+version = "0.1.0"
+dependencies = [
+ "xe-state",
 ]
 
 [[package]]

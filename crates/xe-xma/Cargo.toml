@@ -1,0 +1,12 @@
+[package]
+name = "xe-xma"
+description = "XMA audio frames: decoder, and an encoder for making test streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+encode = []
+
+[dependencies]
+xe-state = { path = "../xe-state" }

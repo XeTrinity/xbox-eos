@@ -144,6 +144,7 @@ pub struct Soc {
     pub usb: crate::usb::Usb,
     pub enet: crate::enet::Enet,
     pub audio: crate::audio::Audio,
+    pub xma: crate::xma::Xma,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
     pub code: crate::code::CodeMap,
@@ -186,6 +187,7 @@ impl Soc {
             usb: Default::default(),
             enet: Default::default(),
             audio: Default::default(),
+            xma: Default::default(),
             nand_spare: Vec::new(),
             code: Default::default(),
         };
@@ -404,6 +406,19 @@ impl Soc {
                 v
             } else {
                 let v = self.usb.read(addr);
+                buf.copy_from_slice(&v.to_le_bytes());
+                v
+            };
+            self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            return Ok(());
+        }
+        if crate::xma::Xma::handles(addr) && size == 4 {
+            let value = if write {
+                let v = u32::from_le_bytes(data.try_into().unwrap());
+                self.xma.write(addr, v, &mut self.ram);
+                v
+            } else {
+                let v = self.xma.read(addr);
                 buf.copy_from_slice(&v.to_le_bytes());
                 v
             };
@@ -717,5 +732,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, nand_spare, code,
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, xma, nand_spare, code,
 } skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

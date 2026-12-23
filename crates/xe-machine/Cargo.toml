@@ -11,4 +11,8 @@ xe-state = { path = "../xe-state" }
 xe-cpu = { path = "../xe-cpu" }
 xe-jit = { path = "../xe-jit" }
 xe-gpu = { path = "../xe-gpu" }
+xe-xma = { path = "../xe-xma" }
 des = "0.9"
+
+[dev-dependencies]
+xe-xma = { path = "../xe-xma", features = ["encode"] }
