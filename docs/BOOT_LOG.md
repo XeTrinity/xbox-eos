@@ -226,8 +226,8 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   drive has to show the game partition. Then the kernel reads 16 blocks from the
   place at 0x100 in the sector, and the hypervisor compares their hash with the one at
   0x108. **Stand-in:** the emulated drive takes the answers from the table
-  itself, see `game_disc.rs`. **Not seen yet:** everything after the signature,
-  for want of the next item.
+  itself, see `game_disc.rs`. An answer that is an angle has its lowest byte
+  first.
 - **Keys to games.** The hypervisor reads a 64-bit register of the CPU's security
   engine (0x200_0002_50B8, at 0x2DC0) into address 0x18 and makes the keys to
   programs and question tables from it with HMAC-SHA1 (0x3F88), also described

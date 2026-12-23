@@ -1,7 +1,7 @@
 //! The DVD drive: a packet (ATAPI) device.
 
 use crate::ata::{MICROSECOND, Reply, Task, Unit};
-use crate::disc::{BLOCK, Disc};
+use crate::disc::{BLOCK, Disc, STRUCTURE_HEADER};
 use crate::dvd_auth;
 use crate::game_disc;
 use xe_state::State;
@@ -255,8 +255,9 @@ impl Dvd {
                 Ok(cut(game.sealed(&session.ok_or(BAD_FIELD)?), long(8)))
             }
             0xAD => {
-                self.ready()?;
-                Err(BAD_FIELD)
+                let known = self.ready()?.structures.iter().find(|(kind, _)| *kind == cdb[7]);
+                let data = &known.ok_or(BAD_FIELD)?.1;
+                Ok(cut([&STRUCTURE_HEADER, &data[..]].concat(), long(8)))
             }
             _ => Err(BAD_COMMAND),
         }

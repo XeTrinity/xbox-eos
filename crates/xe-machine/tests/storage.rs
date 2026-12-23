@@ -302,6 +302,7 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
                 0 => 0x14,
                 1 => 0x24,
                 2 => 0xE0,
+                3..9 => 0xF0 + i,
                 _ => 1,
             };
             [kind, 0x40 + i, 3, 0, i, 1, 2, 3, i, 7, 8, 9]
@@ -322,6 +323,12 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
     dumped[0x200..0x2D4].fill(0xEE);
     std::fs::write(&side.0, &dumped).unwrap();
 
+    // One file with the header a drive sends, one without.
+    let maker = Temp(t.0.with_extension("manufacturer"));
+    std::fs::write(&maker.0, [&[8, 2, 0, 0], &[0xA1; 2048][..]].concat()).unwrap();
+    let format = Temp(t.0.with_extension("pfi"));
+    std::fs::write(&format.0, [0xB2; 2048]).unwrap();
+
     let mut s = Soc::new(vec![0; 0x1000], [0; 12]);
     s.dvd.unit.key = Some([7; 16]);
     s.ram[0x804..0x814].copy_from_slice(&table_key);
@@ -333,6 +340,11 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
 
     assert_eq!(receive(&mut s, CAPACITY, 8)[..4], [0, 0, 0, 1]);
     assert_eq!([0, 1].map(|b| receive(&mut s, read(b), 2048)[0]), [1, 6]);
+
+    for (kind, byte) in [(0, 0xB2), (4, 0xA1)] {
+        let got = receive(&mut s, [0xAD, 0, 0, 0, 0, 0, 0, kind, 8, 4, 0, 0], 0x804);
+        assert_eq!((&got[..5], got[0x803]), (&[8, 2, 0, 0, byte][..], byte));
+    }
 
     let greeting = receive(&mut s, READ_PAGE, 0x2A);
     assert_eq!(greeting[8..10], [0x3E, 0x20]);
@@ -353,9 +365,10 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
         dvd_auth::decrypt(&session, page[18..34].try_into().unwrap(), &mut answer);
         (answer[10..14].to_vec(), ticks)
     };
-    for i in [0, 1] {
+    // A value is as the table has it; an angle comes lowest byte first.
+    for (i, want) in [(0, [0, 7, 8, 9]), (1, [9, 8, 7, 1])] {
         let (answer, ticks) = ask(&mut s, 0x40 + i, [i, 1, 2, 3]);
-        assert_eq!(answer, [i, 7, 8, 9]);
+        assert_eq!(answer, want);
         assert!(ticks >= 2_500_000, "the hypervisor does not count an answer after {ticks} ticks");
         assert!(!s.dvd.unit.playing());
     }

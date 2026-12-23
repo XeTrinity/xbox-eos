@@ -13,6 +13,7 @@
 //! Worked out from the hypervisor's side of the exchange; the layout of the
 //! sector is also described by redumper.
 
+use crate::disc::STRUCTURE_HEADER;
 use crate::dvd_auth;
 use std::io::{Error, ErrorKind, Result};
 
@@ -35,9 +36,15 @@ const FIRST: u32 = 0x3_0000;
 /// Where the hypervisor and its data are in memory.
 const HYPERVISOR: usize = 0x4_0000;
 
-const KINDS: [u8; 6] = [1, 0x14, 0x15, 0x24, 0x25, LAST];
 /// The kind of question that ends the test.
 const LAST: u8 = 0xE0;
+/// Set in kinds that ask for an angle.
+const ANGLE: u8 = 0x20;
+
+/// Kinds from 0xF0 are only there to fill the table.
+fn known(kind: u8) -> bool {
+    matches!(kind, 1 | 0x14 | 0x15 | 0x24 | 0x25 | LAST | 0xF0..)
+}
 
 pub struct Game {
     pub sector: [u8; SECTOR],
@@ -85,7 +92,7 @@ impl Game {
 
     /// The answer to READ DVD STRUCTURE.
     pub fn sealed(&self, [key, iv]: &[[u8; 16]; 2]) -> Vec<u8> {
-        let mut data = [&[8, 2, 0, 0], &self.sector[..]].concat();
+        let mut data = [&STRUCTURE_HEADER, &self.sector[..]].concat();
         dvd_auth::encrypt(key, *iv, &mut data[4..][SECRET]);
         data
     }
@@ -94,7 +101,7 @@ impl Game {
         let mut table: [u8; TABLE.end - TABLE.start] = self.sector[TABLE].try_into().unwrap();
         // One block shows most wrong keys, and there are many to try.
         dvd_auth::decrypt(key, [0; 16], &mut table[..16]);
-        if !KINDS.contains(&table[0]) || !KINDS.contains(&table[12]) {
+        if !known(table[0]) || !known(table[12]) {
             return None;
         }
         table.copy_from_slice(&self.sector[TABLE]);
@@ -102,7 +109,7 @@ impl Game {
         let four = |b: &[u8]| b.try_into().unwrap();
         let entries = table.chunks_exact(12).take(self.sector[COUNT] as usize);
         let questions: Vec<_> = entries.map(|e| Question { kind: e[0], id: e[1], asked: four(&e[4..8]), answer: four(&e[8..12]) }).collect();
-        questions.iter().all(|q| KINDS.contains(&q.kind)).then_some(questions)
+        questions.iter().all(|q| known(q.kind)).then_some(questions)
     }
 
     /// Open the table of questions with the key from the console's memory.
@@ -121,7 +128,11 @@ impl Game {
         if q.kind != LAST && q.asked != secret[6..10] {
             return None;
         }
-        secret[10..14].copy_from_slice(&q.answer);
+        let mut answer = q.answer;
+        if q.kind & ANGLE != 0 {
+            answer.reverse();
+        }
+        secret[10..14].copy_from_slice(&answer);
         Some((page(secret, session), q.kind == LAST))
     }
 }

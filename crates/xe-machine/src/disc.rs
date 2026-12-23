@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 /// Block size of every disc.
 pub const BLOCK: usize = 2048;
 
+/// Comes before what READ DVD STRUCTURE returns: the length after the first
+/// two bytes.
+pub const STRUCTURE_HEADER: [u8; 4] = [8, 2, 0, 0];
+
 pub struct Disc {
     pub path: PathBuf,
     pub blocks: u32,
@@ -17,6 +21,9 @@ pub struct Disc {
     /// Set if the disc's security sector is there too, in a file next to the
     /// image with the ending `.security` or `.ss`.
     pub game: Option<Game>,
+    /// What READ DVD STRUCTURE returns, by format, from files next to the image
+    /// as redumper names them.
+    pub structures: Vec<(u8, Vec<u8>)>,
     file: File,
 }
 
@@ -28,18 +35,23 @@ impl Disc {
         let blocks = blocks.ok_or_else(|| Error::new(ErrorKind::InvalidData, "not a disc image of 2048 byte blocks (.iso)"))?;
         let mut start = Vec::new();
         (&mut file).take(1 << 20).read_to_end(&mut start)?;
-        let mut game = None;
-        for ending in ["security", "ss"] {
-            match std::fs::read(path.with_extension(ending)) {
-                Ok(sector) => {
-                    game = Some(Game::new(&sector, blocks)?);
-                    break;
+        let beside = |endings: [&str; 2]| -> Result<Option<Vec<u8>>> {
+            for ending in endings {
+                match std::fs::read(path.with_extension(ending)) {
+                    Ok(data) if data.len() == BLOCK + STRUCTURE_HEADER.len() => return Ok(Some(data[STRUCTURE_HEADER.len()..].to_vec())),
+                    Ok(data) => return Ok(Some(data)),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
             }
+            Ok(None)
+        };
+        let game = beside(["security", "ss"])?.map(|sector| Game::new(&sector, blocks)).transpose()?;
+        let mut structures = Vec::new();
+        for (kind, endings) in [(0, ["physical", "pfi"]), (4, ["manufacturer", "dmi"])] {
+            structures.extend(beside(endings)?.map(|data| (kind, data)));
         }
-        Ok(Disc { path: path.into(), blocks, id: xe_crypto::sha1(&[&len.to_le_bytes(), &start]), game, file })
+        Ok(Disc { path: path.into(), blocks, id: xe_crypto::sha1(&[&len.to_le_bytes(), &start]), game, structures, file })
     }
 
     pub fn read(&mut self, block: u32, count: u32) -> Result<Vec<u8>> {
