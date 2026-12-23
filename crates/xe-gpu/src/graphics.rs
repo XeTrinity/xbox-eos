@@ -1,0 +1,189 @@
+//! The renderer the machine uses: the software one, or the host's graphics
+//! card with the software one standing by.
+
+use std::io::{Read, Result, Write};
+
+use crate::draw::{Indices, Renderer};
+use crate::host::{Card, Host, Pages};
+use crate::scanout::Front;
+use crate::trace::Trace;
+
+#[derive(Default)]
+pub struct Graphics {
+    soft: Renderer,
+    host: Option<Box<Host>>,
+    /// EDRAM is on the card, and what was drawn last is only there.
+    on_host: bool,
+    /// Draw in software for now although there is a card. The kernel's
+    /// EDRAM test wants the exact pixels of the real chip.
+    pub exact: bool,
+    /// Records draws when set.
+    pub trace: Option<Box<Trace>>,
+    notes: Vec<String>,
+}
+
+impl std::fmt::Debug for Graphics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Graphics({})", self.name())
+    }
+}
+
+impl Graphics {
+    /// Draw with a graphics card from now on.
+    pub fn use_card(&mut self, card: Card) {
+        self.host = Some(Box::new(Host::new(card)));
+        self.on_host = false;
+    }
+
+    pub fn name(&self) -> &str {
+        self.host.as_ref().map_or("software", |h| h.name())
+    }
+
+    pub fn card(&self) -> Option<&Card> {
+        self.host.as_ref().map(|h| h.card())
+    }
+
+    /// Everything that is not implemented and was asked for, each once.
+    pub fn notes(&self) -> impl Iterator<Item = &String> {
+        self.soft.notes.iter().chain(self.host.iter().flat_map(|h| &h.notes)).chain(&self.notes)
+    }
+
+    /// Hash of the pixels resolves read, in software only.
+    pub fn hash(&mut self) -> &mut u64 {
+        &mut self.soft.hash
+    }
+
+    fn enter_software(&mut self, ram: &mut [u8]) {
+        if let Some(h) = self.host.as_mut().filter(|_| self.on_host) {
+            h.settle(ram);
+            h.save_edram(&self.soft.edram);
+            self.soft.memory_changed(ram);
+            self.on_host = false;
+        }
+    }
+
+    fn enter_card(&mut self, ram: &[u8]) {
+        if let Some(h) = self.host.as_mut().filter(|_| !self.on_host) {
+            self.soft.flush(ram);
+            h.forget_memory();
+            h.load_edram(&self.soft.edram);
+            self.on_host = true;
+        }
+    }
+
+    pub fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: Indices, ram: &mut [u8]) {
+        if let Some(mut t) = self.trace.take() {
+            if t.is_empty() {
+                self.sync(ram);
+                t.start(ram, &self.soft.edram);
+            }
+            t.draw(regs, code, prim, &indices, ram);
+            self.trace = Some(t);
+        }
+        if self.host.is_none() || self.exact {
+            self.enter_software(ram);
+            self.soft.draw(regs, code, prim, indices, ram);
+            if let Some(t) = &mut self.trace {
+                t.drawn(regs, code, ram);
+            }
+            return;
+        }
+        self.enter_card(ram);
+        if self.host.as_mut().unwrap().draw(regs, code, prim, &indices, ram).is_err() {
+            let note = "drawn in software: the host's blending or stencil test cannot do it";
+            if !self.notes.iter().any(|n| n == note) {
+                self.notes.push(note.into());
+            }
+            self.enter_software(ram);
+            self.soft.draw(regs, code, prim, indices, ram);
+        }
+    }
+
+    /// Memory is about to change, or has changed since the last flush.
+    pub fn memory_changed(&mut self, ram: &[u8]) {
+        if !self.on_host {
+            self.soft.memory_changed(ram);
+        }
+    }
+
+    /// Get going on everything drawn so far.
+    pub fn flush(&mut self, ram: &[u8]) {
+        match &mut self.host {
+            Some(h) if self.on_host => h.submit(),
+            _ => self.soft.flush(ram),
+        }
+    }
+
+    /// Call before looking at memory that the guest may have drawn to.
+    #[inline]
+    pub fn before_read(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        if let Some(h) = &mut self.host
+            && h.pages().pending(at, len)
+        {
+            h.settle(ram);
+        }
+    }
+
+    /// Call before changing memory.
+    #[inline]
+    pub fn before_write(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        if let Some(h) = &mut self.host
+            && h.pages().watched(at, len)
+        {
+            if h.pages().pending(at, len) {
+                h.settle(ram);
+            }
+            h.pages_mut().written(at, len);
+        }
+    }
+
+    pub fn pages(&self) -> Option<&Pages> {
+        self.host.as_ref().map(|h| h.pages())
+    }
+
+    /// Whether pages have come into use since [`Graphics::claimed`]
+    /// last said so.
+    pub fn claims(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.pages().claimed)
+    }
+
+    pub fn claimed(&mut self) -> bool {
+        self.host.as_mut().is_some_and(|h| std::mem::take(&mut h.pages_mut().claimed))
+    }
+
+    /// Make memory and the saved part of this be all there is.
+    pub fn sync(&mut self, ram: &mut [u8]) {
+        if let Some(h) = self.host.as_mut().filter(|_| self.on_host) {
+            h.settle(ram);
+            h.save_edram(&self.soft.edram);
+        } else {
+            self.soft.flush(ram);
+        }
+    }
+
+    /// Show the front buffer in a texture without reading it back. False
+    /// if there is no card.
+    pub fn show(&mut self, front: &Front, ram: &[u8], picture: &wgpu::TextureView) -> bool {
+        self.host.as_mut().map(|h| h.show(front, ram, picture)).is_some()
+    }
+
+    /// Colour target 0 as it is now, as packed RGBA with its size.
+    pub fn target(&mut self, regs: &[u32], ram: &mut [u8]) -> (u32, u32, Vec<u8>) {
+        self.sync(ram);
+        self.soft.target(regs)
+    }
+}
+
+/// The same bytes whatever is drawing. Needs a [`Graphics::sync`] first.
+impl xe_state::State for Graphics {
+    fn save(&self, w: &mut dyn Write) -> Result<()> {
+        self.soft.save(w)
+    }
+    fn load(&mut self, r: &mut dyn Read) -> Result<()> {
+        self.on_host = false;
+        if let Some(h) = &mut self.host {
+            h.forget_memory();
+        }
+        self.soft.load(r)
+    }
+}

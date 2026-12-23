@@ -12,6 +12,7 @@ pub mod disc;
 pub mod disk;
 pub mod disk_image;
 pub mod display;
+pub mod dma;
 pub mod dvd;
 pub mod dvd_auth;
 pub mod edram_link;
@@ -502,6 +503,16 @@ impl Machine {
         while let Some(line) = self.soc.code.stale.pop() {
             jit.invalidate(line);
         }
+        if self.soc.gpu.renderer.claimed() {
+            for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
+                let host = (f.read | f.write) & !0xFFF;
+                match self.soc.claim(host.wrapping_add(f.add)) {
+                    0 => {}
+                    1 => f.write = 0,
+                    _ => *f = Default::default(),
+                }
+            }
+        }
         let c = &mut self.cpus[t];
         let pa = c.code_phys()?;
         let key = Key { ea: c.pc, at: self.soc.code_addr(pa)?, mode: Mode::of(c) };
@@ -789,6 +800,7 @@ impl Machine {
             c.mmu_changed();
             c.insn = 0;
         }
+        self.soc.sync();
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
         STATE_FORMAT.save(&mut w)?;
         self.save(&mut w)?;

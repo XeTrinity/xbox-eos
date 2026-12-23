@@ -10,6 +10,7 @@
 //! interrupts (0x4 and 0x8, written back to clear) with their enables (0x10
 //! while nothing is connected, 0x20 while a drive is).
 
+use crate::dma::Dma;
 use xe_state::State;
 
 pub const SIZE: u64 = 0x100;
@@ -204,7 +205,7 @@ impl<U: Unit> Port<U> {
         }
     }
 
-    pub fn write(&mut self, off: u64, data: &[u8], ram: &mut [u8]) {
+    pub fn write(&mut self, off: u64, data: &[u8], ram: &mut impl Dma) {
         match (off, data.len()) {
             (0, 2 | 4) => {
                 if matches!(self.phase, Phase::Packet | Phase::Out) && self.wait == 0 {
@@ -391,7 +392,7 @@ impl<U: Unit> Port<U> {
         (self.wait > 0).then_some(self.wait)
     }
 
-    pub fn tick(&mut self, ticks: u64, ram: &mut [u8]) {
+    pub fn tick(&mut self, ticks: u64, ram: &mut impl Dma) {
         if self.wait == 0 {
             return;
         }
@@ -417,7 +418,7 @@ impl<U: Unit> Port<U> {
     }
 
     /// Run a DMA transfer once both the drive and the bus master are ready.
-    fn service(&mut self, ram: &mut [u8]) {
+    fn service(&mut self, ram: &mut impl Dma) {
         let to_memory = match self.phase {
             Phase::DmaIn => true,
             Phase::DmaOut => false,
@@ -436,11 +437,12 @@ impl<U: Unit> Port<U> {
             };
             let last = e[7] & 0x80 != 0;
             let n = size.min(self.data.len() - self.pos);
-            let Some(memory) = ram.get_mut(at..at + n) else { break };
             let part = &mut self.data[self.pos..self.pos + n];
             if to_memory {
+                let Some(memory) = ram.get_mut(at..at + n) else { break };
                 memory.copy_from_slice(part);
             } else {
+                let Some(memory) = ram.get(at..at + n) else { break };
                 part.copy_from_slice(memory);
             }
             self.pos += n;

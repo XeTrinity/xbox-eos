@@ -3,6 +3,7 @@
 
 use crate::ata;
 use crate::disc::Disc;
+use crate::dma::Shared;
 use crate::soc::{MmioAccess, Soc};
 use crate::tray;
 
@@ -22,9 +23,9 @@ impl Soc {
         let off = addr % ata::SIZE;
         self.dvd.unit.tray_open = self.smc.tray.state != tray::state::CLOSED;
         match (addr >= HDD, write) {
-            (true, true) => self.hdd.write(off, data, &mut self.ram),
+            (true, true) => self.hdd.write(off, data, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer }),
             (true, false) => self.hdd.read(off, buf),
-            (false, true) => self.dvd.write(off, data, &mut self.ram),
+            (false, true) => self.dvd.write(off, data, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer }),
             (false, false) => self.dvd.read(off, buf),
         }
         let bytes = if write { data } else { &*buf };
@@ -36,8 +37,8 @@ impl Soc {
     }
 
     pub fn sata_tick(&mut self, ticks: u64) {
-        self.hdd.tick(ticks, &mut self.ram);
-        self.dvd.tick(ticks, &mut self.ram);
+        self.hdd.tick(ticks, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
+        self.dvd.tick(ticks, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
         self.sata_irq();
         self.smc.tick(ticks);
         if self.dvd.unit.next.is_some() {

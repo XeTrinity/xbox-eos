@@ -21,6 +21,7 @@
 //! - The interrupts a context can ask for are not raised, nor are its
 //!   error fields filled in: a damaged frame plays as silence.
 
+use crate::dma::Dma;
 use std::collections::BTreeMap;
 
 use xe_xma::{Format, Header, FRAME, HEADER_BITS, LENGTH_BITS, PACKET_BITS, PACKET_BYTES, Tail, decode};
@@ -109,6 +110,18 @@ fn word(ram: &[u8], at: usize) -> u32 {
 fn put_word(ram: &mut [u8], at: usize, v: u32) {
     let a = index(ram, at);
     ram[a..a + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// Tell memory's other users about a range before it is used.
+fn claim(ram: &mut dyn Dma, at: usize, len: usize, write: bool) {
+    let size = ram.raw().len();
+    let at = at & (size - 1) & !3;
+    let range = at..(at + len).min(size);
+    if write {
+        ram.get_mut(range);
+    } else {
+        ram.get(range);
+    }
 }
 
 /// A place in a stream.
@@ -287,7 +300,7 @@ impl Xma {
         }
     }
 
-    pub fn write(&mut self, addr: u64, v: u32, ram: &mut [u8]) {
+    pub fn write(&mut self, addr: u64, v: u32, ram: &mut dyn Dma) {
         let off = addr - BASE;
         let r = &mut self.regs[(off % BANK) as usize / 4];
         match off / BANK {
@@ -308,9 +321,16 @@ impl Xma {
     }
 
     /// Decode a context until its ring is full or its input runs out.
-    fn run(&mut self, n: u32, ram: &mut [u8]) {
+    fn run(&mut self, n: u32, ram: &mut dyn Dma) {
         let at = self.regs[reg::CONTEXTS].wrapping_add(n * CONTEXT_BYTES) as usize;
-        let mut c = Context::load(ram, at);
+        claim(ram, at, CONTEXT_BYTES as usize, true);
+        let mut c = Context::load(ram.raw(), at);
+        claim(ram, c.get(field::WORK) as usize, 4, true);
+        claim(ram, c.get(field::OUTPUT) as usize, (c.get(field::BLOCKS) * BLOCK_BYTES) as usize, true);
+        for b in 0..2 {
+            claim(ram, c.get(field::INPUT[b]) as usize, c.get(field::PACKETS[b]) as usize * PACKET_BYTES, false);
+        }
+        let ram = ram.raw();
         let voice = self.voices.entry(n).or_default();
         let work = c.get(field::WORK) as usize;
         if work != 0 && (voice.mark == 0 || word(ram, work) != voice.mark) {

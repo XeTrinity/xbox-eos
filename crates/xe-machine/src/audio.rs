@@ -18,6 +18,8 @@
 //! The digital channel carries an encoded bitstream when the console is set
 //! up for one, so only the analog channel is heard.
 
+use crate::dma::Dma;
+
 pub const BASE: u64 = 0x200_EA00_1600;
 pub const SPAN: u64 = 0x20;
 /// PCI bridge interrupt.
@@ -110,9 +112,10 @@ impl Channel {
         }
     }
 
-    fn load(&mut self, ram: &[u8]) {
-        let d = (self.ring + 8 * self.index) as usize & (ram.len() - 1) & !7;
-        let word = |o: usize| u32::from_le_bytes(ram[d + o..d + o + 4].try_into().unwrap());
+    fn load(&mut self, ram: &mut dyn Dma) {
+        let d = (self.ring + 8 * self.index) as usize & (ram.raw().len() - 1) & !7;
+        let ram = ram.get(d..d + 8).unwrap();
+        let word = |o: usize| u32::from_le_bytes(ram[o..o + 4].try_into().unwrap());
         self.at = word(0) & !3;
         self.left = word(4) & 0xFFFF & !(FRAME_BYTES - 1);
         self.notify = word(4) & NOTIFY != 0;
@@ -133,13 +136,17 @@ impl Channel {
     }
 
     /// Play `frames` sample frames, silence where there is nothing to play.
-    fn play(&mut self, mut frames: u64, ram: &[u8], mut out: Option<&mut Vec<[i16; 2]>>) {
+    fn play(&mut self, mut frames: u64, ram: &mut dyn Dma, mut out: Option<&mut Vec<[i16; 2]>>) {
         while frames > 0 && self.playing() {
             if !self.loaded {
                 self.load(ram);
             }
             let n = frames.min((self.left / FRAME_BYTES) as u64) as u32;
             if let Some(out) = &mut out {
+                let at = self.at as usize & (ram.raw().len() - 1);
+                let end = (at + (n * FRAME_BYTES) as usize).min(ram.raw().len());
+                ram.get(at..end);
+                let ram = &*ram.raw();
                 out.extend((0..n).map(|i| {
                     let a = (self.at + i * FRAME_BYTES) as usize & (ram.len() - 1);
                     [0, 2].map(|o| i16::from_le_bytes([ram[a + o], ram[a + o + 1]]))
@@ -209,7 +216,7 @@ impl Audio {
             .min()
     }
 
-    pub fn tick(&mut self, ticks: u64, ram: &[u8]) {
+    pub fn tick(&mut self, ticks: u64, ram: &mut dyn Dma) {
         self.acc += ticks * FRAMES;
         let frames = self.acc / TICKS;
         self.acc %= TICKS;
@@ -254,7 +261,7 @@ mod tests {
         (a, ram)
     }
 
-    fn frames(a: &mut Audio, ram: &[u8], n: u64) -> Vec<i16> {
+    fn frames(a: &mut Audio, ram: &mut Vec<u8>, n: u64) -> Vec<i16> {
         for _ in 0..n {
             let t = (TICKS - a.acc).div_ceil(FRAMES);
             a.tick(t, ram);
@@ -264,13 +271,13 @@ mod tests {
 
     #[test]
     fn plays_the_ring_in_order_and_interrupts_after_each_buffer() {
-        let (mut a, ram) = ring();
+        let (mut a, mut ram) = ring();
         a.write(LAST, 31 << 8);
         a.write(CONTROL, START);
-        assert_eq!(frames(&mut a, &ram, 3), [0, 1, 2]);
+        assert_eq!(frames(&mut a, &mut ram, 3), [0, 1, 2]);
         assert!(!a.irq_request);
         assert_eq!(a.read(LAST), 4 << 16 | 31 << 8, "one frame left in buffer 0");
-        assert_eq!(frames(&mut a, &ram, 3), [3, 100, 101]);
+        assert_eq!(frames(&mut a, &mut ram, 3), [3, 100, 101]);
         assert!(std::mem::take(&mut a.irq_request));
         assert_eq!(a.read(CONTROL) & 0xFFFF, status::DONE);
         assert_eq!(a.read(LAST) & 31, 1);
@@ -281,28 +288,28 @@ mod tests {
 
     #[test]
     fn stops_after_the_last_valid_buffer_until_it_moves() {
-        let (mut a, ram) = ring();
+        let (mut a, mut ram) = ring();
         a.write(LAST, 1 << 8);
         a.write(CONTROL, START);
-        assert_eq!(frames(&mut a, &ram, 10), [0, 1, 2, 3, 100, 101, 102, 103, 0, 0]);
+        assert_eq!(frames(&mut a, &mut ram, 10), [0, 1, 2, 3, 100, 101, 102, 103, 0, 0]);
         assert_eq!(a.read(CONTROL) & 0xFFFF, status::HALTED | status::LAST_DONE | status::DONE);
         assert_eq!(a.read(LAST), 1 << 8 | 1);
         assert_eq!(a.next_event(), None);
         a.write(LAST, 0);
-        assert_eq!(frames(&mut a, &ram, 2), [200, 201], "goes on with the next one");
+        assert_eq!(frames(&mut a, &mut ram, 2), [200, 201], "goes on with the next one");
     }
 
     #[test]
     fn stopping_holds_the_place_and_reset_loses_it() {
-        let (mut a, ram) = ring();
+        let (mut a, mut ram) = ring();
         a.write(LAST, 31 << 8);
         a.write(CONTROL, START);
-        frames(&mut a, &ram, 6);
+        frames(&mut a, &mut ram, 6);
         a.write(CONTROL, control::IRQS);
         assert_ne!(a.read(CONTROL) & status::HALTED, 0);
-        assert_eq!(frames(&mut a, &ram, 2), [0, 0]);
+        assert_eq!(frames(&mut a, &mut ram, 2), [0, 0]);
         a.write(CONTROL, START);
-        assert_eq!(frames(&mut a, &ram, 1), [102]);
+        assert_eq!(frames(&mut a, &mut ram, 1), [102]);
         a.write(CONTROL, control::IRQS);
         a.write(CONTROL, control::IRQS | control::RESET);
         assert_eq!((a.read(CONTROL), a.read(LAST), a.read(BASE)), (control::IRQS | status::HALTED, 0, 0));
@@ -310,18 +317,18 @@ mod tests {
 
     #[test]
     fn a_buffer_that_ends_while_the_other_channel_is_served_interrupts_again() {
-        let (mut a, ram) = ring();
+        let (mut a, mut ram) = ring();
         let other = 0x10;
         a.write(BASE + other, RING as u32);
         for c in [0, other] {
             a.write(LAST + c, 31 << 8);
             a.write(CONTROL + c, START);
         }
-        frames(&mut a, &ram, 4);
+        frames(&mut a, &mut ram, 4);
         assert!(std::mem::take(&mut a.irq_request));
         let digital = a.read(CONTROL + other);
         a.write(CONTROL, a.read(CONTROL));
-        frames(&mut a, &ram, 4);
+        frames(&mut a, &mut ram, 4);
         a.irq_request = false;
         a.write(CONTROL + other, digital);
         assert!(a.irq_request, "the analog buffer is still waiting");
@@ -330,14 +337,14 @@ mod tests {
     #[test]
     fn how_time_is_cut_up_does_not_matter() {
         let run = |step: u64| {
-            let (mut a, ram) = ring();
+            let (mut a, mut ram) = ring();
             a.write(LAST, 31 << 8);
             a.write(CONTROL, START);
             let mut irqs = Vec::new();
             let mut t = 0;
             while t < 48_000 {
                 let n = step.min(a.next_event().unwrap()).min(48_000 - t);
-                a.tick(n, &ram);
+                a.tick(n, &mut ram);
                 t += n;
                 if std::mem::take(&mut a.irq_request) {
                     irqs.push(t);

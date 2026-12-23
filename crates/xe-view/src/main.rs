@@ -2,6 +2,7 @@
 //!
 //! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax]
 //!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
+//!                [--renderer gpu|software]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
 //!
 //! `--hdd` attaches a hard drive made by `xeos disk create`; with
@@ -28,6 +29,7 @@ mod worker;
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
 use worker::{Cmd, RunState, Snapshot, Worker};
+use xe_gpu::host;
 use xe_machine::Stage;
 
 // Palette: graphite panels, amber for "reached", teal for "live now".
@@ -63,6 +65,7 @@ fn main() -> eframe::Result {
     let mut after = 20.0f32;
     let mut nand_given = false;
     let mut resume = None;
+    let mut software = false;
     let mut i = 0;
     while i < args.len() {
         let val = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
@@ -104,8 +107,19 @@ fn main() -> eframe::Result {
             "--paused" => autorun = false,
             "--mute" => mute = true,
             "--lax" => cfg.strict = false,
+            "--renderer" => {
+                software = match val(i).as_str() {
+                    "gpu" => false,
+                    "software" => true,
+                    other => {
+                        eprintln!("--renderer {other}: gpu or software");
+                        std::process::exit(2);
+                    }
+                };
+                i += 1;
+            }
             other => {
-                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--load FILE.state]");
+                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--load FILE.state]");
                 std::process::exit(2);
             }
         }
@@ -119,7 +133,20 @@ fn main() -> eframe::Result {
     let snap = snap.map(|(p, _)| (p, after));
     let nand_name = cfg.nand.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
+    // The console draws with the same device as the window, so its picture
+    // can go from one to the other.
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if !software && let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut wgpu_options.wgpu_setup {
+        let usual = new.device_descriptor.clone();
+        new.device_descriptor = std::sync::Arc::new(move |a| if host::suits(a).is_ok() { host::descriptor(a) } else { usual(a) });
+        new.native_adapter_selector = Some(std::sync::Arc::new(|all, surface| {
+            let shows = |a: &&wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+            let best = all.iter().filter(shows).min_by_key(|a| (host::suits(a).is_err(), host::rank(a)));
+            best.cloned().ok_or_else(|| "no graphics card found".into())
+        }));
+    }
     let options = eframe::NativeOptions {
+        wgpu_options,
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([1000.0, 640.0]),
         ..Default::default()
     };
@@ -129,9 +156,17 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
+            let card = cc.wgpu_render_state.as_ref().filter(|_| !software).and_then(|r| match host::suits(&r.adapter) {
+                Ok(()) => Some(host::Card::shared(&r.adapter, &r.device, &r.queue)),
+                Err(e) => {
+                    eprintln!("drawing in software: {e}");
+                    None
+                }
+            });
+            let cfg = worker::Config { boot: cfg, card };
             let sound = sound::Sound::new(mute);
             let worker = worker::spawn(cfg, resume, autorun, sound.queue.clone(), move || ctx.request_repaint());
-            Ok(Box::new(Viewer { worker, sound, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))
+            Ok(Box::new(Viewer { worker, sound, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))
         }),
     )
 }
@@ -169,7 +204,11 @@ struct Viewer {
     snap: Option<(String, f32)>,
     snap_requested: bool,
     /// The console's picture on the host GPU, and which frame it shows.
-    texture: Option<(egui::TextureHandle, std::sync::Arc<worker::Screen>)>,
+    texture: Option<(egui::TextureId, std::sync::Arc<worker::Screen>)>,
+    /// What `texture` belongs to when the console draws in software.
+    handle: Option<egui::TextureHandle>,
+    /// The same when it draws on the graphics card.
+    picture: Option<egui::TextureId>,
     tab: Tab,
     only_screen: bool,
     input: input::Input,
@@ -205,7 +244,7 @@ impl Viewer {
 }
 
 impl eframe::App for Viewer {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let s = self.worker.snap.lock().unwrap().clone();
         self.screenshot(ui);
         // Arrows and Enter belong to the console, not to a focused button.
@@ -274,7 +313,7 @@ impl eframe::App for Viewer {
         if load {
             self.send(Cmd::Load(QUICK.into()));
         }
-        self.upload(ui.ctx(), &s);
+        self.upload(ui.ctx(), frame, &s);
         if self.only_screen && s.error.is_none() {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| self.screen(ui, &s));
             return;
@@ -350,7 +389,7 @@ impl eframe::App for Viewer {
 }
 
 impl Viewer {
-    fn upload(&mut self, ctx: &egui::Context, s: &Snapshot) {
+    fn upload(&mut self, ctx: &egui::Context, frame: &eframe::Frame, s: &Snapshot) {
         let Some(screen) = &s.screen else {
             self.texture = None;
             return;
@@ -358,13 +397,27 @@ impl Viewer {
         if self.texture.as_ref().is_some_and(|(_, shown)| std::sync::Arc::ptr_eq(shown, screen)) {
             return;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([screen.width as usize, screen.height as usize], &screen.rgba);
-        let mut handle = match self.texture.take() {
-            Some((t, _)) => t,
-            None => ctx.load_texture("screen", egui::ColorImage::example(), egui::TextureOptions::LINEAR),
+        let id = match &screen.picture {
+            worker::Picture::Rgba(rgba) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied([screen.width as usize, screen.height as usize], rgba);
+                let new = || ctx.load_texture("screen", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+                let handle = self.handle.get_or_insert_with(new);
+                handle.set(image, egui::TextureOptions::LINEAR);
+                handle.id()
+            }
+            worker::Picture::Card(view) => {
+                let Some(r) = frame.wgpu_render_state() else { return };
+                let mut renderer = r.renderer.write();
+                match self.picture {
+                    Some(id) => {
+                        renderer.update_egui_texture_from_wgpu_texture(&r.device, view, wgpu::FilterMode::Linear, id);
+                        id
+                    }
+                    None => *self.picture.insert(renderer.register_native_texture(&r.device, view, wgpu::FilterMode::Linear)),
+                }
+            }
         };
-        handle.set(image, egui::TextureOptions::LINEAR);
-        self.texture = Some((handle, screen.clone()));
+        self.texture = Some((id, screen.clone()));
     }
 
     /// The console's picture, as large as fits.
@@ -378,7 +431,7 @@ impl Viewer {
         };
         let k = (rect.width() / f.width as f32).min(rect.height() / f.height as f32);
         let at = egui::Rect::from_center_size(rect.center(), vec2(f.width as f32 * k, f.height as f32 * k));
-        p.image(t.id(), at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(*t, at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         if !self.only_screen {
             let note = format!("{}x{}  {:.1} frames per second", f.width, f.height, s.fps);
             p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, note, FontId::monospace(11.0), DIM);

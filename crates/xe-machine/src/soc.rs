@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use xe_cpu::{Bus, BusFault};
 
+use crate::dma::Shared;
+
 /// Physical address regions.
 pub mod phys {
     /// Main memory, 512 MB.
@@ -269,13 +271,35 @@ impl Soc {
         self.gpu_irq();
     }
 
+    #[inline]
+    fn before_access(&mut self, at: usize, len: usize, write: bool) {
+        let g = &mut self.gpu.renderer;
+        if write { g.before_write(at, len, &mut self.ram) } else { g.before_read(at, len, &mut self.ram) }
+    }
+
+    /// Get everything the graphics card holds into `ram` and the saved
+    /// state.
+    pub fn sync(&mut self) {
+        self.gpu.renderer.sync(&mut self.ram);
+    }
+
+    /// The part of `ram` that recompiled code must not write to directly
+    /// (1) or not even read (2), given a host address in it.
+    pub fn claim(&self, host: u64) -> u8 {
+        let at = host.wrapping_sub(self.ram.as_ptr() as u64) as usize;
+        match self.gpu.renderer.pages() {
+            Some(p) if at < self.ram.len() => p.pending(at, 1) as u8 + p.watched(at, 1) as u8,
+            _ => 0,
+        }
+    }
+
     pub fn usb_tick(&mut self, ticks: u64) {
-        self.usb.tick(ticks, &mut self.ram);
+        self.usb.tick(ticks, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
         self.usb_irq();
     }
 
     pub fn audio_tick(&mut self, ticks: u64) {
-        self.audio.tick(ticks, &self.ram);
+        self.audio.tick(ticks, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
         self.audio_irq();
     }
 
@@ -389,7 +413,7 @@ impl Soc {
             let value = if write {
                 let v = u32::from_le_bytes(data.try_into().unwrap());
                 let flash = crate::sfcx::Flash { data: &self.nand, spare: &self.nand_spare };
-                self.sfcx.write(addr, v, &flash, &mut self.ram);
+                self.sfcx.write(addr, v, &flash, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
                 v
             } else {
                 let v = self.sfcx.read(addr);
@@ -422,7 +446,7 @@ impl Soc {
         if crate::xma::Xma::handles(addr) && size == 4 {
             let value = if write {
                 let v = u32::from_le_bytes(data.try_into().unwrap());
-                self.xma.write(addr, v, &mut self.ram);
+                self.xma.write(addr, v, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
                 v
             } else {
                 let v = self.xma.read(addr);
@@ -647,7 +671,10 @@ impl Bus for Soc {
         }
         Some(match (at as usize).checked_sub(phys::RAM_SIZE as usize) {
             Some(o) => self.sram[o..].as_mut_ptr(),
-            None => self.ram[at as usize..].as_mut_ptr(),
+            None => {
+                self.before_access(at as usize, 0x1000, write);
+                self.ram[at as usize..].as_mut_ptr()
+            }
         })
     }
 
@@ -668,7 +695,7 @@ impl Bus for Soc {
     }
 
     fn attention(&self) -> bool {
-        self.iic.dirty || !self.code.stale.is_empty()
+        self.iic.dirty || !self.code.stale.is_empty() || self.gpu.renderer.claims()
     }
 
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
@@ -676,6 +703,7 @@ impl Bus for Soc {
         let n = buf.len();
         let fault = BusFault { addr, size: n as u8, write: false };
         if addr + n as u64 <= phys::RAM + phys::RAM_SIZE {
+            self.before_access(addr as usize, n, false);
             buf.copy_from_slice(&self.ram[addr as usize..addr as usize + n]);
             return Ok(());
         }
@@ -717,6 +745,7 @@ impl Bus for Soc {
         let addr = unalias(addr);
         let n = data.len();
         if addr + n as u64 <= phys::RAM + phys::RAM_SIZE {
+            self.before_access(addr as usize, n, true);
             self.ram[addr as usize..addr as usize + n].copy_from_slice(data);
             self.code.written(addr as u32, n);
             if self.watch.is_some() {

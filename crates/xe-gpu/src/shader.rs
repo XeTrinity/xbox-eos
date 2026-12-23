@@ -8,6 +8,7 @@
 //! brings them back together after a branch.
 
 mod program;
+pub mod wgsl;
 
 use std::sync::Arc;
 

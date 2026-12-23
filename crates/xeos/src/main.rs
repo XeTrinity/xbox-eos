@@ -20,6 +20,7 @@ USAGE:
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--wav FILE.wav] [--draws FILE.txt [--draw-images DIR]]
+                      [--renderer gpu|software] [--compare DIR [--stray]]
                       [--blind FROM-TO] [--pad COUNT:plug|pull|eject|BUTTON,...]
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
@@ -38,7 +39,10 @@ Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch, --break and --interpret run every instruction in the
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
-Numbers accept 0x hex.";
+--renderer software (the default) is the reference; gpu draws on the graphics
+card. --compare plays the draws of the run back through both, and writes the
+last frame of each to DIR; --stray also names every draw after which EDRAM
+differs. Numbers accept 0x hex.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,7 +66,7 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--lax" | "--interpret" | "--hdd-scratch") {
+            if matches!(a.as_str(), "--lax" | "--interpret" | "--hdd-scratch" | "--stray") {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -327,6 +331,14 @@ fn boot(o: &Opts) -> Result<(), String> {
     if o.get("draws").is_some() {
         m.soc.gpu.capture = Some(Vec::new());
         m.soc.gpu.capture_images = o.get("draw-images").is_some();
+    }
+    match o.get("renderer") {
+        None | Some("software") => {}
+        Some("gpu") => m.soc.gpu.renderer.use_card(xe_gpu::host::Card::open()?),
+        Some(r) => return Err(format!("--renderer {r}: gpu or software")),
+    }
+    if o.get("compare").is_some() {
+        m.soc.gpu.renderer.trace = Some(Default::default());
     }
     if o.get("wav").is_some() {
         m.soc.audio.out = Some(Vec::new());
@@ -610,6 +622,7 @@ fn boot(o: &Opts) -> Result<(), String> {
     if m.trace_len > 0 {
         println!("\n-- last instructions\n{}", m.trace_dump());
     }
+    m.soc.sync();
     for (name, v) in &o.flags {
         if name == "peek" {
             let a = parse_num(v)?;
@@ -635,6 +648,9 @@ fn boot(o: &Opts) -> Result<(), String> {
                 }
             }
         }
+    }
+    if let (Some(dir), Some(t)) = (o.get("compare"), m.soc.gpu.renderer.trace.take()) {
+        compare(dir, &t, o.get("stray").is_some())?;
     }
     if let Some(p) = o.get("frame") {
         match m.soc.gpu.front() {
@@ -662,6 +678,54 @@ fn boot(o: &Opts) -> Result<(), String> {
         std::fs::write(p, &m.soc.ram).map_err(|e| format!("{p}: {e}"))?;
         println!("wrote DRAM to {p}");
     }
+    Ok(())
+}
+
+/// What the two renderers make of the same draws.
+fn compare(dir: &str, t: &xe_gpu::trace::Trace, stray: bool) -> Result<(), String> {
+    if t.is_empty() {
+        println!("nothing was drawn");
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let card = xe_gpu::host::Card::open()?;
+    println!("\ncomparing the software renderer with {}", card.name);
+    if stray {
+        for s in t.stray(card.clone()) {
+            println!(
+                "  draw {:>5} prim {:>2}: {} EDRAM words differ, most {}; first in tile {} word {}: {:08x} {:08x}",
+                s.draw, s.prim, s.words, s.most, s.at.0, s.at.1, s.values.0, s.values.1
+            );
+        }
+    }
+    let (found, notes) = t.compare(card.clone(), true);
+    for d in &found {
+        println!(
+            "  draw {:>5} resolves {}x{} format {}: {} pixels differ, {} by more than 1, most {}",
+            d.draw, d.width, d.height, d.format, d.any, d.more, d.most
+        );
+        if let Some(images) = &d.images {
+            // Differences are drawn 8 times as strong.
+            let [a, b] = images;
+            let diff = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b).saturating_mul(8)).collect::<Vec<u8>>();
+            let diff: Vec<u8> = diff.chunks(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+            for (name, rgba) in [("software", a), ("gpu", b), ("difference", &diff)] {
+                write_png(&format!("{dir}/{:05}-{name}.png", d.draw), d.width, d.height, rgba)?;
+            }
+        }
+    }
+    for n in notes {
+        println!("  note: {n}");
+    }
+    let s = t.speed(card, 3);
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / s.frames as f64;
+    println!(
+        "  {} draws a frame: software {:.2} ms, graphics card {:.2} ms ({:.2} ms of it recording)",
+        s.draws / s.frames,
+        ms(s.software),
+        ms(s.host),
+        ms(s.recording)
+    );
     Ok(())
 }
 
