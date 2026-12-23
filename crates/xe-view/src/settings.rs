@@ -72,6 +72,12 @@ impl Settings {
         }
     }
 
+    pub fn add_folders(&mut self, folders: Vec<PathBuf>) {
+        self.folders.extend(folders);
+        self.folders.sort();
+        self.folders.dedup();
+    }
+
     pub fn save(&self, home: &Path) -> Result<(), String> {
         let (path, part) = (home.join(FILE), home.join("settings.toml.part"));
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;

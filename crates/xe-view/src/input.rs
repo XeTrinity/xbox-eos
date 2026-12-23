@@ -103,6 +103,18 @@ impl Control {
     }
 }
 
+pub fn key_name(k: Key) -> &'static str {
+    match k {
+        Key::ArrowUp => "Up arrow",
+        Key::ArrowDown => "Down arrow",
+        Key::ArrowLeft => "Left arrow",
+        Key::ArrowRight => "Right arrow",
+        Key::PageUp => "Page Up",
+        Key::PageDown => "Page Down",
+        k => k.name(),
+    }
+}
+
 /// What a gamepad calls a button, where it is rather than what is written on
 /// it: that differs by maker.
 pub fn button_name(b: Button) -> &'static str {

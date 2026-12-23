@@ -87,6 +87,9 @@ pub fn install(ctx: &egui::Context) {
             w.corner_radius = 8.into();
             w.expansion = 0.0;
         }
+        // Tracks, boxes and dots, which lie on the ground of a button.
+        w.inactive.bg_fill = Color32::from_rgb(0x3A, 0x45, 0x57);
+        w.hovered.bg_fill = Color32::from_rgb(0x4A, 0x57, 0x6C);
         w.noninteractive.fg_stroke.color = INK;
     });
 }

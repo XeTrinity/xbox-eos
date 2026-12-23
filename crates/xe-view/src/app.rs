@@ -12,6 +12,7 @@ use crate::console::{Console, Launch};
 use crate::drives::{self, Drives};
 use crate::input::{Controls, Input};
 use crate::job::{self, Picked};
+use crate::options;
 use crate::library::{self, Library};
 use crate::settings::Settings;
 use crate::setup::Setup;
@@ -26,6 +27,7 @@ pub enum Page {
     Library,
     Drives,
     Setup,
+    Settings,
     /// The console's picture.
     Watch,
 }
@@ -54,6 +56,10 @@ pub enum Act {
     Forget(PathBuf),
     /// Show a file in the system's file manager.
     Reveal(PathBuf),
+    /// Open a folder in it.
+    Open(PathBuf),
+    /// Go through the library's folders again.
+    LookAgain,
     Say(String, bool),
     Fullscreen,
     Developer,
@@ -84,6 +90,9 @@ pub struct App {
     sound: Sound,
     input: Input,
     controls: Controls,
+    /// What is held, whether or not the console is told.
+    held_now: Controls,
+    options_page: options::Page,
     setup: Setup,
     library: Library,
     drives: Drives,
@@ -114,10 +123,7 @@ impl App {
         let ctx = &cc.egui_ctx;
         theme::install(ctx);
         let home = options.home.clone();
-        let (mut settings, trouble) = Settings::load(&home);
-        settings.software |= options.software;
-        settings.parallel &= !options.one_thread;
-        settings.strict |= options.strict;
+        let (settings, trouble) = Settings::load(&home);
         let mut sound = Sound::new(settings.mute || options.mute);
         sound.volume = settings.volume;
         let setup = Setup::new(&home);
@@ -128,6 +134,8 @@ impl App {
             sound,
             input: Input::new(),
             controls: Controls::default(),
+            held_now: Controls::default(),
+            options_page: options::Page::default(),
             setup,
             library: Library::default(),
             drives: Drives::default(),
@@ -181,7 +189,7 @@ impl App {
                 *to = f.clone();
             }
         }
-        b.strict = self.settings.strict;
+        b.strict = self.settings.strict || o.strict;
         b.trace_len = 0;
         b.disc = self.tray.clone();
         b.hdd = self.drive();
@@ -199,9 +207,10 @@ impl App {
     }
 
     fn start(&mut self, resume: Option<PathBuf>) {
-        let card = self.card.clone().filter(|_| !self.settings.software);
+        let card = self.card.clone().filter(|_| !self.settings.software && !self.options.software);
+        let parallel = self.settings.parallel && !self.options.one_thread;
         self.told.clear();
-        self.console.start(Launch { boot: self.boot(), resume, paused: self.options.paused, parallel: self.settings.parallel, card, script: self.options.script.clone() });
+        self.console.start(Launch { boot: self.boot(), resume, paused: self.options.paused, parallel, card, script: self.options.script.clone() });
         self.watch();
     }
 
@@ -217,7 +226,8 @@ impl App {
 
     fn keep_settings(&mut self) {
         self.settings.volume = self.sound.volume;
-        self.settings.mute = self.sound.mute;
+        // `--mute` is only for this once.
+        self.settings.mute = self.sound.mute && !self.options.mute;
         if let Err(e) = self.settings.save(&self.home) {
             self.say(format!("The settings could not be kept. {e}"), true);
         }
@@ -249,6 +259,7 @@ impl App {
                 }
                 self.set_fullscreen(ctx, false);
                 self.page = p;
+                self.options_page.leave();
                 self.look_at_drives(ctx);
             }
             Act::Watch => self.watch(),
@@ -319,6 +330,8 @@ impl App {
                 self.look_at_drives(ctx);
             }
             Act::Reveal(path) => library::reveal(&path),
+            Act::Open(folder) => library::open_folder(&folder),
+            Act::LookAgain => self.library.look(ctx, &self.home, &self.settings),
             Act::Say(text, bad) => self.say(text, bad),
             Act::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
             Act::Developer => {
@@ -460,6 +473,7 @@ impl App {
     /// user's attention.
     fn drive_controller(&mut self, ctx: &egui::Context) {
         let read = self.input.read(ctx, &self.settings);
+        self.held_now = read;
         let attends = self.page == Page::Watch && self.question.is_none() && !self.menu;
         if attends {
             ctx.memory_mut(|m| {
@@ -484,7 +498,7 @@ impl App {
             theme::horizon(&p, Rect::from_min_size(rect.left_top() + vec2(0.0, 18.0), vec2(26.0, 2.0)), 1.0);
             ui.label(RichText::new("xbox-eos").font(theme::title(24.0)));
             ui.add_space(18.0);
-            for (page, name) in [(Page::Library, "Library"), (Page::Drives, "Hard drives"), (Page::Setup, "Console")] {
+            for (page, name) in [(Page::Library, "Library"), (Page::Drives, "Hard drives"), (Page::Setup, "Console"), (Page::Settings, "Settings")] {
                 let here = self.page == page;
                 let text = RichText::new(name).font(if here { theme::bold(16.0) } else { egui::FontId::proportional(16.0) });
                 let r = ui.add(egui::Button::new(text.color(if here { INK } else { MUTED })).frame(false));
@@ -817,6 +831,18 @@ impl eframe::App for App {
                     Page::Drives => {
                         let (drive, on) = (self.drive(), self.console.holds_drives());
                         acts.extend(self.drives.show(ui, frame, &self.home, &mut self.settings, drive.as_deref(), on));
+                    }
+                    Page::Settings => {
+                        let world = options::World {
+                            home: &self.home,
+                            settings: &mut self.settings,
+                            sound: &mut self.sound,
+                            input: &self.input,
+                            controls: &self.held_now,
+                            card: self.card.as_ref().map(|c| c.name.as_str()),
+                            on: self.console.on(),
+                        };
+                        acts.extend(self.options_page.show(ui, frame, world));
                     }
                     _ => acts.extend(self.library.show(ui, frame, &self.home, &mut self.settings, self.console.on())),
                 });

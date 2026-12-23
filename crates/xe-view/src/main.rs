@@ -12,6 +12,8 @@ mod job;
 mod library;
 mod bench;
 mod machine;
+mod options;
+mod pad_view;
 mod perf;
 mod settings;
 mod setup;
@@ -139,6 +141,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
                             "library" => app::Page::Library,
                             "console" => app::Page::Setup,
                             "drives" => app::Page::Drives,
+                            "settings" => app::Page::Settings,
                             other => return Err(format!("there is no page {other}")),
                         })
                     }

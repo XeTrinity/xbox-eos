@@ -387,30 +387,37 @@ impl Collection {
     }
 
     /// Keep a copy of what the console needs in `dir`, under the names
-    /// [`crate::BootConfig::in_folder`] looks for. A different NAND backup that is
-    /// there already stays, under another name.
+    /// [`crate::BootConfig::in_folder`] looks for.
     pub fn store(&self, v: &Verdict, dir: &Path) -> Result<(), String> {
         let (Some(b), Some(rows), true) = (v.backup.map(|i| &self.backups[i]), v.rows, v.ready()) else {
             return Err("something is still missing".into());
         };
-        let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-        std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
-        let write = |name: &str, data: &[u8]| {
-            let (to, part) = (dir.join(name), dir.join(format!("{name}.part")));
-            std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, &to)).map_err(|e| failed(&to, e))
-        };
-        let nand = dir.join("nand.bin");
-        if std::fs::read(&nand).ok().as_ref() != Some(&b.raw) {
-            if nand.exists() {
-                let free = (1..).map(|n| dir.join(format!("nand-old-{n}.bin"))).find(|p| !p.exists()).unwrap();
-                std::fs::rename(&nand, &free).map_err(|e| failed(&free, e))?;
-            }
-            write("nand.bin", &b.raw)?;
-        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let listing: String = rows.iter().enumerate().map(|(i, r)| format!("fuseset {i:02}: {r:016X}\n")).collect();
-        write("fuses.txt", listing.as_bytes())?;
-        write("keys.toml", v.keys.write().as_bytes())
+        keep(dir, "nand", "bin", &b.raw)?;
+        keep(dir, "fuses", "txt", listing.as_bytes())?;
+        keep(dir, "keys", "toml", v.keys.write().as_bytes())
     }
+}
+
+/// Write a file whole or not at all. One of that name with something else in
+/// it stays, under another name.
+fn keep(dir: &Path, stem: &str, ending: &str, data: &[u8]) -> Result<(), String> {
+    let (to, part) = (dir.join(format!("{stem}.{ending}")), dir.join(format!("{stem}.{ending}.part")));
+    let write = || {
+        if to.exists() {
+            if std::fs::read(&to)? == data {
+                return Ok(());
+            }
+            let old = (1..).map(|n| dir.join(format!("{stem}-old-{n}.{ending}"))).find(|p| !p.exists()).unwrap();
+            std::fs::write(&part, data)?;
+            std::fs::rename(&to, old)?;
+        } else {
+            std::fs::write(&part, data)?;
+        }
+        std::fs::rename(&part, &to)
+    };
+    write().map_err(|e: std::io::Error| format!("{}: {e}", to.display()))
 }
 
 fn opens_loader(nand: &Nand, key: &Key) -> bool {
@@ -468,5 +475,19 @@ mod tests {
         assert!(c.typed("0011").is_err());
         assert!(c.typed("not a key").is_err());
         assert_eq!(c.typed("00 11 22 33 44 55 66 77").unwrap(), "security value");
+    }
+
+    #[test]
+    fn a_file_that_was_there_before_is_kept_under_another_name() {
+        let dir = std::env::temp_dir().join(format!("xe-boot-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in ["one", "one", "two", "three"] {
+            keep(&dir, "keys", "toml", text.as_bytes()).unwrap();
+        }
+        let mut all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        all.sort();
+        let all: Vec<_> = all.iter().map(|p| (p.file_name().unwrap().to_str().unwrap(), std::fs::read_to_string(p).unwrap())).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(all, [("keys-old-1.toml", "one".into()), ("keys-old-2.toml", "two".into()), ("keys.toml", "three".into())]);
     }
 }

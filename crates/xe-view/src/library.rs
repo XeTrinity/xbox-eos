@@ -112,9 +112,7 @@ impl Library {
         if let Some(folders) = job::take(&mut self.picking)
             && !folders.is_empty()
         {
-            s.folders.extend(folders);
-            s.folders.sort();
-            s.folders.dedup();
+            s.add_folders(folders);
             acts.push(Act::Keep);
             self.look(&ctx, home, s);
         }
@@ -339,6 +337,11 @@ fn backdrop(p: &egui::Painter, art: Rect, title: &str, bad: bool) {
 }
 
 /// Open the folder a file is in, with the file marked where that is possible.
+pub fn open_folder(path: &Path) {
+    let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
 pub fn reveal(path: &Path) {
     #[cfg(windows)]
     let _ = {
