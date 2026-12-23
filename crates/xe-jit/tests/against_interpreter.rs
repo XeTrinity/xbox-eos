@@ -1,7 +1,7 @@
 //! Random programs, run by the interpreter and by compiled code, must end
 //! in the same state.
 
-use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, TlbEntry, msr};
+use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, TlbEntry, irq, msr, spr};
 use xe_jit::{Found, Jit, Key, Mode, PAGE};
 use xe_state::State;
 
@@ -168,7 +168,7 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
                 _ => form(31, field, any(g), any(g), 32 << 1),
             }
         }
-        13 => match g.below(6) {
+        13 => match g.below(8) {
             0 => {
                 let xo = g.pick(&[257, 449, 193, 225, 33, 289, 129, 417]);
                 form(19, any(g), any(g), any(g), xo << 1)
@@ -176,6 +176,8 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
             1 => form(19, (g.below(8) as u32) << 2, (g.below(8) as u32) << 2, 0, 0),
             2 => form(31, reg(g), 0, 0, 19 << 1),
             3 => form(31, any(g), 0, 0, 144 << 1) | (g.below(256) as u32) << 12,
+            5 => form(31, any(g), 1, 0, 178 << 1),
+            6 => form(31, reg(g), 0, 0, 83 << 1),
             4 => {
                 let n = g.pick(&[1u32, 8, 9, 268, 272, 256, 26]);
                 form(31, reg(g), n & 31, n >> 5, 339 << 1)
@@ -210,11 +212,11 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
         17 => {
             let to = at as i64 + g.below(24) as i64 - 8;
             let d = ((to.clamp(0, LEN as i64) - at as i64) * 4) as u32;
-            if g.below(6) == 0 {
-                18 << 26 | d & 0x03FF_FFFC | (g.below(4) == 0) as u32
+            if g.below(4) == 0 {
+                18 << 26 | d & 0x03FF_FFFC | g.below(2) as u32
             } else {
                 let bo = g.pick(&[12, 4, 16, 18, 0, 2, 8, 10, 20]);
-                16 << 26 | bo << 21 | any(g) << 16 | d & 0xFFFC
+                16 << 26 | bo << 21 | any(g) << 16 | d & 0xFFFC | (g.below(6) == 0) as u32
             }
         }
         18 => {
@@ -286,6 +288,8 @@ fn setup(seed: u64) -> (Thread, Ram) {
         // Handlers skip the instruction: SRR0 += 4, rfid.
         ram.load_words(v, &[0x7FFA_02A6, 0x3BFF_0004, 0x7FFA_03A6, 0x4C00_0024]);
     }
+    // The same with HSRR0 and hrfid.
+    ram.load_words(0x980, &[0x7FFA_4AA6, 0x3BFF_0004, 0x7FFA_4BA6, 0x4C00_0224]);
     let dense = g.below(3) == 0;
     let prog: Vec<u32> = (0..LEN).map(|at| insn(&mut g, at, dense)).chain([0x4800_0000 | (-4 * LEN as i32) as u32 & 0x03FF_FFFC]).collect();
     ram.load_words(CODE, &prog);
@@ -322,6 +326,10 @@ fn setup(seed: u64) -> (Thread, Ram) {
     if g.below(16) == 0 {
         t.msr &= !msr::FP;
     }
+    if g.below(3) == 0 {
+        t.irq = g.pick(&[irq::EXTERNAL, irq::DECREMENTER, irq::HDECREMENTER, irq::HDECREMENTER]);
+        t.sprs[spr::LPCR as usize] |= g.below(2);
+    }
     t.pc = CODE;
     (t, Ram { flat: ram, heard: Vec::new() })
 }
@@ -331,7 +339,7 @@ fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut Ram, max: u64, budget: 
     while left > 0 {
         let limit = left.min(1 + budget.below(200));
         let mut step = true;
-        if let Some(at) = t.code_phys().and_then(|pa| ram.code_addr(pa)) {
+        if let Some(at) = t.code_phys().filter(|_| !t.interrupt_due()).and_then(|pa| ram.code_addr(pa)) {
             let key = Key { ea: t.pc, at, mode: Mode::of(t) };
             let code = loop {
                 if let Found::Code(c) = jit.find(t, key) {

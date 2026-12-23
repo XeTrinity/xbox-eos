@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use wgpu::{Features, Limits};
+use wgpu::{Backends, Features, Limits};
 
 /// What drawing has cost so far, for whoever looks for hold-ups.
 #[derive(Default, Debug)]
@@ -33,6 +33,10 @@ const NEEDED: Features = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
     .union(Features::FLOAT32_BLENDABLE)
     .union(Features::CLIP_DISTANCES)
     .union(Features::ADDRESS_MODE_CLAMP_TO_BORDER);
+
+/// OpenGL cannot do it, and NVIDIA's driver may hang when it is started while
+/// a thread ends.
+pub const BACKENDS: Backends = Backends::VULKAN.union(Backends::DX12).union(Backends::METAL);
 
 /// Whether an adapter can do what the renderer needs, or what it lacks.
 pub fn suits(adapter: &wgpu::Adapter) -> Result<(), String> {
@@ -81,10 +85,11 @@ impl Card {
     /// The fastest suitable card, through Vulkan if possible.
     pub fn open() -> Result<Card, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = BACKENDS;
         desc.flags = wgpu::InstanceFlags::from_build_config().with_env();
         let instance = wgpu::Instance::new(desc);
         let mut why = "no graphics card found".to_string();
-        let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL));
+        let mut all = pollster::block_on(instance.enumerate_adapters(BACKENDS));
         all.sort_by_key(rank);
         for adapter in all {
             if let Err(e) = suits(&adapter) {

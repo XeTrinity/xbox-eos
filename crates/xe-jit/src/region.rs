@@ -30,12 +30,16 @@ pub fn displacement(i: Insn) -> i64 {
     if i.opcd() == 18 { i.li() } else { i.bd() }
 }
 
+/// The word of the page a direct branch leads to, if it is in the page.
+fn target(at: usize, i: Insn) -> Option<usize> {
+    let t = at as i64 + displacement(i) / 4;
+    (!i.aa() && (0..PAGE as i64).contains(&t)).then_some(t as usize)
+}
+
 pub fn flow(at: usize, w: u32, real_mode_fetch: bool) -> Flow {
     let i = Insn(w);
-    let target = || {
-        let t = at as i64 + displacement(i) / 4;
-        (!i.aa() && !i.lk() && (0..PAGE as i64).contains(&t)).then_some(t as usize)
-    };
+    // Calls are not followed.
+    let target = || target(at, i).filter(|_| !i.lk());
     let always = i.bo() & 0x14 == 0x14;
     match i.opcd() {
         0 | 17 => Flow::Leave,
@@ -135,26 +139,62 @@ impl Region {
         r
     }
 
-    /// How many ways lead to each block, being entered from outside included.
-    pub fn ways_in(&self, words: &[u32; PAGE], real_mode_fetch: bool) -> Vec<u32> {
-        let mut n = vec![0; self.blocks.len()];
-        n[0] = 1;
-        let mut lead = |to: Option<usize>| {
-            if let Some(k) = to.and_then(|w| *self.at.get(w)?) {
-                n[k as usize] += 1;
-            }
-        };
-        for b in &self.blocks {
+    /// The blocks that lead to each block, for each way there. Calls count:
+    /// what they call may be in the region for another reason.
+    pub fn sources(&self, words: &[u32; PAGE], real_mode_fetch: bool) -> Vec<Vec<usize>> {
+        let mut from = vec![Vec::new(); self.blocks.len()];
+        for (k, b) in self.blocks.iter().enumerate() {
             let end = b.start + b.len;
             let (on, to) = match flow(end - 1, words[end - 1], real_mode_fetch) {
                 Flow::Next | Flow::MaybeLeave => (true, None),
-                Flow::Jump(t) => (false, t),
-                Flow::Branch(t) => (true, t),
+                Flow::Jump(_) => (false, target(end - 1, Insn(words[end - 1]))),
+                Flow::Branch(_) => (true, target(end - 1, Insn(words[end - 1]))),
                 Flow::Leave => (false, None),
             };
-            lead(on.then_some(end));
-            lead(to);
+            for w in on.then_some(end).into_iter().chain(to) {
+                if let Some(&Some(n)) = self.at.get(w) {
+                    from[n as usize].push(k);
+                }
+            }
         }
-        n
+        from
+    }
+}
+
+/// Where the budget is looked at. It has to cover everything up to the next
+/// such place, and no more than [`MAX_BLOCK`] instructions, as callers try
+/// small budgets.
+pub struct Budget {
+    /// Instructions since the last such place, 0 in blocks that are one.
+    pub before: Vec<usize>,
+    /// What it has to cover from there.
+    pub cover: Vec<usize>,
+}
+
+impl Budget {
+    pub fn new(blocks: &[Block], sources: &[Vec<usize>]) -> Budget {
+        fn before(k: usize, blocks: &[Block], sources: &[Vec<usize>], done: &mut [Option<(usize, usize)>]) -> (usize, usize) {
+            if let Some(b) = done[k] {
+                return b;
+            }
+            let b = match sources[k][..] {
+                [from] if k != 0 => {
+                    let (root, n) = before(from, blocks, sources, done);
+                    let n = n + blocks[from].len;
+                    if n + blocks[k].len <= MAX_BLOCK { (root, n) } else { (k, 0) }
+                }
+                _ => (k, 0),
+            };
+            done[k] = Some(b);
+            b
+        }
+        let mut done = vec![None; blocks.len()];
+        let mut r = Budget { before: Vec::new(), cover: vec![0; blocks.len()] };
+        for (k, b) in blocks.iter().enumerate() {
+            let (root, n) = before(k, blocks, sources, &mut done);
+            r.before.push(n);
+            r.cover[root] = r.cover[root].max(n + b.len);
+        }
+        r
     }
 }

@@ -15,7 +15,7 @@ use xe_cpu::Thread;
 use xe_cpu::d3d;
 use xe_cpu::insn::Insn;
 
-use crate::translate::{CR, Tr};
+use crate::translate::{CR, Tr, field};
 
 fn vd128(w: u32) -> usize {
     ((w >> 21 & 31) | (w >> 2 & 3) << 5) as usize
@@ -52,12 +52,12 @@ fn cast() -> MemFlagsData {
 impl Tr<'_, '_> {
     fn vget(&mut self, r: usize, ty: ir::Type) -> Value {
         let f = MemFlagsData::trusted().with_alias_region(Some(self.vectors));
-        self.b.ins().load(ty, f, self.thread, (offset_of!(Thread, vr) + 16 * r) as i32)
+        self.b.ins().load(ty, f, self.thread, field(offset_of!(Thread, vr) + 16 * r))
     }
 
     fn vset(&mut self, r: usize, v: Value) {
         let f = MemFlagsData::trusted().with_alias_region(Some(self.vectors));
-        self.b.ins().store(f, v, self.thread, (offset_of!(Thread, vr) + 16 * r) as i32);
+        self.b.ins().store(f, v, self.thread, field(offset_of!(Thread, vr) + 16 * r));
     }
 
     fn vbytes(&mut self, b: [u8; 16]) -> Value {
@@ -133,7 +133,7 @@ impl Tr<'_, '_> {
             }
             Mem::Lvewx | Mem::Stvewx => {
                 let at = self.b.ins().band_imm_u(ea, 12);
-                let top = self.imm((offset_of!(Thread, vr) + 16 * r + 12) as i64);
+                let top = self.imm(field(offset_of!(Thread, vr) + 16 * r + 12) as i64);
                 let at = self.b.ins().isub(top, at);
                 let slot = self.b.ins().iadd(self.thread, at);
                 let ea = self.b.ins().band_imm_s(ea, -4);
@@ -328,7 +328,7 @@ impl Tr<'_, '_> {
         self.b.ins().brif(any, set, &[], on, &[]);
         self.b.switch_to_block(set);
         let f = MemFlagsData::trusted().with_alias_region(Some(self.vectors));
-        let at = offset_of!(Thread, vscr) as i32;
+        let at = field(offset_of!(Thread, vscr));
         let old = self.b.ins().load(I32, f, self.thread, at);
         let new = self.b.ins().bor_imm_u(old, 1);
         self.b.ins().store(f, new, self.thread, at);

@@ -226,6 +226,7 @@ fn main() {
     // can go from one to the other.
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut wgpu_options.wgpu_setup {
+        new.instance_descriptor.backends = host::BACKENDS;
         let usual = new.device_descriptor.clone();
         new.device_descriptor = std::sync::Arc::new(move |a| if host::suits(a).is_ok() { host::descriptor(a) } else { usual(a) });
         new.native_adapter_selector = Some(std::sync::Arc::new(|all, surface| {
