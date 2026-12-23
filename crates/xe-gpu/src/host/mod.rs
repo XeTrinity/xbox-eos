@@ -48,7 +48,7 @@ use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
 use history::{History, Line};
-use pipeline::{Builders, Pixels, Shape};
+use pipeline::{Builders, Pixels, Queue, Shape};
 
 pub const MEMORY: u64 = 512 << 20;
 /// Bytes of a report of samples counted.
@@ -83,6 +83,82 @@ impl Program {
     }
 }
 
+#[derive(Default)]
+struct Programs {
+    all: Vec<Program>,
+    /// Vertex and pixel shaders by their words.
+    known: [FxHashMap<Vec<u32>, usize>; 2],
+}
+
+impl Programs {
+    fn get(&self, kind: Kind, words: &[u32]) -> Option<usize> {
+        self.known[(kind == Kind::Pixel) as usize].get(words).copied()
+    }
+
+    fn add(&mut self, kind: Kind, words: &[u32]) -> usize {
+        let shader = Arc::new(Shader::new(kind, words));
+        self.all.push(Program { textures: shader.textures().map(|t| t as u8).collect(), shader, code: Vec::new() });
+        self.known[(kind == Kind::Pixel) as usize].insert(words.to_vec(), self.all.len() - 1);
+        self.all.len() - 1
+    }
+}
+
+impl std::ops::Index<usize> for Programs {
+    type Output = Program;
+    fn index(&self, n: usize) -> &Program {
+        &self.all[n]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Programs {
+    fn index_mut(&mut self, n: usize) -> &mut Program {
+        &mut self.all[n]
+    }
+}
+
+/// What earlier runs have used.
+struct Earlier {
+    programs: Programs,
+    pipelines: FxHashMap<pipeline::Key, Receiver<pipeline::Pipeline>>,
+    history: History,
+}
+
+impl Earlier {
+    /// Start on its pipelines. None if there is no telling.
+    fn open(dir: &Path, builders: &Queue) -> Option<Earlier> {
+        let (mut history, lines) = History::open(dir).ok()??;
+        let (mut programs, mut pipelines) = (Programs::default(), FxHashMap::default());
+        let mut numbers = Vec::new();
+        for line in lines {
+            let (kind, words) = match line {
+                Line::Vertex(w) => (Kind::Vertex, w),
+                Line::Pixel(w) => (Kind::Pixel, w),
+                Line::Pipeline(mut key) => {
+                    let Some(&vertex) = numbers.get(key.vertex as usize) else { continue };
+                    let mut part = |n: usize, volumes| {
+                        let p: &mut Program = &mut programs[n];
+                        (p.code(volumes), p.shader.exports)
+                    };
+                    let vs = part(vertex, key.volumes[0]);
+                    key.vertex = vertex as u32;
+                    let mut ps = Default::default();
+                    if let Some(p) = &mut key.pixels {
+                        let Some(&pixel) = numbers.get(p.id as usize) else { continue };
+                        p.id = pixel as u32;
+                        ps = part(pixel, key.volumes[1]);
+                    }
+                    pipelines.entry(key).or_insert_with(|| builders.start(key, vs, ps));
+                    continue;
+                }
+            };
+            let n = programs.get(kind, &words).unwrap_or_else(|| programs.add(kind, &words));
+            history.number(n);
+            numbers.push(n);
+        }
+        Some(Earlier { programs, pipelines, history })
+    }
+}
+
 /// Where a texture is in memory.
 struct Source {
     ranges: Vec<(usize, usize)>,
@@ -94,15 +170,14 @@ pub struct Host {
     card: Card,
     pages: Pages,
     sources: FxHashMap<[u32; 6], Source>,
-    programs: Vec<Program>,
-    /// Vertex and pixel shaders by their words.
-    known: [FxHashMap<Vec<u32>, usize>; 2],
+    programs: Programs,
     pipelines: FxHashMap<pipeline::Key, usize>,
     builders: Builders,
     /// Pipelines an earlier run has used and this one not yet.
     ahead: FxHashMap<pipeline::Key, Receiver<pipeline::Pipeline>>,
-    /// Where to find those, until the first draw.
+    /// Where to find those, until [`Host::prepare`].
     pub cache: Option<PathBuf>,
+    earlier: Option<Receiver<Option<Earlier>>>,
     history: Option<History>,
     /// Whether to go on without objects whose shaders are not built yet.
     pub hasty: bool,
@@ -149,11 +224,11 @@ impl Host {
             card,
             pages: Pages::new(MEMORY as usize),
             sources: Default::default(),
-            programs: Vec::new(),
-            known: Default::default(),
+            programs: Default::default(),
             pipelines: Default::default(),
             ahead: Default::default(),
             cache: None,
+            earlier: None,
             history: None,
             hasty: false,
             counting: false,
@@ -355,7 +430,7 @@ impl Host {
 
     /// Replace the content of EDRAM.
     pub fn load_edram(&mut self, edram: &Edram) {
-        self.push(Work::LoadEdram(edram.copy().iter().flat_map(|w| w.to_le_bytes()).collect()));
+        self.push(Work::LoadEdram(edram.copy()));
     }
 
     /// Have a target hold some rows, as if something small was drawn there.
@@ -371,53 +446,28 @@ impl Host {
     }
 
     fn program(&mut self, kind: Kind, words: &[u32]) -> usize {
-        let k = (kind == Kind::Pixel) as usize;
-        if let Some(&n) = self.known[k].get(words) {
+        if let Some(n) = self.programs.get(kind, words) {
             return n;
         }
-        let shader = Arc::new(Shader::new(kind, words));
+        let n = self.programs.add(kind, words);
+        let shader = self.programs[n].shader.clone();
         for u in &shader.unsupported {
             self.note(format!("shader: {u}"));
         }
-        self.programs.push(Program { textures: shader.textures().map(|t| t as u8).collect(), shader, code: Vec::new() });
-        self.known[k].insert(words.to_vec(), self.programs.len() - 1);
-        self.programs.len() - 1
+        n
     }
 
-    /// Start on the pipelines earlier runs have used.
-    fn build_ahead(&mut self, dir: &Path) {
-        let Ok(Some((mut history, lines))) = History::open(dir) else { return };
-        // Those of other games are of no interest here.
-        let notes = std::mem::take(&mut self.notes);
-        let mut programs = Vec::new();
-        for line in lines {
-            let (kind, words) = match line {
-                Line::Vertex(w) => (Kind::Vertex, w),
-                Line::Pixel(w) => (Kind::Pixel, w),
-                Line::Pipeline(mut key) => {
-                    let Some(&vertex) = programs.get(key.vertex as usize) else { continue };
-                    let mut part = |n: usize, volumes| {
-                        let p: &mut Program = &mut self.programs[n];
-                        (p.code(volumes), p.shader.exports)
-                    };
-                    let vs = part(vertex, key.volumes[0]);
-                    key.vertex = vertex as u32;
-                    let mut ps = Default::default();
-                    if let Some(p) = &mut key.pixels {
-                        let Some(&pixel) = programs.get(p.id as usize) else { continue };
-                        p.id = pixel as u32;
-                        ps = part(pixel, key.volumes[1]);
-                    }
-                    self.ahead.entry(key).or_insert_with(|| self.builders.start(key, vs, ps));
-                    continue;
-                }
-            };
-            let n = self.program(kind, &words);
-            history.number(n);
-            programs.push(n);
+    /// Get ready for the first draw on another thread. Not to be called
+    /// before the machine runs: the one it replaces may still use the cache.
+    pub fn prepare(&mut self) {
+        let Some(dir) = self.cache.take() else { return };
+        let (builders, (done, earlier)) = (self.builders.queue(), channel());
+        let work = move || {
+            let _ = done.send(Earlier::open(&dir, &builders));
+        };
+        if std::thread::Builder::new().name("shader history".into()).spawn(work).is_ok() {
+            self.earlier = Some(earlier);
         }
-        self.notes = notes;
-        self.history = Some(history);
     }
 
     /// Carry out one draw. Memory must have no stale data the card wrote in
@@ -428,8 +478,11 @@ impl Host {
         if !(4..=6).contains(&mode) || mode != 6 && !writes {
             return Ok(());
         }
-        if let Some(dir) = self.cache.take() {
-            self.build_ahead(&dir);
+        self.prepare();
+        if let Some(e) = self.earlier.take().and_then(|e| e.recv().ok().flatten()) {
+            self.programs = e.programs;
+            self.ahead = e.pipelines;
+            self.history = Some(e.history);
         }
         let vertex = self.program(Kind::Vertex, &code[0]);
         if mode == 6 {

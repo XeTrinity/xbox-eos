@@ -81,7 +81,11 @@ struct Waiting {
 
 /// Threads that build pipelines. The first use of one can take the graphics
 /// driver a tenth of a second, and a new scene wants dozens at once.
-pub struct Builders(Arc<(Mutex<Waiting>, Condvar)>);
+pub struct Builders(Queue);
+
+/// The way to them for other threads.
+#[derive(Clone)]
+pub struct Queue(Arc<(Mutex<Waiting>, Condvar)>);
 
 impl Builders {
     pub fn new(d: &Device) -> Builders {
@@ -104,9 +108,15 @@ impl Builders {
             };
             std::thread::Builder::new().name("shaders".into()).spawn(work).expect("a thread to build shaders on");
         }
-        Builders(shared)
+        Builders(Queue(shared))
     }
 
+    pub fn queue(&self) -> Queue {
+        self.0.clone()
+    }
+}
+
+impl Queue {
     pub fn start(&self, key: Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Receiver<Pipeline> {
         let (done, pipeline) = channel();
         self.0.0.lock().unwrap().jobs.push_back((key, vs, ps, done));
@@ -123,10 +133,18 @@ impl Builders {
     }
 }
 
+impl std::ops::Deref for Builders {
+    type Target = Queue;
+    fn deref(&self) -> &Queue {
+        &self.0
+    }
+}
+
 impl Drop for Builders {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().over = true;
-        self.0.1.notify_all();
+        let shared = &self.0.0;
+        shared.0.lock().unwrap().over = true;
+        shared.1.notify_all();
     }
 }
 
