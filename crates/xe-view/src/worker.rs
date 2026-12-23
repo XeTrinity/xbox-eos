@@ -10,7 +10,7 @@ use crate::input::Controls;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
 use xe_gpu::scanout::Front;
-use xe_machine::{Machine, Stage, Stop};
+use xe_machine::{Machine, Stage, Stop, disc::Disc, tray};
 
 pub enum Cmd {
     Run,
@@ -22,6 +22,10 @@ pub enum Cmd {
     /// Plug the controller in or pull it out.
     Plug(bool),
     Controls(Controls),
+    /// Press the eject button.
+    Eject,
+    /// Change what is in the tray.
+    Disc(Option<PathBuf>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +99,18 @@ pub struct Snapshot {
     pub threads: Vec<ThreadView>,
     pub uart: String,
     pub plugged: bool,
+    pub drives: Drives,
+}
+
+/// The console's drives.
+#[derive(Clone, Default)]
+pub struct Drives {
+    pub tray_open: bool,
+    pub disc: Option<String>,
+    pub disc_read: u64,
+    /// Bytes read and written, when a hard drive is attached.
+    pub hdd: Option<[u64; 2]>,
+    pub trouble: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -143,6 +159,7 @@ impl Default for Snapshot {
             threads: Vec::new(),
             uart: String::new(),
             plugged: false,
+            drives: Drives::default(),
         }
     }
 }
@@ -236,10 +253,25 @@ impl Session {
     }
 }
 
-/// Replace the session's machine with a saved one.
+/// Move the hard drive and the disc from one machine to another.
+fn swap_drives(a: &mut Session, b: &mut Session) {
+    std::mem::swap(&mut a.m.soc.hdd.unit.image, &mut b.m.soc.hdd.unit.image);
+    std::mem::swap(&mut a.m.soc.dvd.unit.disc, &mut b.m.soc.dvd.unit.disc);
+}
+
+/// Replace the session's machine with a saved one. The drives stay: `cfg`
+/// must not name them, since the old machine still holds their files.
 fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String> {
     let mut new = start(cfg)?;
-    new.m.load_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    swap_drives(s, &mut new);
+    if let Err(e) = new.m.load_file(path) {
+        let unit = &mut new.m.soc.dvd.unit;
+        if let Some(Some(disc)) = unit.next.take() {
+            unit.disc = Some(disc);
+        }
+        swap_drives(s, &mut new);
+        return Err(format!("{}: {e}", path.display()));
+    }
     new.message = format!("resumed {}", path.display());
     // Codes from before the save have no arrival time.
     new.post_seen = new.m.soc.post.iter().map(|&c| (c, 0, Stage::Other)).collect();
@@ -269,6 +301,7 @@ fn start_or_wait(
 
 fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
     let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+    let cfg = Config { boot: BootConfig { hdd: None, disc: None, ..cfg.boot }, ..cfg };
     if let Some(p) = resume
         && let Err(e) = resume_from(&mut s, &cfg, &p)
     {
@@ -314,7 +347,9 @@ fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, s
                     }
                 }
                 Cmd::Reset => {
-                    let Some(new) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+                    let Some(mut new) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
+                    swap_drives(&mut s, &mut new);
+                    new.m.soc.dvd.unit.next = s.m.soc.dvd.unit.next.take();
                     s = new;
                     running = autorun;
                     window = (Instant::now(), 0);
@@ -334,6 +369,15 @@ fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, s
                     frames = (Instant::now(), s.m.soc.gpu.swaps);
                 }
                 Cmd::Plug(on) => s.m.soc.plug_pad(on),
+                Cmd::Eject => s.m.soc.press_eject(),
+                Cmd::Disc(None) => s.m.soc.change_disc(None),
+                Cmd::Disc(Some(p)) => match Disc::open(&p) {
+                    Ok(d) => {
+                        s.message = format!("inserted {}", p.display());
+                        s.m.soc.change_disc(Some(d));
+                    }
+                    Err(e) => s.message = format!("{}: {e}", p.display()),
+                },
                 Cmd::Controls(c) => s.m.soc.usb.pad.set(c.buttons, c.triggers, c.sticks),
             }
         }
@@ -486,5 +530,12 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             .collect(),
         uart: String::from_utf8_lossy(&m.soc.uart_out[m.soc.uart_out.len().saturating_sub(2000)..]).into_owned(),
         plugged: m.soc.usb.plugged(),
+        drives: Drives {
+            tray_open: m.soc.smc.tray.state != tray::state::CLOSED,
+            disc: m.soc.dvd.unit.disc.as_ref().map(|d| d.path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+            disc_read: m.soc.dvd.read_bytes,
+            hdd: m.soc.hdd.unit.image.is_some().then_some([m.soc.hdd.read_bytes, m.soc.hdd.written_bytes]),
+            trouble: m.soc.hdd.unit.trouble.iter().chain(&m.soc.dvd.unit.trouble).cloned().collect(),
+        },
     }
 }

@@ -5,7 +5,7 @@ use xe_cpu::insn::Insn;
 
 /// Instructions in one page.
 pub const PAGE: usize = 1024;
-const MAX_INSNS: usize = 192;
+const MAX_INSNS: usize = 96;
 /// Each block needs the budget for all of it, so long runs are split.
 const MAX_BLOCK: usize = 32;
 

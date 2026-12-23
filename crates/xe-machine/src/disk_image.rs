@@ -1,0 +1,209 @@
+//! The file behind the emulated hard drive: the drive's sectors from the
+//! start of the file, then one 4 KB page that marks it as made here.
+//!
+//! Only files with that page are ever opened for writing, so a dump of a
+//! real drive (or any other file) named by mistake is refused.
+//!
+//! A save state is only good for the drive contents it was saved with: the
+//! console keeps parts of the file system in memory. The page therefore
+//! holds a generation number that changes with the first write after every
+//! open and save, and a state remembers it.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use xe_state::State;
+
+pub const SECTOR: usize = 512;
+const CHUNK: u64 = 4096;
+const TRAILER: u64 = 4096;
+const MAGIC: &[u8; 16] = b"XBOX-EOS DISK 1\n";
+
+pub struct DiskImage {
+    file: File,
+    pub sectors: u64,
+    pub serial: [u8; 20],
+    id: u64,
+    generation: u64,
+    /// Whether the generation still describes what a state might have saved.
+    sealed: Cell<bool>,
+    /// Writes since the drive was attached, when they must not reach the
+    /// file.
+    scratch: Option<BTreeMap<u64, Vec<u8>>>,
+}
+
+fn invalid(what: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, what)
+}
+
+fn unique() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::hash::RandomState::new().build_hasher().finish()
+}
+
+#[cfg(windows)]
+fn make_sparse(file: &File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
+    let mut n = 0;
+    // SAFETY: the handle is open for the whole call and no buffers are passed.
+    let ok = unsafe { DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, null(), 0, null_mut(), 0, &mut n, null_mut()) };
+    if ok == 0 { Err(Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+fn make_sparse(_: &File) -> Result<()> {
+    Ok(())
+}
+
+impl DiskImage {
+    /// Make a blank drive. Never replaces a file.
+    pub fn create(path: &Path, sectors: u64) -> Result<()> {
+        let sectors = sectors & !(CHUNK / SECTOR as u64 - 1);
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        make_sparse(&file)?;
+        file.set_len(sectors * SECTOR as u64 + TRAILER)?;
+        let id = unique();
+        let serial = format!("EOS{id:017x}").into_bytes().try_into().unwrap();
+        let mut d = DiskImage { file, sectors, serial, id, generation: unique(), sealed: Cell::new(true), scratch: None };
+        d.mark()?;
+        d.write(crate::disk::SECURITY_SECTOR, &crate::disk::security_sector(&d.serial, sectors))?;
+        d.file.sync_all()
+    }
+
+    /// Open a drive made by [`DiskImage::create`]. With `scratch`, writes
+    /// are kept in memory and the file stays as it is.
+    pub fn open(path: &Path, scratch: bool) -> Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(!scratch).open(path)?;
+        let len = file.metadata()?.len();
+        let not_ours = || invalid("not a drive image made by `xeos disk create`; refusing to use it");
+        let sectors = len.checked_sub(TRAILER).filter(|n| n.is_multiple_of(CHUNK)).ok_or_else(not_ours)? / SECTOR as u64;
+        let mut t = [0u8; 60];
+        file.seek(SeekFrom::Start(len - TRAILER))?;
+        file.read_exact(&mut t)?;
+        let word = |at: usize| u64::from_le_bytes(t[at..at + 8].try_into().unwrap());
+        if &t[..16] != MAGIC || word(16) != sectors {
+            return Err(not_ours());
+        }
+        let locked = if scratch { file.try_lock_shared() } else { file.try_lock() };
+        locked.map_err(|_| Error::new(ErrorKind::WouldBlock, "the drive image is in use by another emulator"))?;
+        Ok(DiskImage {
+            sectors,
+            serial: t[40..60].try_into().unwrap(),
+            id: word(24),
+            generation: word(32),
+            sealed: Cell::new(true),
+            scratch: scratch.then(BTreeMap::new),
+            file,
+        })
+    }
+
+    fn mark(&mut self) -> Result<()> {
+        let mut t = vec![0u8; TRAILER as usize];
+        t[..16].copy_from_slice(MAGIC);
+        for (at, v) in [(16, self.sectors), (24, self.id), (32, self.generation)] {
+            t[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        t[40..60].copy_from_slice(&self.serial);
+        self.file.seek(SeekFrom::Start(self.sectors * SECTOR as u64))?;
+        self.file.write_all(&t)
+    }
+
+    fn check(&self, lba: u64, len: usize) -> Result<()> {
+        if !len.is_multiple_of(SECTOR) || lba.checked_add((len / SECTOR) as u64).is_none_or(|end| end > self.sectors) {
+            return Err(invalid("past the end of the drive"));
+        }
+        Ok(())
+    }
+
+    pub fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
+        self.check(lba, out.len())?;
+        let from = lba * SECTOR as u64;
+        self.file.seek(SeekFrom::Start(from))?;
+        self.file.read_exact(out)?;
+        if let Some(kept) = &self.scratch {
+            for (chunk, at, n, o) in pieces(from, out.len()) {
+                if let Some(c) = kept.get(&chunk) {
+                    out[o..o + n].copy_from_slice(&c[at..at + n]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, lba: u64, data: &[u8]) -> Result<()> {
+        self.check(lba, data.len())?;
+        let from = lba * SECTOR as u64;
+        if let Some(kept) = &mut self.scratch {
+            for (chunk, at, n, o) in pieces(from, data.len()) {
+                if let std::collections::btree_map::Entry::Vacant(e) = kept.entry(chunk) {
+                    let mut c = vec![0; CHUNK as usize];
+                    self.file.seek(SeekFrom::Start(chunk * CHUNK))?;
+                    self.file.read_exact(&mut c)?;
+                    e.insert(c);
+                }
+                kept.get_mut(&chunk).unwrap()[at..at + n].copy_from_slice(&data[o..o + n]);
+            }
+            return Ok(());
+        }
+        if self.sealed.get() {
+            self.generation = unique();
+            self.mark()?;
+            self.sealed.set(false);
+        }
+        self.file.seek(SeekFrom::Start(from))?;
+        self.file.write_all(data)
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if self.scratch.is_some() { Ok(()) } else { self.file.sync_data() }
+    }
+}
+
+/// Split a byte range into (chunk, offset in it, length, offset in the
+/// range).
+fn pieces(from: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize, usize)> {
+    let mut done = 0;
+    std::iter::from_fn(move || {
+        let at = from + done as u64;
+        let within = (at % CHUNK) as usize;
+        let n = (CHUNK as usize - within).min(len - done);
+        let piece = (at / CHUNK, within, n, done);
+        done += n;
+        (n > 0).then_some(piece)
+    })
+}
+
+impl State for DiskImage {
+    fn save(&self, w: &mut dyn Write) -> Result<()> {
+        self.sealed.set(true);
+        self.id.save(w)?;
+        self.generation.save(w)?;
+        self.scratch.save(w)
+    }
+    fn load(&mut self, r: &mut dyn Read) -> Result<()> {
+        let (mut id, mut generation) = (0u64, 0u64);
+        id.load(r)?;
+        generation.load(r)?;
+        let mut kept: Option<BTreeMap<u64, Vec<u8>>> = None;
+        kept.load(r)?;
+        if id != self.id {
+            return Err(xe_state::bad("made with another hard drive"));
+        }
+        if generation != self.generation {
+            return Err(xe_state::bad("the hard drive has been written to since; use a copy of the drive made with the state"));
+        }
+        if kept.as_ref().is_some_and(|k| !k.is_empty()) && self.scratch.is_none() {
+            return Err(xe_state::bad("made with a scratch hard drive (--hdd-scratch)"));
+        }
+        if self.scratch.is_some() {
+            self.scratch = Some(kept.unwrap_or_default());
+        }
+        self.sealed.set(true);
+        Ok(())
+    }
+}

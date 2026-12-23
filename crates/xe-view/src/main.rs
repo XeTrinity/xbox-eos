@@ -1,7 +1,12 @@
 //! xe-view: watch the emulated console boot from the user's own NAND.
 //!
 //! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax]
+//!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
+//!
+//! `--hdd` attaches a hard drive made by `xeos disk create`; with
+//! `--hdd-scratch` nothing is written to its file. A state made with a hard
+//! drive only loads while the drive's contents are the same.
 //!
 //! `--load` resumes a state saved here or with `xeos boot --save`.
 //! `--snap` saves a screenshot of the window after the given time and exits.
@@ -12,6 +17,9 @@
 //!
 //! A gamepad on this computer works as the console's controller. So do the
 //! keys listed under the picture; P pulls the controller out or plugs it in.
+//!
+//! E presses the console's eject button. Drop an .iso on the window to put
+//! that disc in the drive.
 
 mod input;
 mod worker;
@@ -75,6 +83,15 @@ fn main() -> eframe::Result {
                 resume = Some(val(i).into());
                 i += 1;
             }
+            "--hdd" => {
+                cfg.hdd = Some(val(i).into());
+                i += 1;
+            }
+            "--hdd-scratch" => cfg.hdd_scratch = true,
+            "--disc" => {
+                cfg.disc = Some(val(i).into());
+                i += 1;
+            }
             "--keys" => {
                 cfg.keys = val(i).into();
                 i += 1;
@@ -97,7 +114,7 @@ fn main() -> eframe::Result {
                 i += 1;
             }
             other => {
-                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax] [--renderer gpu|software] [--load FILE.state]");
+                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--load FILE.state]");
                 std::process::exit(2);
             }
         }
@@ -234,6 +251,13 @@ impl eframe::App for Viewer {
             self.send(Cmd::Plug(!s.plugged));
         }
 
+        if ui.input(|i| i.key_pressed(egui::Key::E)) {
+            self.send(Cmd::Eject);
+        }
+        if let Some(p) = ui.input(|i| i.raw.dropped_files.last().map(|f| f.path().to_path_buf())) {
+            self.send(Cmd::Disc(Some(p)));
+        }
+
         // Keyboard.
         let (space, step, step_k, reset) = ui.input(|i| {
             (
@@ -325,6 +349,7 @@ impl eframe::App for Viewer {
                 ui.selectable_value(&mut self.tab, Tab::Machine, "Machine");
                 let (word, col) = if s.plugged { ("controller plugged in", TEAL) } else { ("no controller", DIM) };
                 ui.label(RichText::new(format!("{word} (P)")).size(11.0).color(col));
+                self.drives(ui, &s.drives);
                 ui.label(RichText::new("Tab switches, F shows only the screen").size(11.0).color(DIM));
             });
             ui.add_space(6.0);
@@ -395,6 +420,18 @@ impl Viewer {
         if !self.only_screen {
             let note = format!("{}x{}  {:.1} frames per second", f.width, f.height, s.fps);
             p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, note, FontId::monospace(11.0), DIM);
+        }
+    }
+
+    fn drives(&self, ui: &mut egui::Ui, d: &worker::Drives) {
+        let button = if d.tray_open { "Close tray (E)" } else { "Open tray (E)" };
+        if ui.small_button(button).clicked() {
+            self.send(Cmd::Eject);
+        }
+        let disc = d.disc.as_deref().unwrap_or("no disc, drop an .iso here");
+        ui.label(RichText::new(disc).size(11.0).color(if d.disc.is_some() { TEAL } else { DIM }));
+        if d.disc.is_some() && ui.small_button("Take out").clicked() {
+            self.send(Cmd::Disc(None));
         }
     }
 
@@ -640,6 +677,17 @@ fn devices(ui: &mut egui::Ui, s: &Snapshot) {
         for m in s.smc.iter().take(12) {
             let col = if m.starts_with("CPU") { BLUE } else { TEAL };
             ui.add(egui::Label::new(mono(m, col).size(11.0)).truncate());
+        }
+    });
+
+    let d = &s.drives;
+    section(ui, "Drives", "");
+    card(ui, |ui| {
+        let hdd = d.hdd.map_or("no hard drive".into(), |[r, w]| format!("hard drive: {}B read, {}B written", human(r), human(w)));
+        ui.label(mono(hdd, if d.hdd.is_some() { TEXT } else { DIM }));
+        ui.label(mono(format!("DVD drive: {}B read", human(d.disc_read)), TEXT));
+        for t in &d.trouble {
+            ui.label(mono(t, RED));
         }
     });
 

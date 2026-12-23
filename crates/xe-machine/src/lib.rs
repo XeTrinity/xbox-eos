@@ -5,9 +5,15 @@
 //! address no device claims stops the machine (in strict mode), so every
 //! halt names the next piece of hardware to build.
 
+pub mod ata;
 pub mod code;
+pub mod disc;
+pub mod disk;
+pub mod disk_image;
 pub mod display;
 pub mod dma;
+pub mod dvd;
+pub mod dvd_auth;
 pub mod edram_link;
 pub mod enet;
 pub mod fuses;
@@ -17,8 +23,10 @@ pub mod hle;
 pub mod iic;
 pub mod pad;
 pub mod pci;
+pub mod sata;
 pub mod sfcx;
 pub mod soc;
+pub mod tray;
 pub mod usb;
 pub mod xsm3;
 
@@ -32,7 +40,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0003;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0020;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -51,6 +59,7 @@ pub const CLOCK_PERIOD: u64 = 50_000;
 pub const INSNS_PER_TICK: u64 = 16;
 /// A slice this short that ends in a spin-wait hint counts as idle.
 const SPIN_SLICE: u64 = 64;
+const STAGE_EVERY: u64 = 1 << 16;
 /// Most ticks to skip when every thread spins and the clock is off.
 const SPIN_SKIP: u64 = 10_000;
 /// The PCI bridge interrupt the clock uses.
@@ -118,6 +127,8 @@ pub struct Machine {
     pub jit: Option<Jit>,
     /// The code map's epoch and the number of hooks compiled code goes by.
     jit_for: (u64, usize),
+    /// When recompiled code was last sampled for `stage`.
+    stage_at: u64,
 }
 
 /// One recorded call.
@@ -273,6 +284,7 @@ impl Machine {
             recompile: true,
             jit: None,
             jit_for: (0, 0),
+            stage_at: 0,
         };
         for core in 0..THREADS / 2 {
             m.update_ctrl(core);
@@ -351,7 +363,13 @@ impl Machine {
             && breakpoints.is_empty()
             && self.soc.watch.is_none();
         if recompile {
-            self.note_stage(t);
+            if start.abs_diff(self.stage_at) >= STAGE_EVERY {
+                self.stage_at = start;
+                self.note_stage(t);
+            }
+            if let Some(j) = &mut self.jit {
+                j.poll(false);
+            }
         }
         // Compiled code starts where straight-line code does.
         let mut inside = false;
@@ -391,7 +409,7 @@ impl Machine {
             if !self.hooks.is_empty() && hle::maybe_at(self, pc) && hle::fire(self, t, pc) {
                 continue;
             }
-            if self.icount & 0xFF == 0 || self.stages.is_empty() {
+            if (!recompile && self.icount & 0xFF == 0) || self.stages.is_empty() {
                 self.note_stage(t);
             }
             let before = self.cpus[t].icount;
@@ -462,7 +480,8 @@ impl Machine {
             self.note_stage(t);
         }
         if self.jit.is_none() {
-            match Jit::new() {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
+            match Jit::new(threads) {
                 Ok(j) => self.jit = Some(j),
                 Err(e) => {
                     self.hle_log.push((self.icount, format!("no recompiler: {e}")));
@@ -497,22 +516,20 @@ impl Machine {
         let key = Key { ea: c.pc, at: self.soc.code_addr(pa)?, mode: Mode::of(c) };
         let code = match jit.find(key) {
             Found::Code(code) => code,
-            Found::None { hot: false } => return None,
-            Found::None { hot: true } => {
-                let page = soc::unalias(pa) & !0xFFF;
-                let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
-                let hooks = &self.hooks;
-                let lines = jit.compile(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64))?;
-                if self.soc.code.add(key.at, lines) {
-                    // Stores to the page have to be seen from now on.
-                    for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
-                        f.write = 0;
+            Found::None { hot } => {
+                if hot {
+                    let page = soc::unalias(pa) & !0xFFF;
+                    let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
+                    let hooks = &self.hooks;
+                    let lines = jit.request(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64))?;
+                    if self.soc.code.add(key.at, lines) {
+                        // Stores to the page have to be seen from now on.
+                        for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
+                            f.write = 0;
+                        }
                     }
                 }
-                match jit.find(key) {
-                    Found::Code(code) => code,
-                    Found::None { .. } => return None,
-                }
+                return None;
             }
         };
         Some(jit.run(code, &mut self.cpus[t], &mut self.soc, limit))
@@ -560,6 +577,9 @@ impl Machine {
         if let Some(n) = self.soc.usb.next_event() {
             soonest = soonest.min(n);
         }
+        if let Some(n) = self.soc.sata_next_event() {
+            soonest = soonest.min(n);
+        }
         for t in 0..THREADS {
             let dec = self.cpus[t].sprs[spr::DEC as usize] as u32 as i32;
             if dec >= 0 && (self.cpus[t].running || self.wakes_on_dec(t)) {
@@ -578,6 +598,7 @@ impl Machine {
         self.clock(ticks);
         self.soc.display_tick(ticks);
         self.soc.usb_tick(ticks);
+        self.soc.sata_tick(ticks);
         self.gpu_acc += ticks;
         if self.gpu_acc >= GPU_POLL {
             self.gpu_acc = 0;
@@ -733,7 +754,7 @@ impl Machine {
             .filter(|&d| d >= 0)
             .map(|d| d as u64 + 1)
             .min();
-        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), dec].into_iter().flatten().collect();
+        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), self.soc.sata_next_event(), dec].into_iter().flatten().collect();
         waits.sort();
         let mut gone = 0;
         for w in waits {
@@ -762,6 +783,9 @@ impl Machine {
             self.stages.push((self.icount, st));
             if st == Stage::Hypervisor {
                 hle::trust_hv_signature_checks(self);
+            }
+            if st == Stage::Kernel && self.soc.hdd.unit.image.is_some() {
+                hle::trust_own_disk(self);
             }
         }
     }
@@ -902,4 +926,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, jit, jit_for });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, jit, jit_for, stage_at });

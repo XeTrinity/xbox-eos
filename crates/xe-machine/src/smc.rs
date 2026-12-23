@@ -86,6 +86,7 @@ pub struct Smc {
     /// Another reply followed the one just read: announce it once the
     /// current interrupt is acknowledged.
     more: bool,
+    pub tray: crate::tray::Tray,
 }
 
 impl Smc {
@@ -171,6 +172,18 @@ impl Smc {
         self.irq_request = true;
     }
 
+    pub fn move_tray(&mut self, open: bool) {
+        if let Some(state) = self.tray.drive(open) {
+            self.reply(&[0x83, state]);
+        }
+    }
+
+    pub fn tick(&mut self, ticks: u64) {
+        if let Some(state) = self.tray.tick(ticks) {
+            self.reply(&[0x83, state]);
+        }
+    }
+
     fn command(&mut self, msg: [u8; 16]) {
         self.log.push(SmcMessage { to_smc: true, bytes: msg });
         match msg[0] {
@@ -185,7 +198,7 @@ impl Smc {
             // Four little-endian 16-bit temperatures (CPU, GPU, memory,
             // board), 8.8 fixed point around 45 C.
             0x07 => self.reply(&[0x07, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D]),
-            0x0A => self.reply(&[0x0A, 0x60]),
+            0x0A => self.reply(&[0x0A, self.tray.state]),
             0x0F => self.reply(&[0x0F, 0x54]),
             0x11 => self.reply(&[0x11, 0x00]),
             0x12 => self.reply(&[0x12, 0x41, 0x02, 0x03]),
@@ -195,6 +208,7 @@ impl Smc {
             // (no fault bits). The kernel waits for it before it starts
             // the first title.
             0x90 => self.reply(&[0x83, 0x44, 0x00, 0x00]),
+            0x8B if matches!(msg[1], 0x60 | 0x62) => self.move_tray(msg[1] == 0x60),
             0x82 => self.power_request = Some(msg),
             id if id & 0x80 != 0 => {} // settings: no reply
             id => self.reply(&[id]),
@@ -214,7 +228,7 @@ fn rtc_now() -> [u8; 8] {
 }
 
 xe_state::state!(SmcMessage { to_smc, bytes });
-xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more });
+xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more, tray });
 
 #[cfg(test)]
 mod tests {
@@ -279,6 +293,27 @@ mod tests {
         q[..2].copy_from_slice(&[0x90, 0x81]);
         send(&mut s, q);
         assert_eq!(recv(&mut s).unwrap()[..4], [0x83, 0x44, 0, 0]);
+    }
+
+    #[test]
+    fn the_tray_reports_each_step() {
+        let mut s = Smc::default();
+        let state = |s: &mut Smc| {
+            send(s, [0x0A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            recv(s).unwrap()[1]
+        };
+        assert_eq!(state(&mut s), 0x62);
+        for (command, moving, done) in [(0x60, 0x63, 0x60), (0x62, 0x64, 0x62)] {
+            let mut q = [0u8; 16];
+            q[..2].copy_from_slice(&[0x8B, command]);
+            send(&mut s, q);
+            assert_eq!(recv(&mut s).unwrap()[..2], [0x83, moving]);
+            send(&mut s, q);
+            assert!(recv(&mut s).is_none(), "already on its way");
+            s.tick(s.tray.next_event().unwrap());
+            assert_eq!(recv(&mut s).unwrap()[..2], [0x83, done]);
+            assert_eq!(state(&mut s), done);
+        }
     }
 
     #[test]
