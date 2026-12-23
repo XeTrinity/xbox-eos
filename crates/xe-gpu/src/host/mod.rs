@@ -45,7 +45,7 @@ use crate::format::{Endian, target as rt};
 use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
-use pipeline::{Pixels, Shape};
+use pipeline::{Builders, Pixels, Shape};
 
 pub const MEMORY: u64 = 512 << 20;
 /// Bytes of a report of samples counted.
@@ -95,6 +95,7 @@ pub struct Host {
     /// Vertex and pixel shaders by their words.
     known: [FxHashMap<Vec<u32>, usize>; 2],
     pipelines: FxHashMap<pipeline::Key, usize>,
+    builders: Builders,
     /// Whether the card counts samples.
     counting: bool,
     /// Counts on their way to places in memory, oldest first.
@@ -134,6 +135,7 @@ impl Host {
         let back = Back::new(card.clone());
         let thread = std::thread::Builder::new().name("drawing".into()).spawn(move || back.run(theirs, done)).expect("a thread to draw on");
         Host {
+            builders: Builders::new(&card.device),
             card,
             pages: Pages::new(MEMORY as usize),
             sources: Default::default(),
@@ -452,7 +454,7 @@ impl Host {
         let next = self.pipelines.len();
         let pipeline = *self.pipelines.entry(key).or_insert(next);
         if pipeline == next {
-            self.batch.work.push(Work::Pipeline(Box::new((key, (vs.clone(), exports[0]), (ps.clone(), exports[1])))));
+            self.batch.work.push(Work::Pipeline(self.builders.start(key, (vs.clone(), exports[0]), (ps.clone(), exports[1]))));
         }
 
         let b = &mut self.batch;

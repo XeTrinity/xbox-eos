@@ -9,6 +9,7 @@ use wgpu::{Features, Limits};
 #[derive(Default, Debug)]
 pub struct Timings {
     pub pipelines: AtomicU64,
+    /// Time drawing has waited for them.
     pub pipeline_nanos: AtomicU64,
     /// Time the console has waited for the drawing thread.
     pub blocked_nanos: AtomicU64,
