@@ -2,6 +2,7 @@
 //! drive's. The tray moves on the same clock.
 
 use crate::ata;
+use crate::disc::Disc;
 use crate::soc::{MmioAccess, Soc};
 use crate::tray;
 
@@ -39,16 +40,32 @@ impl Soc {
         self.dvd.tick(ticks, &mut self.ram);
         self.sata_irq();
         self.smc.tick(ticks);
+        if self.dvd.unit.next.is_some() {
+            if self.smc.tray.state == tray::state::OPEN {
+                self.dvd.unit.disc = self.dvd.unit.next.take().flatten();
+                self.smc.move_tray(false);
+            } else {
+                self.smc.move_tray(true);
+            }
+        }
         self.smc_irq();
     }
 
     pub fn sata_next_event(&self) -> Option<u64> {
-        [self.hdd.next_event(), self.dvd.next_event(), self.smc.tray.next_event()].into_iter().flatten().min()
+        let swap = self.dvd.unit.next.as_ref().map(|_| 1).filter(|_| self.smc.tray.next_event().is_none());
+        [swap, self.hdd.next_event(), self.dvd.next_event(), self.smc.tray.next_event()].into_iter().flatten().min()
     }
 
     /// The eject button on the console's front.
     pub fn press_eject(&mut self) {
         self.smc.move_tray(matches!(self.smc.tray.state, tray::state::CLOSED | tray::state::CLOSING));
+        self.smc_irq();
+    }
+
+    /// Open the tray, change what is in it, and close it again.
+    pub fn change_disc(&mut self, disc: Option<Disc>) {
+        self.dvd.unit.next = Some(disc);
+        self.smc.move_tray(true);
         self.smc_irq();
     }
 

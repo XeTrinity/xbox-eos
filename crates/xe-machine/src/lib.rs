@@ -7,10 +7,12 @@
 
 pub mod ata;
 pub mod code;
+pub mod disc;
 pub mod disk;
 pub mod disk_image;
 pub mod display;
 pub mod dvd;
+pub mod dvd_auth;
 pub mod edram_link;
 pub mod enet;
 pub mod fuses;

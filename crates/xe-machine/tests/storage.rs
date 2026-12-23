@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use xe_cpu::Bus;
 use xe_machine::disk_image::DiskImage;
-use xe_machine::{Soc, State, sata};
+use xe_machine::disc::Disc;
+use xe_machine::{Soc, State, dvd_auth, sata};
 
 const RAM: u64 = 0;
 const TABLE: u32 = 0x1000;
@@ -182,4 +183,66 @@ fn an_empty_drive_says_so_and_knows_its_tray() {
         assert_eq!(status(&mut s, sata::DVD) & 1, 1);
         assert_eq!(sense(&mut s), [2, 0x3A, qualifier]);
     }
+}
+
+fn mode(s: &mut Soc, page: &[u8]) -> Vec<u8> {
+    let len = 8 + page.len() as u8;
+    s.ram[BUFFER as usize..][..8].fill(0);
+    s.ram[BUFFER as usize + 8..][..page.len()].copy_from_slice(page);
+    packet(s, [0x55, 0, 0, 0, 0, 0, 0, 0, len, 0, 0, 0]);
+    start_dma(s, sata::DVD, &[(BUFFER, len as u16)], false);
+    settle(s);
+    assert_eq!(status(s, sata::DVD) & 1, 0);
+    packet(s, [0x5A, 0, page[0], 0, 0, 0, 0, 0, 0x3A, 0, 0, 0]);
+    start_dma(s, sata::DVD, &[(BUFFER, 0x3A)], true);
+    settle(s);
+    s.ram[BUFFER as usize + 8..][..0x32].to_vec()
+}
+
+#[test]
+fn the_drive_proves_it_has_the_consoles_key() {
+    let (key, session, challenge, iv) = ([7; 16], [8; 16], [9; 16], [3; 16]);
+    for code in [dvd_auth::PLAIN, dvd_auth::SPREAD] {
+        let mut s = Soc::new(vec![0; 0x1000], [0; 12]);
+        s.dvd.unit.key = Some(key);
+        let wrap = if code == dvd_auth::SPREAD { dvd_auth::spread(&key, &iv) } else { key };
+        let mut secrets = [session, challenge].concat();
+        dvd_auth::encrypt(&wrap, iv, &mut secrets);
+        let mut page = vec![code, 0x40];
+        page.extend(secrets);
+        page.extend(iv);
+        page.resize(0x42, 0);
+        let mut answer = mode(&mut s, &page);
+        assert_eq!(answer[..2], [code, 0x30]);
+        dvd_auth::decrypt(&session, iv, &mut answer[2..34]);
+        assert_eq!(answer[2..34], [[0; 16], challenge].concat());
+        assert!(s.dvd.unit.trusted());
+    }
+}
+
+#[test]
+fn a_changed_disc_reads_and_a_read_past_its_end_does_not() {
+    let t = Temp::new("disc");
+    std::fs::write(&t.0, [[1u8; 2048], [2; 2048], [3; 2048]].concat()).unwrap();
+    let mut s = Soc::new(vec![0; 0x1000], [0; 12]);
+    s.change_disc(Some(Disc::open(&t.0).unwrap()));
+    settle(&mut s);
+    assert!(!s.dvd.unit.tray_open);
+    packet(&mut s, [0x28, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0]);
+    start_dma(&mut s, sata::DVD, &[(BUFFER, 4096)], true);
+    settle(&mut s);
+    assert_eq!((s.ram[BUFFER as usize], s.ram[BUFFER as usize + 4095]), (2, 3));
+    packet(&mut s, [0x28, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 0]);
+    settle(&mut s);
+    assert_eq!(sense(&mut s), [5, 0x21, 0]);
+
+    let mut state = Vec::new();
+    s.dvd.save(&mut state).unwrap();
+    let mut empty = Soc::new(vec![0; 0x1000], [0; 12]);
+    assert!(empty.dvd.load(&mut &state[..]).is_err(), "the state needs its disc");
+    s.change_disc(None);
+    settle(&mut s);
+    packet(&mut s, [0; 12]);
+    settle(&mut s);
+    assert_eq!(sense(&mut s), [2, 0x3A, 1]);
 }

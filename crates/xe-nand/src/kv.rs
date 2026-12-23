@@ -28,6 +28,9 @@ pub fn encrypt(dec: &[u8], cpu_key: &[u8; 16]) -> Vec<u8> {
 pub const DEVICE_KEYS: [usize; 2] = [0x138, 0x148];
 pub const WIRED_CONTROLLER_KEYS: [usize; 2] = [0x198, 0x1A8];
 
+/// The key shared with the DVD drive.
+pub const DVD_KEY: usize = 0x100;
+
 impl Keyvault {
     pub fn open(enc: &[u8], cpu_key: &[u8; 16], dvd_key: Option<&[u8; 16]>) -> Self {
         let data = decrypt(enc, cpu_key);

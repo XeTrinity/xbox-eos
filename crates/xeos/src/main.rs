@@ -23,7 +23,7 @@ USAGE:
                       [--blind FROM-TO] [--pad COUNT:plug|pull|eject|BUTTON,...]
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX]
-                      [--hdd FILE [--hdd-scratch]]
+                      [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
                       make a blank hard drive, by default 20 GB; the file
@@ -272,6 +272,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         strict: o.get("lax").is_none(),
         trace_len: o.num("trace", 0)? as usize,
         hdd: o.get("hdd").map(Into::into),
+        disc: o.get("disc").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
         ..Default::default()
     };
@@ -448,7 +449,11 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     if dvd.commands > 0 {
-        println!("\n-- DVD drive: {} commands, {} bytes read", dvd.commands, dvd.read_bytes);
+        let trust = if dvd.unit.trusted() { "recognised by the console" } else { "not recognised by the console" };
+        println!("\n-- DVD drive: {} commands, {} bytes read, {trust}", dvd.commands, dvd.read_bytes);
+        for t in &dvd.unit.trouble {
+            println!("  {t}");
+        }
         for (cdb, sense) in &dvd.unit.log {
             println!("  {} {}", cdb.map(|b| format!("{b:02x}")).join(" "), if *sense == 0 { String::new() } else { format!("sense {sense}") });
         }
@@ -629,7 +634,7 @@ enum Do {
 }
 
 /// The events of `--blind` and `--pad`, in order. A pad event is
-/// `plug`, `pull`, `eject` (the console's button) or a button, which is held for five million instructions.
+/// `plug`, `pull`, `eject` (the console's button) or a button, which is held for twelve million instructions.
 fn timeline(o: &Opts) -> Result<Vec<(u64, Do)>, String> {
     let mut out = Vec::new();
     if let Some(r) = o.get("blind") {
@@ -646,7 +651,7 @@ fn timeline(o: &Opts) -> Result<Vec<(u64, Do)>, String> {
             _ => {
                 let button = xe_machine::pad::NAMES.iter().find(|n| n.0 == what).ok_or(format!("--pad: no button {what}"))?.1;
                 out.push((at, Do::Press(button, true)));
-                out.push((at + 5_000_000, Do::Press(button, false)));
+                out.push((at + 12_000_000, Do::Press(button, false)));
             }
         }
     }

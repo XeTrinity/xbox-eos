@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use xe_machine::{Machine, Soc, disk_image::DiskImage, fuses};
+use xe_machine::{Machine, Soc, disc::Disc, disk_image::DiskImage, fuses};
 use xe_nand::{Keys, Nand};
 
 /// Where the user's files are. Defaults match the repo's gitignored
@@ -26,6 +26,8 @@ pub struct BootConfig {
     pub hdd: Option<PathBuf>,
     /// Keep the hard drive file as it is; writes last as long as the machine.
     pub hdd_scratch: bool,
+    /// The disc in the drive: a file of 2048 byte blocks, only ever read.
+    pub disc: Option<PathBuf>,
 }
 
 impl Default for BootConfig {
@@ -39,6 +41,7 @@ impl Default for BootConfig {
             trace_len: 48,
             hdd: None,
             hdd_scratch: false,
+            disc: None,
         }
     }
 }
@@ -120,10 +123,11 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         soc.stub_regs.insert(a | 0x200_0000_0000, v);
     }
     if let Some(Ok(kv)) = &n.keyvault {
-        use xe_nand::kv::{DEVICE_KEYS, WIRED_CONTROLLER_KEYS};
+        use xe_nand::kv::{DEVICE_KEYS, DVD_KEY, WIRED_CONTROLLER_KEYS};
         if let Some(i) = kv.drive_inquiry() {
             soc.dvd.unit.inquiry = i;
         }
+        soc.dvd.unit.key = kv.key(DVD_KEY);
         let pair = |at: [usize; 2]| Some([kv.key(at[0])?, kv.key(at[1])?]);
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
@@ -132,6 +136,9 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         let image = DiskImage::open(p, cfg.hdd_scratch).map_err(|e| format!("{}: {e}", p.display()))?;
         notes.push(format!("hard drive: {} ({} GB)", p.display(), image.sectors * 512 / 1_000_000_000));
         soc.hdd.unit.image = Some(image);
+    }
+    if let Some(p) = &cfg.disc {
+        soc.dvd.unit.disc = Some(Disc::open(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
     let mut m = Machine::new(soc);
     m.trace_len = cfg.trace_len;
