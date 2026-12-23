@@ -104,6 +104,8 @@ pub struct Host {
     /// Where to find those, until the first draw.
     pub cache: Option<PathBuf>,
     history: Option<History>,
+    /// Whether to go on without objects whose shaders are not built yet.
+    pub hasty: bool,
     /// Whether the card counts samples.
     counting: bool,
     /// Counts on their way to places in memory, oldest first.
@@ -153,6 +155,7 @@ impl Host {
             ahead: Default::default(),
             cache: None,
             history: None,
+            hasty: false,
             counting: false,
             reports: Vec::new(),
             beside: None,
@@ -518,6 +521,9 @@ impl Host {
             self.batch.work.push(Work::Pipeline(coming));
         }
 
+        // Without a clear, an effect or part of a menu the whole picture is
+        // wrong, and it may be kept. None of those look at depth.
+        let solid = d.shape == Shape::Polygon && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
         let b = &mut self.batch;
         let from = b.words.len();
         b.words.extend(prims.iter().flatten());
@@ -525,6 +531,7 @@ impl Host {
         d.uniforms(regs, [&vs, &ps], &textures, &mut b.words);
         let work = back::Draw {
             pipeline,
+            optional: self.hasty && solid,
             shape: d.shape,
             colors: d.colors,
             depth: d.depth,

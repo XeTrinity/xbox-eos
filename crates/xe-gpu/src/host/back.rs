@@ -82,6 +82,8 @@ pub enum What {
 
 pub struct Draw {
     pub pipeline: usize,
+    /// Leave it out if the pipeline is not built yet.
+    pub optional: bool,
     pub shape: Shape,
     pub colors: [Option<target::Key>; 4],
     pub depth: Option<target::Key>,
@@ -517,6 +519,18 @@ impl Back {
 
     fn draw(&mut self, d: &Draw, b: &mut Batch) {
         let f = &mut self.core;
+        let pipe = &mut self.pipelines[d.pipeline];
+        if let Err(coming) = pipe {
+            let t = std::time::Instant::now();
+            let built = match coming.try_recv() {
+                Err(TryRecvError::Empty) if d.optional => return,
+                Err(TryRecvError::Empty) => coming.recv().ok(),
+                r => r.ok(),
+            };
+            *pipe = Ok(built.expect("the shader threads have stopped"));
+            f.card.timings.pipelines.fetch_add(1, Relaxed);
+            f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
         if f.counter.as_ref().is_some_and(|c| c.used == QUERIES) {
             f.tally();
         }
@@ -544,14 +558,7 @@ impl Back {
         }
         attachments.1 = d.depth.map(|key| self.targets.acquire(f, key, rows));
 
-        let pipe = &mut self.pipelines[d.pipeline];
-        if let Err(coming) = pipe {
-            let t = std::time::Instant::now();
-            *pipe = Ok(coming.recv().expect("the shader threads have stopped"));
-            f.card.timings.pipelines.fetch_add(1, Relaxed);
-            f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-        }
-        let Ok(pipe) = pipe else { unreachable!() };
+        let Ok(pipe) = &self.pipelines[d.pipeline] else { unreachable!() };
         if std::mem::take(&mut self.textures.dropped) || self.groups.len() > 4096 {
             self.groups.clear();
         }

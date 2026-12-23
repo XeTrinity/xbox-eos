@@ -875,3 +875,37 @@ fn pipelines_are_known_to_the_next_run() {
     assert_eq!(std::fs::read(&file).unwrap(), first);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn only_objects_are_left_out_until_their_shaders_are_built() {
+    let Ok(card) = Card::open() else {
+        eprintln!("skipped: no graphics card");
+        return;
+    };
+    let new = |hasty, depth| {
+        let mut s = Scene::new(32, 32, Some(card.clone()));
+        s.r.hasty(hasty);
+        s.regs[0x2002] = 100;
+        s.regs[0x2200] = depth;
+        s
+    };
+    let once = |hasty, depth| {
+        let mut s = new(hasty, depth);
+        s.draw(6, &quad(32.0, 32.0));
+        s.resolve(32, 32)
+    };
+    let picture = once(false, 0);
+    let (always, at_least) = (2 | 7 << 4, 2 | 6 << 4);
+    for (hasty, depth) in [(true, 0), (true, always), (false, at_least)] {
+        assert!(once(hasty, depth) == picture, "hasty {hasty}, depth control {depth:#x}");
+    }
+
+    let mut s = new(true, at_least);
+    let shown = (0..100_000).any(|_| {
+        s.draw(6, &quad(32.0, 32.0));
+        let now = s.resolve(32, 32);
+        assert!(now == picture || now.iter().all(|&p| p == 0), "either there or not");
+        now == picture
+    });
+    assert!(shown, "it comes in the end");
+}

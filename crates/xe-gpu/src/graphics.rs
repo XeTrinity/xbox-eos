@@ -44,6 +44,14 @@ impl Graphics {
         }
     }
 
+    /// Whether to leave objects out of the picture until the card's driver
+    /// has built their shaders, instead of holding everything up.
+    pub fn hasty(&mut self, on: bool) {
+        if let Some(h) = &mut self.host {
+            h.hasty = on;
+        }
+    }
+
     pub fn name(&self) -> &str {
         self.host.as_ref().map_or("software", |h| h.name())
     }

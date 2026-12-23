@@ -86,8 +86,9 @@ console, the sound has gaps. `xeos boot --wav FILE.wav` writes
 the same sound without either.
 
 The first time a game does something, its code and shaders have to be
-translated, which can make it stutter. They are kept in `user/cache` for the
-next launch. It can be deleted at any time.
+translated, which can make it stutter, and an object may be missing for a few
+frames. They are kept in `user/cache` for the next launch. It can be deleted at
+any time.
 
 ### Hard drive and discs
 
