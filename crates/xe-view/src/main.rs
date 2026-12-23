@@ -2,6 +2,7 @@
 //!
 //! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax]
 //!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
+//!                [--renderer gpu|software]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
 //!
 //! `--hdd` attaches a hard drive made by `xeos disk create`; with

@@ -15,8 +15,8 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and the running findings in
 A real Corona NAND boots from power-on through the console's own bootloaders,
 hypervisor and kernel, plays the boot animation and reaches the dashboard,
 which can be used with a controller. A hard drive can be formatted and holds
-profiles. PowerPC code is recompiled to host code. All drawing is done in
-software and is what limits the speed.
+profiles. PowerPC code is recompiled to host code, and drawing is done on the
+computer's graphics card or in software ([docs/GRAPHICS.md](docs/GRAPHICS.md)).
 
 Games do not run yet, and there is no sound.
 
@@ -28,7 +28,7 @@ Games do not run yet, and there is no sound.
 | `xe-jit` | Recompiler from PowerPC to host code (Cranelift) |
 | `xe-crypto` | RC4, HMAC-SHA1 (no keys) |
 | `xe-nand` | NAND images: spare/EDC, header, keyvault, boot chain decryption |
-| `xe-gpu` | Xenos GPU: shader interpreter, textures, rasterizer, EDRAM, resolves |
+| `xe-gpu` | Xenos GPU: shaders, textures, EDRAM and resolves, in software and on the graphics card |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
 | `xe-boot` | Builds a ready-to-boot machine from the user's files |
 | `xe-view` | The console in a window, with controller input and a look inside (egui) |
@@ -55,7 +55,8 @@ target/release/xe-view --lax --hdd user/hdd.img --disc FILE.iso
 the first such access stops the machine and names the device.
 
 A gamepad on the computer works as the console's controller, and so does the
-keyboard. `--save FILE.state` and `--load FILE.state` skip the boot. A state
+keyboard. `--renderer software` draws without the graphics card.
+`--save FILE.state` and `--load FILE.state` skip the boot. A state
 holds the console's memory, keys included, so treat it like the NAND dump.
 
 ### Hard drive and discs
