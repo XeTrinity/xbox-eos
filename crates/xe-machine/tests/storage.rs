@@ -217,6 +217,14 @@ fn the_drive_proves_it_has_the_consoles_key() {
         dvd_auth::decrypt(&session, iv, &mut answer[2..34]);
         assert_eq!(answer[2..34], [[0; 16], challenge].concat());
         assert!(s.dvd.unit.trusted());
+
+        let (question, reply) = ([5; 16], [6; 16]);
+        s.dvd.unit.answers = vec![[[4; 16]; 2], [question, reply]];
+        let mut asked = [question, [0; 16]].concat();
+        dvd_auth::encrypt(&session, iv, &mut asked);
+        let mut answer = mode(&mut s, &[&[dvd_auth::QUESTION, 0x20], &asked[..]].concat());
+        dvd_auth::decrypt(&session, iv, &mut answer[2..34]);
+        assert_eq!(answer[2..34], [question, reply].concat());
     }
 }
 

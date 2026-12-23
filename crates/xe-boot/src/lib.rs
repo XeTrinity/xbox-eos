@@ -128,6 +128,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
             soc.dvd.unit.inquiry = i;
         }
         soc.dvd.unit.key = kv.key(DVD_KEY);
+        soc.dvd.unit.answers = keys.cpu.and_then(|k| xe_machine::dvd_auth::find_answers(&n.image.data, &k)).unwrap_or_default();
         let pair = |at: [usize; 2]| Some([kv.key(at[0])?, kv.key(at[1])?]);
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });

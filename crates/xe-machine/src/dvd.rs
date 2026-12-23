@@ -26,6 +26,8 @@ const NOT_A_GAME: Sense = [5, 0x6F, 1];
 const HEADER: usize = 8;
 /// The page with the speed the disc turns at.
 const SPEED: u8 = 0x20;
+/// The speed at first. The kernel asks again and again while it is 0.
+const SPINNING: u8 = 3;
 /// Most blocks moved by one command.
 const MOST: u32 = 0x100;
 
@@ -44,9 +46,12 @@ pub struct Dvd {
     sense: Sense,
     /// What the console set the speed page to.
     speed: Vec<u8>,
-    /// The page the console last introduced itself with, and the answer.
-    hello: Option<(u8, [u8; 32])>,
-    session: Option<[u8; 16]>,
+    /// The console's questions with the answers a drive gives.
+    pub answers: dvd_auth::Answers,
+    /// The page the console last sent to test the drive, and the answer.
+    answer: Option<(u8, Vec<u8>)>,
+    /// Session key and vector.
+    session: Option<[[u8; 16]; 2]>,
     /// Host file errors, for the user.
     pub trouble: Vec<String>,
     /// Packets received and the sense key they ended with, for reports.
@@ -65,8 +70,9 @@ impl Default for Dvd {
             disc: None,
             next: None,
             sense: NOTHING,
-            speed: vec![0; 10],
-            hello: None,
+            speed: [&[SPINNING][..], &[0; 9]].concat(),
+            answers: Vec::new(),
+            answer: None,
             session: None,
             trouble: Vec::new(),
             log: Vec::new(),
@@ -104,13 +110,9 @@ impl Dvd {
     }
 
     fn mode_sense(&mut self, code: u8) -> Result<Vec<u8>, Sense> {
-        let page = match (code, &self.hello) {
+        let page = match (code, &self.answer) {
             (SPEED, _) => self.speed.clone(),
-            (dvd_auth::PLAIN | dvd_auth::SPREAD, Some((sent, answer))) if *sent == code => {
-                let mut p = answer.to_vec();
-                p.resize(0x30, 0);
-                p
-            }
+            (_, Some((sent, answer))) if *sent == code => answer.clone(),
             (0x3E, _) => {
                 self.ready()?;
                 return Err(NOT_A_GAME);
@@ -133,7 +135,16 @@ impl Dvd {
                 let key = self.key.ok_or(BAD_FIELD)?;
                 let (session, answer) = dvd_auth::answer(&key, code, page).ok_or(BAD_FIELD)?;
                 self.session = Some(session);
-                self.hello = Some((code, answer));
+                self.answer = Some((code, answer.into_iter().chain([0; 16]).collect()));
+            }
+            dvd_auth::QUESTION => {
+                let [key, iv] = self.session.ok_or(BAD_FIELD)?;
+                let mut asked = page.to_vec();
+                dvd_auth::decrypt(&key, iv, &mut asked);
+                let known = self.answers.iter().find(|[q, _]| asked.starts_with(q)).ok_or(BAD_FIELD)?;
+                let mut answer = known.concat();
+                dvd_auth::encrypt(&key, iv, &mut answer);
+                self.answer = Some((dvd_auth::QUESTION, answer));
             }
             _ => return Err(BAD_FIELD),
         }
@@ -247,7 +258,7 @@ impl State for Dvd {
         self.disc.as_ref().map(|d| d.id).save(w)?;
         self.sense.save(w)?;
         self.speed.save(w)?;
-        self.hello.save(w)?;
+        self.answer.save(w)?;
         self.session.save(w)?;
         self.log.save(w)
     }
@@ -264,7 +275,7 @@ impl State for Dvd {
         }
         self.sense.load(r)?;
         self.speed.load(r)?;
-        self.hello.load(r)?;
+        self.answer.load(r)?;
         self.session.load(r)?;
         self.log.load(r)
     }

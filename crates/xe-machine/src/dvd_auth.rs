@@ -12,6 +12,11 @@
 //! emulated drive does not check that signature, a tradeoff that only
 //! matters to a drive with something to protect.
 //!
+//! Then the console asks one of the questions it has answers to (page 0x29).
+//! A real drive works the answer out with a secret in its firmware. The
+//! emulated drive has no such secret: it looks the answer up in the
+//! console's own table, a file in the NAND encrypted with the CPU key.
+//!
 //! Worked out from the hypervisor's side of the exchange.
 
 use aes::Aes128;
@@ -22,6 +27,10 @@ type Block = [u8; 16];
 
 pub const PLAIN: u8 = 0x3B;
 pub const SPREAD: u8 = 0x28;
+pub const QUESTION: u8 = 0x29;
+
+/// Questions with their answers.
+pub type Answers = Vec<[Block; 2]>;
 
 pub fn encrypt(key: &Key, mut iv: Block, data: &mut [u8]) {
     let aes = Aes128::new(key.into());
@@ -55,9 +64,29 @@ pub fn spread(key: &Key, data: &Block) -> Key {
     key
 }
 
+/// Find the console's questions and answers: a 16 KB file with its vector at
+/// 0x100, a version of 1 at 0x114, where the table starts at 0x11C and the
+/// table's hash at 0x12C.
+pub fn find_answers(nand: &[u8], cpu_key: &Key) -> Option<Answers> {
+    const SIZE: usize = 0x4000;
+    let mut starts = (0..nand.len().saturating_sub(SIZE - 1)).step_by(0x200);
+    starts.find_map(|at| {
+        let file = &nand[at..at + SIZE];
+        let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        let table = word(0x11C) as usize;
+        if word(0x114) != 1 || !(0x140..SIZE).contains(&table) || table % 16 != 0 {
+            return None;
+        }
+        let mut data = file[table..].to_vec();
+        decrypt(cpu_key, file[0x100..0x110].try_into().unwrap(), &mut data);
+        (xe_crypto::sha1(&[&data]) == file[0x12C..0x140]).then(|| data.as_chunks().0.as_chunks().0.to_vec())
+    })
+}
+
 /// Read what the console sent in page `code` (without the two bytes that
-/// begin the page). Returns the session key and the drive's answer.
-pub fn answer(dvd_key: &Key, code: u8, page: &[u8]) -> Option<(Key, [u8; 32])> {
+/// begin the page). Returns the session key, the vector and the
+/// drive's answer.
+pub fn answer(dvd_key: &Key, code: u8, page: &[u8]) -> Option<([Block; 2], [u8; 32])> {
     let mut secrets: [u8; 32] = page.get(..32)?.try_into().ok()?;
     let iv: Block = page.get(32..48)?.try_into().ok()?;
     let key = if code == SPREAD { spread(dvd_key, &iv) } else { *dvd_key };
@@ -65,7 +94,7 @@ pub fn answer(dvd_key: &Key, code: u8, page: &[u8]) -> Option<(Key, [u8; 32])> {
     let session = secrets[..16].try_into().unwrap();
     secrets[..16].fill(0);
     encrypt(&session, iv, &mut secrets);
-    Some((session, secrets))
+    Some(([session, iv], secrets))
 }
 
 #[cfg(test)]
