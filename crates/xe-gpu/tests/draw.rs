@@ -845,3 +845,33 @@ fn tiled_addresses_cover_the_surface_once() {
         }
     }
 }
+
+#[test]
+fn pipelines_are_known_to_the_next_run() {
+    let Ok(card) = Card::open() else {
+        eprintln!("skipped: no graphics card");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("xe-gpu-pipelines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |masks: &[u32]| {
+        let mut s = Scene::new(32, 32, Some(card.clone()));
+        s.r.remember(Some(&dir));
+        for &m in masks {
+            s.regs[0x2104] = m;
+            s.draw(6, &quad(32.0, 32.0));
+        }
+        s.resolve(32, 32)
+    };
+    let file = dir.join("pipelines");
+    let picture = run(&[3, 15]);
+    let first = std::fs::read(&file).unwrap();
+    // Nothing is new to it, whatever comes first.
+    assert_eq!(run(&[15, 3, 15]), picture);
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    // The end of a line that was never finished.
+    std::fs::write(&file, &first[..first.len() - 5]).unwrap();
+    assert_eq!(run(&[3, 15]), picture);
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

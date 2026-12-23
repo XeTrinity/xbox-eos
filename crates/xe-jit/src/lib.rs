@@ -123,7 +123,7 @@ pub struct Ran {
 }
 
 /// Runs of a piece of code before it is compiled.
-const HOT: u8 = 100;
+const HOT: u8 = 30;
 const HEAT: usize = 1 << 20;
 const ARENA: usize = 512 << 20;
 /// Times an instruction is compiled as part of code that starts elsewhere.

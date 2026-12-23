@@ -7,10 +7,11 @@
 //! depth surface, say), and going through the bits gets all cases right.
 
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 use wgpu::*;
 
-use super::back::{Core, compute, group, module, texture_view};
+use super::back::{Core, compute_with, group, module, texture_view};
 use crate::edram::{Surface, TILES};
 
 const N: usize = TILES as usize;
@@ -48,6 +49,12 @@ impl Key {
 
     pub fn depth(&self) -> bool {
         self.format >= DEPTH
+    }
+
+    /// What to load one after the other: colour or depth as 0, and stencil,
+    /// which has to go in bit by bit.
+    fn bits(&self) -> &'static [u32] {
+        if self.depth() { &[0, 1, 2, 4, 8, 16, 32, 64, 128] } else { &[0] }
     }
 
     pub fn samples(&self) -> u32 {
@@ -107,10 +114,22 @@ pub struct Targets {
     list: Vec<Target>,
     /// The target that has the only copy of a tile. None: the buffer has it.
     owner: Box<[Option<usize>; N]>,
-    layouts: Vec<BindGroupLayout>,
-    stores: HashMap<(bool, u32), ComputePipeline>,
-    loads: HashMap<(TextureFormat, u32, u32), RenderPipeline>,
+    layout: BindGroupLayout,
+    /// By whether it is depth, and the samples.
+    stores: HashMap<(bool, u32), (BindGroupLayout, Soon<ComputePipeline>)>,
+    /// By format, samples and stencil bit.
+    loads: HashMap<(TextureFormat, u32, u32), Soon<RenderPipeline>>,
 }
+
+/// Built by whoever gets to it first: a thread that goes through all, or the
+/// one that needs it.
+type Soon<T> = Arc<LazyLock<T, Box<dyn FnOnce() -> T + Send>>>;
+
+fn soon<T>(build: impl FnOnce() -> T + Send + 'static) -> Soon<T> {
+    Arc::new(LazyLock::new(Box::new(build)))
+}
+
+const BUILDERS: usize = 4;
 
 /// Uniform words of a surface (struct Surface in formats.wgsl).
 pub fn surface_words(key: &Key) -> [u32; 8] {
@@ -125,13 +144,55 @@ fn transfer(key: &Key, rows: &std::ops::Range<u32>, bit: u32, tiles: &Tiles) -> 
     w
 }
 
-impl Default for Targets {
-    fn default() -> Self {
-        Targets { list: Vec::new(), owner: Box::new([None; N]), layouts: Vec::new(), stores: HashMap::new(), loads: HashMap::new() }
-    }
-}
-
 impl Targets {
+    pub fn new(d: &Device) -> Self {
+        let layout = load_layout(d);
+        let (mut stores, mut loads) = (HashMap::new(), HashMap::new());
+        let mut all: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        for (depth, multi) in [(false, false), (true, false), (false, true), (true, true)] {
+            let device = d.clone();
+            let shader = soon(move || module(&device, &source(store_name(depth), "read_write", multi)));
+            for samples in if multi { &[2, 4][..] } else { &[1] } {
+                let (d, shader, layout) = (d.clone(), shader.clone(), store_layout(d, depth, multi));
+                let theirs = layout.clone();
+                let p = soon(move || compute_with(&d, &theirs, &shader, store_name(depth)));
+                stores.insert((depth, *samples), (layout, p.clone()));
+                all.push(Box::new(move || {
+                    LazyLock::force(&p);
+                }));
+            }
+        }
+        let device = d.clone();
+        let shader = soon(move || module(&device, &source("load", "read", false)));
+        for format in [DEPTH, 0, 2, 3, DEPTH + 1, 1, 4, 5, 6, 14] {
+            for msaa in [(0, 0), (0, 1), (1, 1)] {
+                let key = Key::new(0, 80, msaa, format);
+                for &bit in key.bits() {
+                    let (d, shader, layout) = (d.clone(), shader.clone(), layout.clone());
+                    let p = soon(move || load_pipeline(&d, &layout, &shader, &key, bit));
+                    loads.insert((key.host(), key.samples(), bit), p.clone());
+                    all.push(Box::new(move || {
+                    LazyLock::force(&p);
+                }));
+                }
+            }
+        }
+        let all = Arc::new(std::sync::Mutex::new(all.into_iter()));
+        for _ in 0..BUILDERS {
+            let all = all.clone();
+            let work = move || {
+                loop {
+                    let next = all.lock().unwrap().next();
+                    let Some(build) = next else { return };
+                    build();
+                }
+            };
+            // Without the thread they are built when they are used.
+            let _ = std::thread::Builder::new().name("shaders".into()).spawn(work);
+        }
+        Targets { list: Vec::new(), owner: Box::new([None; N]), layout, stores, loads }
+    }
+
     pub fn view(&self, n: usize) -> &TextureView {
         &self.list[n].view
     }
@@ -236,12 +297,10 @@ impl Targets {
                 continue;
             }
             let at = f.uniform(&transfer(&key, &(lo..hi), 0, &tiles));
-            let multi = key.samples() > 1;
-            let layout = store_layout(&f.card.device, key.depth(), multi);
-            let pipeline = self.stores.entry((key.depth(), key.samples())).or_insert_with(|| store_pipeline(&f.card.device, &layout, key.depth(), multi));
+            let (layout, pipeline) = &self.stores[&(key.depth(), key.samples())];
             let mut entries = vec![f.edram.as_entire_binding(), f.window()];
             entries.extend(self.list[n].read.iter().map(texture_view));
-            let bind = group(&f.card.device, &layout, &entries);
+            let bind = group(&f.card.device, layout, &entries);
             let mut pass = f.main().begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[at]);
@@ -252,21 +311,8 @@ impl Targets {
     /// Fill tiles of a target from the buffer.
     fn load(&mut self, f: &mut Core, me: usize, rows: &std::ops::Range<u32>, tiles: &Tiles) {
         let key = self.list[me].key;
-        if self.layouts.is_empty() {
-            self.layouts.push(load_layout(&f.card.device));
-        }
-        let layout = &self.layouts[0];
-        // The stencil value has to go in bit by bit.
-        let draws: Vec<u32> = if key.depth() { (0..9).collect() } else { vec![0] };
-        let mut ready = Vec::new();
-        for &d in &draws {
-            let bit = if d == 0 { 0 } else { 1 << (d - 1) };
-            self.loads
-                .entry((key.host(), key.samples(), bit))
-                .or_insert_with(|| load_pipeline(&f.card.device, layout, &key, bit));
-            ready.push((bit, f.uniform(&transfer(&key, rows, bit, tiles))));
-        }
-        let bind = group(&f.card.device, layout, &[f.edram.as_entire_binding(), f.window()]);
+        let ready: Vec<_> = key.bits().iter().map(|&bit| (bit, f.uniform(&transfer(&key, rows, bit, tiles)))).collect();
+        let bind = group(&f.card.device, &self.layout, &[f.edram.as_entire_binding(), f.window()]);
         let view = &self.list[me].view;
         let mut pass = if key.depth() { begin(f.main(), &[], Some(view), None) } else { begin(f.main(), &[Some(view)], None, None) };
         let (w, h) = key.size();
@@ -363,13 +409,11 @@ fn source(name: &str, access: &str, multi: bool) -> String {
     text.replace("EDRAM_ACCESS", access).replace("DEPTH_SOURCE", depth).replace("SOURCE", plain).replace("SAMPLE", sample)
 }
 
-fn store_pipeline(d: &Device, layout: &BindGroupLayout, depth: bool, multi: bool) -> ComputePipeline {
-    let name = if depth { "store_depth" } else { "store_color" };
-    compute(d, layout, &source(name, "read_write", multi), name)
+fn store_name(depth: bool) -> &'static str {
+    if depth { "store_depth" } else { "store_color" }
 }
 
-fn load_pipeline(d: &Device, layout: &BindGroupLayout, key: &Key, bit: u32) -> RenderPipeline {
-    let module = module(d, &source("load", "read", false));
+fn load_pipeline(d: &Device, layout: &BindGroupLayout, module: &ShaderModule, key: &Key, bit: u32) -> RenderPipeline {
     let face = |pass_op| StencilFaceState { compare: CompareFunction::Always, fail_op: StencilOperation::Keep, depth_fail_op: StencilOperation::Keep, pass_op };
     let depth_stencil = key.depth().then(|| DepthStencilState {
         format: key.host(),
@@ -388,12 +432,12 @@ fn load_pipeline(d: &Device, layout: &BindGroupLayout, key: &Key, bit: u32) -> R
     d.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("load"),
         layout: Some(&layout),
-        vertex: VertexState { module: &module, entry_point: Some("cover"), compilation_options: Default::default(), buffers: &[] },
+        vertex: VertexState { module, entry_point: Some("cover"), compilation_options: Default::default(), buffers: &[] },
         primitive: Default::default(),
         depth_stencil,
         multisample: MultisampleState { count: key.samples(), ..Default::default() },
         fragment: Some(FragmentState {
-            module: &module,
+            module,
             entry_point: Some(match (key.depth(), bit) {
                 (false, _) => "load_color",
                 (_, 0) => "load_depth",

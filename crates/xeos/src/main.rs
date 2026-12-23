@@ -45,7 +45,7 @@ Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
 --parallel runs the CPU threads side by side on several host threads. That is
 faster when many are busy, but does not repeat exactly.
---cache keeps recompiled code in a folder for the next run.
+--cache keeps recompiled code and shaders in a folder for the next run.
 --speed N tells how long every N instructions took.
 A --pad EVENT is plug, pull, eject, or a control to hold: NAME[=TO][/LENGTH].
 Names are a b x y up down left right start back guide lb rb ls rs, the triggers
@@ -328,7 +328,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         trace_len: o.num("trace", 0)? as usize,
         hdd: o.get("hdd").map(Into::into),
         disc: o.get("disc").map(Into::into),
-        code_cache: o.get("cache").map(Into::into),
+        cache: o.get("cache").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
         rtc: o.get("rtc").map(parse_time).transpose()?,
         ..Default::default()
@@ -363,6 +363,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         Some("gpu") => m.soc.gpu.renderer.use_card(xe_gpu::host::Card::open()?),
         Some(r) => return Err(format!("--renderer {r}: gpu or software")),
     }
+    m.soc.gpu.renderer.remember(cfg.cache.as_deref());
     if o.get("compare").is_some() {
         m.soc.gpu.renderer.trace = Some(Default::default());
     }

@@ -2,6 +2,7 @@
 //! card with the software one standing by.
 
 use std::io::{Read, Result, Write};
+use std::path::Path;
 
 use crate::draw::{Indices, Renderer};
 use crate::host::{Card, Claims, Host, Pages};
@@ -33,6 +34,14 @@ impl Graphics {
     pub fn use_card(&mut self, card: Card) {
         self.host = Some(Box::new(Host::new(card)));
         self.on_host = false;
+    }
+
+    /// Keep what the card has to be prepared for in a folder, so that the next
+    /// run can do it before it is needed.
+    pub fn remember(&mut self, dir: Option<&Path>) {
+        if let Some(h) = &mut self.host {
+            h.cache = dir.map(Path::to_path_buf);
+        }
     }
 
     pub fn name(&self) -> &str {

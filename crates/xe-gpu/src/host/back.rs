@@ -408,7 +408,7 @@ impl Back {
         Back {
             resolve: program(&[storage_entry(0, c, true), uniform, storage_entry(2, c, false)], include_str!("resolve.wgsl"), "resolve"),
             fill: program(&[storage_entry(0, c, false), uniform], include_str!("fill.wgsl"), "fill"),
-            targets: Targets::default(),
+            targets: Targets::new(d),
             textures: Textures::default(),
             pipelines: Vec::new(),
             groups: HashMap::default(),
@@ -675,11 +675,15 @@ pub fn module(d: &Device, text: &str) -> ShaderModule {
 }
 
 pub fn compute(d: &Device, layout: &BindGroupLayout, text: &str, name: &str) -> ComputePipeline {
+    compute_with(d, layout, &module(d, text), name)
+}
+
+pub fn compute_with(d: &Device, layout: &BindGroupLayout, module: &ShaderModule, name: &str) -> ComputePipeline {
     let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
     d.create_compute_pipeline(&ComputePipelineDescriptor {
         label: Some(name),
         layout: Some(&layout),
-        module: &module(d, text),
+        module,
         entry_point: Some(name),
         compilation_options: Default::default(),
         cache: None,

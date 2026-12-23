@@ -246,6 +246,7 @@ fn start(cfg: &Config) -> Result<Session, String> {
     p.machine.parallel = cfg.parallel;
     if let Some(c) = &cfg.card {
         p.machine.soc.gpu.renderer.use_card(c.clone());
+        p.machine.soc.gpu.renderer.remember(cfg.boot.cache.as_deref());
     }
     Ok(Session {
         m: p.machine,
