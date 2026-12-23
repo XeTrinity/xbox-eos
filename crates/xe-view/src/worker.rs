@@ -299,6 +299,7 @@ fn run(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd
                 Cmd::Reset => {
                     let Some(mut new) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
                     swap_drives(&mut s, &mut new);
+                    new.m.soc.dvd.unit.next = s.m.soc.dvd.unit.next.take();
                     s = new;
                     running = autorun;
                     window = (Instant::now(), 0);

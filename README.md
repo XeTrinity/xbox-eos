@@ -46,4 +46,23 @@ target/release/xe-view                   # watch it boot (Space run/pause, S ste
 target/release/xeos boot --steps 400000000   # same boot, headless, with a report
 target/release/xeos boot --steps 1100000000 --frame out.png   # save the screen
 target/release/xeos disasm FILE --offset 0x3e0
+target/release/xeos disk create user/hdd.img   # a blank hard drive
+target/release/xe-view --hdd user/hdd.img --disc FILE.iso
 ```
+
+### Hard drive and discs
+
+`xeos disk create` makes a blank 20 GB drive that takes only the space the
+console uses. Attach it with `--hdd`, then format it on the console: settings,
+System, Storage, Hard Drive, Y, Format. It asks for the console's serial
+number. Profiles and saves then stay on the drive.
+
+- Only drives made by `xeos disk create` can be attached; any other file is
+  refused, so a dump of a real drive cannot be overwritten.
+- A saved state fits only the drive contents it was saved with, and loading it
+  later fails with a message. With `--hdd-scratch` the drive's file stays as it
+  is, and what the console writes is kept in saved states instead.
+
+`--disc` takes an image of 2048 byte blocks and never writes to it. In the
+viewer, drop an `.iso` on the window to change discs, and press E for the
+eject button. Data discs can be read. Game discs are not recognised yet.
