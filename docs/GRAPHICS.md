@@ -61,4 +61,4 @@ The card counts from the first time a game asks, because its queries cost time.
 It sends each count back by itself: games read one every frame, and that must
 not wait for later drawing or bring the pictures in memory along.
 
-Missing in both: anisotropic filtering, shader memory export, polygon offset.
+Missing in both: anisotropic filtering, shader memory export.

@@ -352,6 +352,62 @@ fn counts_arrive_on_their_own() {
 }
 
 #[test]
+fn polygon_offset_moves_depth() {
+    both(|new| {
+        // A surface that recedes by 1/128 a pixel, then a second one a little
+        // behind it that shows only when its offset brings it to the front.
+        let shown = |float: u32, prim: u32, flip: bool, mode: u32, front: [f32; 2], back: [f32; 2], behind: f32| {
+            let mut s = new(64, 32);
+            s.z = true;
+            s.regs[0x2002] = 0x100 | float << 16;
+            let quad = |z: f32| {
+                let mut q = quad(64.0, 32.0).map(|[x, y, ..]| [x, y, (x + 0.5) / 128.0 + 0.25 + z, 1.0]);
+                if flip {
+                    q.swap(1, 2);
+                }
+                q
+            };
+            let count = if prim == 8 { 3 } else { 4 };
+            s.regs[0x2104] = 0;
+            s.regs[0x2200] = 7 << 4 | 6;
+            s.draw(6, &quad(0.0));
+            s.regs[0x2104] = 15;
+            s.regs[0x2200] = 1 << 4 | 2;
+            s.regs[0x2205] = 1 << 2 | mode;
+            for (n, v) in front.into_iter().chain(back).enumerate() {
+                s.regs[0x2380 + n] = v.to_bits();
+            }
+            s.draw(prim, &quad(behind)[..count]);
+            s.regs[0x2205] = 0;
+            let out = s.resolve(64, 32);
+            assert!(out.iter().all(|v| (*v == 0) == (out[0] == 0)), "in parts");
+            out[0] != 0
+        };
+        let (front, back, others) = (1 << 11, 1 << 12, 1 << 13);
+        let none = [0.0; 2];
+        for float in 0..2 {
+            // The constant is a depth, whatever the format.
+            let near = [0.0, -0.011];
+            assert!(shown(float, 6, false, front, near, none, 0.01));
+            assert!(!shown(float, 6, false, front, near, none, 0.012));
+            assert!(!shown(float, 6, false, back | others, near, none, 0.01));
+            // The scale is in sixteenths of the slope.
+            let near = [-32.0, 0.0];
+            assert!(shown(float, 6, false, front, near, none, 0.015));
+            assert!(!shown(float, 6, false, front, near, none, 0.017));
+            // Each face has its own.
+            let near = [0.0, -0.011];
+            assert!(shown(float, 6, true, front | back, none, near, 0.01));
+            assert!(!shown(float, 6, true, front | back, near, none, 0.01));
+            assert!(!shown(float, 6, true, front, near, near, 0.01));
+            // Shapes that are not polygons have a switch, and use the front's.
+            assert!(shown(float, 8, false, others, near, none, 0.01));
+            assert!(!shown(float, 8, false, front | back, near, near, 0.01));
+        }
+    });
+}
+
+#[test]
 fn window_offset_moves_scissor_and_vertices() {
     both(|new| {
         let mut s = new(32, 32);

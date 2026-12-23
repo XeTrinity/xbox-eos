@@ -43,6 +43,8 @@ pub(crate) mod reg {
     pub const POINT_SIZE: usize = 0x2280;
     pub const LINE_CNTL: usize = 0x2282;
     pub const VTX_CNTL: usize = 0x2302;
+    /// Scale and offset for front faces, then for back faces.
+    pub const POLY_OFFSET: usize = 0x2380;
     pub const USER_CLIP: usize = 0x2388;
     pub const COPY_CONTROL: usize = 0x2318;
     pub const COPY_DEST_BASE: usize = 0x2319;
@@ -1171,6 +1173,45 @@ pub(crate) struct Window {
     pub shift: (i32, i32),
 }
 
+/// What is added to the depth of a polygon: a factor of its slope and a
+/// constant.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Offset {
+    pub slope: f32,
+    pub constant: f32,
+}
+
+impl Offset {
+    /// For front faces, back faces and shapes that are not polygons.
+    pub fn new(regs: &[u32]) -> [Offset; 3] {
+        [(11, 0), (12, 2), (13, 0)].map(|(bit, at)| {
+            if bits(regs[reg::SC_MODE_CNTL], bit, 1) == 0 {
+                return Offset::default();
+            }
+            let f = |n: usize| f32::from_bits(regs[reg::POLY_OFFSET + at + n]);
+            Offset { slope: f(0) / 16.0, constant: f(1) }
+        })
+    }
+
+    fn apply(&self, t: &mut Triangle) {
+        if *self == Offset::default() {
+            return;
+        }
+        let [a, b, c] = &t.v;
+        let (bx, by, bz) = (b.x - a.x, b.y - a.y, (b.z - a.z) as f64);
+        let (cx, cy, cz) = (c.x - a.x, c.y - a.y, (c.z - a.z) as f64);
+        let area = bx * cy - cx * by;
+        if area == 0.0 {
+            return;
+        }
+        let slope = (bz * cy - cz * by).abs().max((bx * cz - cx * bz).abs()) / area.abs();
+        let add = self.slope * slope as f32 + self.constant;
+        for v in &mut t.v {
+            v.z += add;
+        }
+    }
+}
+
 impl Window {
     pub fn new(regs: &[u32]) -> Window {
         let vte = regs[reg::VTE_CNTL];
@@ -1324,6 +1365,11 @@ impl Window {
                 }
                 out.push(Triangle { v: t, back, sprite: 0 });
             }
+        }
+        let offsets = Offset::new(regs);
+        let polygon = !matches!(prim, 1 | 2 | 3 | 8 | 12);
+        for t in &mut out {
+            offsets[if polygon { t.back as usize } else { 2 }].apply(t);
         }
         out
     }

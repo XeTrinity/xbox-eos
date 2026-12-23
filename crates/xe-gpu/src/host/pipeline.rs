@@ -58,6 +58,8 @@ pub struct Depth {
     pub back: StencilFaceState,
     pub read_mask: u32,
     pub write_mask: u32,
+    /// The part of the polygon offset that goes with the slope, as bits.
+    pub slope: u32,
 }
 
 pub struct Pipeline {
@@ -242,7 +244,7 @@ pub fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u6
             depth_write_enabled: Some(k.write),
             depth_compare: Some(k.compare),
             stencil: StencilState { front: k.front, back: k.back, read_mask: k.read_mask, write_mask: k.write_mask },
-            bias: Default::default(),
+            bias: DepthBiasState { slope_scale: f32::from_bits(k.slope), ..Default::default() },
         }),
         multisample: MultisampleState { count: key.samples, ..Default::default() },
         fragment: key.pixels.map(|_| FragmentState {

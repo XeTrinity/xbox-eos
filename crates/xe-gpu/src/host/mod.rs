@@ -35,7 +35,7 @@ pub use device::{Card, descriptor, rank, suits};
 pub use pages::Pages;
 
 use back::{Back, Batch, Count, Slot, What, Work};
-use crate::draw::{self, Indices, Resolve, Window, bits, reg, sbits};
+use crate::draw::{self, Indices, Offset, Resolve, Window, bits, reg, sbits};
 use crate::edram::Edram;
 use crate::fetch::Texture;
 use crate::format::{Endian, target as rt};
@@ -546,6 +546,8 @@ struct Drawing {
     depth: Option<target::Key>,
     alpha: Option<u32>,
     constant: Color,
+    /// Added to depth.
+    offset: f32,
     /// The parts of the pipeline key that do not depend on shaders.
     key: pipeline::Key,
 }
@@ -597,7 +599,16 @@ impl Drawing {
             target::Key::new(info & 0xFFF, width, msaa, target::DEPTH + (info >> 16 & 1))
         });
         let mut depth_state = None;
+        let mut offset = Offset::default();
         if let Some(key) = depth {
+            let [front, back, other] = Offset::new(regs);
+            offset = match mode & 3 {
+                _ if !polygon => other,
+                1 => back,
+                2 => front,
+                _ if control & 2 != 0 && front != back => return Err(Unable),
+                _ => front,
+            };
             let (front, back) = (regs[reg::STENCIL], regs[reg::STENCIL_BACK]);
             let (stencil, both) = (control & 1 != 0, control & 0x80 != 0);
             if stencil && both && polygon && (front ^ back) & 0xFF_FFFF != 0 {
@@ -625,6 +636,7 @@ impl Drawing {
                 back: if stencil && both && polygon { face(20) } else { front_face },
                 read_mask: front >> 8 & 0xFF,
                 write_mask: if stencil { front >> 16 & 0xFF } else { 0 },
+                slope: offset.slope.to_bits(),
             });
         }
         let Some(any) = colors.iter().flatten().next().or(depth.as_ref()) else { return Ok(None) };
@@ -682,6 +694,7 @@ impl Drawing {
             depth,
             alpha: (pixels && cc & 8 != 0 && cc & 7 != 7).then_some(cc & 7),
             constant: Color { r: k[0], g: k[1], b: k[2], a: k[3] },
+            offset: offset.constant,
             key,
         }))
     }
@@ -695,7 +708,7 @@ impl Drawing {
         out.push(f(if half_depth { 0.5 } else { 1.0 }));
         // The host has pixel centres on halves.
         let shift = [w.shift.0, w.shift.1].map(|s| s as f32 - w.half + 0.5);
-        out.extend([f(w.offset[0] + shift[0]), f(w.offset[1] + shift[1]), f(w.offset[2]), 0]);
+        out.extend([f(w.offset[0] + shift[0]), f(w.offset[1] + shift[1]), f(w.offset[2] + self.offset), 0]);
         let point = regs[reg::POINT_SIZE];
         let half = match self.shape {
             Shape::Line => [(regs[reg::LINE_CNTL] & 0xFFFF).max(8), 0],
