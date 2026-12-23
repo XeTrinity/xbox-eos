@@ -34,8 +34,10 @@ impl Bus for Ram {
         }
         self.flat.write(Ram::place(addr), data)
     }
-    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
-        if write && addr & !0xFFF == WATCHED { None } else { self.flat.ram_page(Ram::place(addr), write, slot) }
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<(*mut u8, bool)> {
+        let writable = addr & !0xFFF != WATCHED;
+        let (host, _) = self.flat.ram_page(Ram::place(addr), write, slot)?;
+        (writable || !write).then_some((host, writable))
     }
     fn code_addr(&self, addr: u64) -> Option<u32> {
         self.flat.code_addr(Ram::place(addr))
