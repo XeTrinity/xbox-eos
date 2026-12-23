@@ -1,0 +1,754 @@
+//! The app: its pages, what the user can do, and the console at its foot.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, Ui, pos2, vec2};
+use xe_boot::BootConfig;
+use xe_gpu::host::Card;
+
+use crate::console::{Console, Launch};
+use crate::input::{Controls, Input};
+use crate::job::{self, Picked};
+use crate::library::{self, Library};
+use crate::settings::Settings;
+use crate::setup::Setup;
+use crate::sound::Sound;
+use crate::strip;
+use crate::theme::{self, BAD, INK, MUTED, NIGHT, SUN, muted, small};
+use crate::worker::{Cmd, RunState};
+use crate::{Options, machine};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Library,
+    Setup,
+    /// The console's picture.
+    Watch,
+}
+
+/// What the user asked for.
+pub enum Act {
+    Go(Page),
+    Watch,
+    /// Start the console, or start it anew, with this disc.
+    Start(Option<PathBuf>),
+    /// Start it with what is in the drive.
+    StartTray,
+    AskStop,
+    AskRestart,
+    TogglePause,
+    PickDisc,
+    Insert(PathBuf),
+    TakeOut,
+    Eject,
+    Save,
+    Load,
+    Cover,
+    Fullscreen,
+    Developer,
+    /// The settings changed; keep them.
+    Keep,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Question {
+    Stop,
+    Restart,
+    Close,
+}
+
+struct Toast {
+    text: String,
+    bad: bool,
+    since: Instant,
+}
+
+pub struct App {
+    home: PathBuf,
+    settings: Settings,
+    options: Options,
+    card: Option<Card>,
+    page: Page,
+    console: Console,
+    sound: Sound,
+    input: Input,
+    controls: Controls,
+    setup: Setup,
+    library: Library,
+    /// The disc in the drive while the console is off.
+    tray: Option<PathBuf>,
+    picking_disc: Option<Picked>,
+    question: Option<Question>,
+    toast: Option<Toast>,
+    /// The last message of the emulator that was shown.
+    told: String,
+    developer: bool,
+    machine_inside: bool,
+    /// Whether the console's strip stays over the picture.
+    menu: bool,
+    fullscreen: bool,
+    moved: Instant,
+    t0: Instant,
+    snapped: bool,
+    closing: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, options: Options, card: Option<Card>) -> Self {
+        let ctx = &cc.egui_ctx;
+        theme::install(ctx);
+        let home = options.home.clone();
+        let (mut settings, trouble) = Settings::load(&home);
+        settings.software |= options.software;
+        settings.parallel &= !options.one_thread;
+        settings.strict |= options.strict;
+        let mut sound = Sound::new(settings.mute || options.mute);
+        sound.volume = settings.volume;
+        let setup = Setup::new(&home);
+        let mut app = App {
+            page: Page::Library,
+            card,
+            console: Console::default(),
+            sound,
+            input: Input::new(),
+            controls: Controls::default(),
+            setup,
+            library: Library::default(),
+            tray: options.disc.clone(),
+            picking_disc: None,
+            question: None,
+            toast: None,
+            told: String::new(),
+            developer: options.developer,
+            machine_inside: false,
+            menu: false,
+            fullscreen: false,
+            moved: Instant::now(),
+            t0: Instant::now(),
+            snapped: false,
+            closing: false,
+            home,
+            settings,
+            options,
+        };
+        if let Some(t) = trouble {
+            app.say(t, true);
+        }
+        app.setup.take(ctx, app.options.look.clone());
+        app.library.look(ctx, &app.home, &app.settings);
+        if !app.ready() {
+            app.page = Page::Setup;
+        }
+        if app.options.start {
+            app.start(app.options.resume.clone());
+        }
+        if let Some(page) = app.options.page {
+            app.page = page;
+        }
+        app
+    }
+
+    /// Where the files of the console are, unless the command line names
+    /// others.
+    fn boot(&self) -> BootConfig {
+        let mut b = BootConfig::in_folder(&self.home);
+        let o = &self.options;
+        for (to, from) in [(&mut b.nand, &o.nand), (&mut b.keys, &o.keys), (&mut b.fuses, &o.fuses)] {
+            if let Some(f) = from {
+                *to = f.clone();
+            }
+        }
+        b.strict = self.settings.strict;
+        b.trace_len = 0;
+        b.disc = self.tray.clone();
+        b.hdd = self.drive();
+        b.hdd_scratch = o.hdd_scratch;
+        b
+    }
+
+    fn drive(&self) -> Option<PathBuf> {
+        self.options.hdd.clone().or_else(|| self.settings.drive.as_ref().map(|d| self.home.join(d)))
+    }
+
+    fn ready(&self) -> bool {
+        let b = self.boot();
+        b.nand.exists() && b.keys.exists() && b.fuses.exists()
+    }
+
+    fn start(&mut self, resume: Option<PathBuf>) {
+        let card = self.card.clone().filter(|_| !self.settings.software);
+        self.told.clear();
+        self.console.start(Launch { boot: self.boot(), resume, paused: self.options.paused, parallel: self.settings.parallel, card });
+        self.watch();
+    }
+
+    fn watch(&mut self) {
+        self.page = Page::Watch;
+        self.menu = false;
+        self.moved = Instant::now();
+    }
+
+    fn say(&mut self, text: impl Into<String>, bad: bool) {
+        self.toast = Some(Toast { text: text.into(), bad, since: Instant::now() });
+    }
+
+    fn keep_settings(&mut self) {
+        self.settings.volume = self.sound.volume;
+        self.settings.mute = self.sound.mute;
+        if let Err(e) = self.settings.save(&self.home) {
+            self.say(format!("The settings could not be kept. {e}"), true);
+        }
+    }
+
+    /// One quick save for each disc, since a state only fits the disc it was
+    /// made with.
+    fn quick(&self) -> PathBuf {
+        let disc = self.disc_name().unwrap_or_else(|| "console".into());
+        let name: String = disc.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+        self.home.join("states").join(name + ".state")
+    }
+
+    fn disc_path(&self) -> Option<&Path> {
+        self.tray.as_deref()
+    }
+
+    fn disc_name(&self) -> Option<String> {
+        let p = self.disc_path()?;
+        let title = self.library.entry(p).map(|e| e.title.clone());
+        Some(title.unwrap_or_else(|| p.file_stem().unwrap_or_default().to_string_lossy().into_owned()))
+    }
+
+    fn act(&mut self, ctx: &egui::Context, frame: &eframe::Frame, act: Act) {
+        match act {
+            Act::Go(p) => {
+                if p == Page::Setup {
+                    self.setup = Setup::new(&self.home);
+                }
+                self.set_fullscreen(ctx, false);
+                self.page = p;
+            }
+            Act::Watch => self.watch(),
+            Act::Start(disc) => {
+                if !self.ready() {
+                    self.page = Page::Setup;
+                    return self.say("Set up your console first.", false);
+                }
+                self.tray = disc;
+                self.start(None);
+                if self.settings.fullscreen {
+                    self.set_fullscreen(ctx, true);
+                }
+            }
+            Act::StartTray => self.act(ctx, frame, Act::Start(self.tray.clone())),
+            Act::AskStop => self.question = Some(Question::Stop),
+            Act::AskRestart => self.question = Some(Question::Restart),
+            Act::TogglePause => {
+                self.console.send(if self.console.snap.state == RunState::Paused { Cmd::Run } else { Cmd::Pause });
+            }
+            Act::PickDisc => {
+                self.picking_disc = Some(job::pick_files(ctx, frame, "Disc image", &[("Disc images", &["iso"])]));
+            }
+            Act::Insert(p) => {
+                if self.console.on() {
+                    self.console.send(Cmd::Disc(Some(p.clone())));
+                    self.watch();
+                }
+                self.tray = Some(p);
+            }
+            Act::TakeOut => {
+                self.tray = None;
+                self.console.send(Cmd::Disc(None));
+            }
+            Act::Eject => self.console.send(Cmd::Eject),
+            Act::Save => {
+                let to = self.quick();
+                match std::fs::create_dir_all(to.parent().unwrap_or(&self.home)) {
+                    Ok(()) => self.console.send(Cmd::Save(to)),
+                    Err(e) => self.say(format!("Could not save. {}: {e}", to.display()), true),
+                }
+            }
+            Act::Load => {
+                let from = self.quick();
+                if !from.exists() {
+                    return self.say("There is no quick save for this disc yet. F5 makes one.", false);
+                }
+                if self.console.trouble().is_some() {
+                    self.start(Some(from));
+                } else {
+                    self.console.send(Cmd::Load(from));
+                }
+            }
+            Act::Cover => self.take_cover(ctx),
+            Act::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
+            Act::Developer => {
+                self.developer ^= true;
+                self.page = Page::Watch;
+            }
+            Act::Keep => self.keep_settings(),
+        }
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.fullscreen != on {
+            self.fullscreen = on;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
+    }
+
+    fn take_cover(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.disc_path().and_then(|p| self.library.entry(p)).cloned() else {
+            return self.say("There is no game in the drive.", false);
+        };
+        let file = library::cover_file(&self.home, &e);
+        let shown = self.console.shown_at;
+        let scale = ctx.pixels_per_point();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let again = ctx.clone();
+        ctx.request_screenshot(move |img| {
+            let r = shown.unwrap_or(Rect::ZERO);
+            let saved = save_part(&img, r, scale, &file);
+            let _ = tx.send(saved);
+            again.request_repaint();
+        });
+        self.console.cover = Some((e.path, rx));
+        self.menu = false;
+        self.moved = Instant::now() - Duration::from_secs(60);
+    }
+
+    fn hotkeys(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.question.is_some() {
+            return;
+        }
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        let on = self.console.on();
+        let mut acts = Vec::new();
+        for (key, can, act) in [
+            (Key::F5, on, Act::Save),
+            (Key::F8, on, Act::TogglePause),
+            (Key::F9, on, Act::Load),
+            (Key::F11, true, Act::Fullscreen),
+            (Key::F12, on, Act::Developer),
+        ] {
+            if can && pressed(key) {
+                acts.push(act);
+            }
+        }
+        if pressed(Key::Escape) && self.page == Page::Watch {
+            if self.menu {
+                acts.push(Act::Go(Page::Library));
+            } else {
+                self.menu = true;
+            }
+        }
+        for a in acts {
+            self.act(ctx, frame, a);
+        }
+    }
+
+    fn dropped(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if paths.is_empty() {
+            return;
+        }
+        let disc = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")));
+        match disc {
+            Some(d) if self.ready() => self.act(ctx, frame, Act::Insert(d.clone())),
+            _ => {
+                if self.page != Page::Setup {
+                    self.act(ctx, frame, Act::Go(Page::Setup));
+                }
+                self.setup.take(ctx, paths);
+            }
+        }
+    }
+
+    /// Hand the controls to the console, but only while its picture has the
+    /// user's attention.
+    fn drive_controller(&mut self, ctx: &egui::Context) {
+        let read = self.input.read(ctx, &self.settings);
+        let attends = self.page == Page::Watch && self.question.is_none() && !self.menu;
+        if attends {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        let now = if attends { read } else { Controls::default() };
+        if now != self.controls {
+            self.controls = now;
+            self.console.send(Cmd::Controls(now));
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui) -> Option<Page> {
+        let mut to = None;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+            let p = ui.painter().clone();
+            theme::sun(&p, rect.center().x, rect.top() + 18.0, 8.0, 0.5);
+            theme::horizon(&p, Rect::from_min_size(rect.left_top() + vec2(0.0, 18.0), vec2(26.0, 2.0)), 1.0);
+            ui.label(RichText::new("xbox-eos").font(theme::title(24.0)));
+            ui.add_space(18.0);
+            for (page, name) in [(Page::Library, "Library"), (Page::Setup, "Console")] {
+                let here = self.page == page;
+                let text = RichText::new(name).font(if here { theme::bold(16.0) } else { egui::FontId::proportional(16.0) });
+                let r = ui.add(egui::Button::new(text.color(if here { INK } else { MUTED })).frame(false));
+                ui.add_space(6.0);
+                if here {
+                    let y = r.rect.bottom() - 1.0;
+                    ui.painter().hline(r.rect.x_range().shrink(14.0), y, egui::Stroke::new(2.0, SUN));
+                }
+                if r.clicked() {
+                    to = Some(page);
+                }
+            }
+        });
+        to
+    }
+
+    fn watch_page(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+        let paused = self.console.snap.state == RunState::Paused;
+        let dim = if paused || self.menu { 0.55 } else { 1.0 };
+        if self.console.trouble().is_some() {
+            self.console.paint(ui, rect, 0.2);
+            self.trouble(ui, frame);
+            return;
+        }
+        self.console.shown_at = self.console.paint(ui, rect, dim);
+        if self.console.shown_at.is_none() {
+            self.sunrise(ui, rect);
+        } else if paused {
+            let p = ui.painter();
+            p.circle_filled(rect.center(), 44.0, NIGHT.gamma_multiply(0.85));
+            theme::icon(p, Rect::from_center_size(rect.center(), vec2(44.0, 44.0)), theme::Icon::Pause, SUN);
+        }
+    }
+
+    /// While the console has no picture yet: the sun comes up with the stages
+    /// of its start.
+    fn sunrise(&self, ui: &Ui, rect: Rect) {
+        let s = &self.console.snap;
+        let steps = machine::JOURNEY.len() as f32;
+        let reached = machine::JOURNEY.iter().rposition(|j| j.0.is_none_or(|st| s.stages.iter().any(|x| x.1 == st))).unwrap_or(0);
+        let up = ui.ctx().animate_value_with_time(egui::Id::unique("sunrise"), (reached as f32 + 1.0) / steps, 0.8);
+        let y = rect.top() + rect.height() * 0.62;
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, NIGHT);
+        theme::sky(p, Rect::from_min_max(rect.min, pos2(rect.right(), y)), 0.15 + 0.85 * up);
+        theme::sun(p, rect.center().x, y, rect.height() * 0.09, 0.62 * up);
+        theme::horizon(p, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 2.0)), 1.0);
+        let (name, what) = (machine::JOURNEY[reached].1, machine::JOURNEY[reached].2);
+        theme::paint_text(p, pos2(rect.center().x, y + 26.0), Align2::CENTER_TOP, "Your console is starting", theme::title(28.0), INK, rect.width());
+        theme::paint_text(p, pos2(rect.center().x, y + 64.0), Align2::CENTER_TOP, &format!("{name}: {what}"), egui::FontId::proportional(15.0), MUTED, rect.width());
+    }
+
+    fn trouble(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let Some(why) = self.console.trouble().map(str::to_string) else { return };
+        let (title, text) = explain(&why, self.console.never_started());
+        let ctx = ui.ctx().clone();
+        let mut acts = Vec::new();
+        let width = (ui.available_width() - 60.0).min(620.0);
+        let top = (ui.available_height() * 0.5 - 190.0).max(20.0);
+        ui.add_space(top);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(width);
+            egui::Frame::new().fill(theme::PANEL).corner_radius(12).inner_margin(24).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(title).font(theme::title(30.0)));
+                    ui.label(text);
+                    egui::CollapsingHeader::new(small("Details")).id_salt("details").show(ui, |ui| {
+                        ui.label(RichText::new(&why).monospace().color(MUTED));
+                        if ui.button("Copy").clicked() {
+                            ctx.copy_text(why.clone());
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(theme::primary("Start again")).clicked() {
+                            acts.push(Act::StartTray);
+                        }
+                        if self.quick().exists() && ui.button("Load the quick save").clicked() {
+                            acts.push(Act::Load);
+                        }
+                        if self.console.never_started() && ui.button("Look at the console's files").clicked() {
+                            acts.push(Act::Go(Page::Setup));
+                        }
+                        if ui.button("Turn it off").clicked() {
+                            self.console.stop();
+                            acts.push(Act::Go(Page::Library));
+                        }
+                    });
+                });
+            });
+        });
+        for a in acts {
+            self.act(&ctx, frame, a);
+        }
+    }
+
+    fn ask(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(q) = self.question else { return };
+        let (title, yes) = match q {
+            Question::Stop => ("Turn the console off?", "Turn it off"),
+            Question::Restart => ("Restart the console?", "Restart it"),
+            Question::Close => ("Close xbox-eos?", "Turn it off and close"),
+        };
+        let mut answer = None;
+        let shown = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(title).font(theme::title(26.0)));
+            ui.label(muted("Whatever the game has not saved is lost."));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(theme::primary(yes)).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep playing").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if shown.should_close() {
+            answer = Some(false);
+        }
+        let Some(yes) = answer else { return };
+        self.question = None;
+        if !yes {
+            return;
+        }
+        match q {
+            Question::Stop => {
+                self.console.stop();
+                self.act(ctx, frame, Act::Go(Page::Library));
+            }
+            Question::Restart => self.act(ctx, frame, Act::StartTray),
+            Question::Close => {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.toast else { return };
+        let stay = Duration::from_secs(if t.bad { 9 } else { 4 });
+        let Some(left) = stay.checked_sub(t.since.elapsed()) else {
+            self.toast = None;
+            return;
+        };
+        ctx.request_repaint_after(left);
+        let at = egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -strip::HEIGHT - 18.0));
+        let r = at.order(egui::Order::Tooltip).show(ctx, |ui| {
+            let edge = egui::Stroke::new(1.0, if t.bad { BAD } else { theme::LINE });
+            egui::Frame::new().fill(theme::RAISED).stroke(edge).corner_radius(10).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                ui.set_max_width(560.0_f32.min(ctx.content_rect().width() - 80.0));
+                ui.label(&t.text);
+            });
+        });
+        if r.response.interact(Sense::click()).clicked() {
+            self.toast = None;
+        }
+    }
+
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some((path, after)) = self.options.snap.clone() else { return };
+        ctx.request_repaint_after(Duration::from_millis(200));
+        if self.snapped || self.t0.elapsed().as_secs_f32() < after {
+            return;
+        }
+        self.snapped = true;
+        let again = ctx.clone();
+        ctx.request_screenshot(move |img| {
+            let whole = Rect::from_min_size(pos2(0.0, 0.0), vec2(img.size[0] as f32, img.size[1] as f32));
+            match save_part(&img, whole, 1.0, Path::new(&path)) {
+                Ok(()) => println!("saved {path}"),
+                Err(e) => eprintln!("{e}"),
+            }
+            again.send_viewport_cmd(egui::ViewportCommand::Close);
+            again.request_repaint();
+        });
+    }
+}
+
+/// Save the part of a screenshot at `r`, given in points of `scale` pixels.
+fn save_part(img: &egui::ColorImage, r: Rect, scale: f32, to: &Path) -> Result<(), String> {
+    let [w, h] = img.size;
+    let clamp = |v: f32, most: usize| ((v * scale).round().max(0.0) as usize).min(most);
+    let (x0, x1, y0, y1) = (clamp(r.left(), w), clamp(r.right(), w), clamp(r.top(), h), clamp(r.bottom(), h));
+    let bytes: Vec<u8> = (y0..y1).flat_map(|y| &img.pixels[y * w + x0..y * w + x1]).flat_map(|c| c.to_array()).collect();
+    let picture = image::RgbaImage::from_raw((x1 - x0) as u32, (y1 - y0) as u32, bytes).filter(|p| p.width() * p.height() > 0);
+    let picture = picture.ok_or("there is no picture")?;
+    std::fs::create_dir_all(to.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    picture.save(to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// The emulator's reason in words for someone who wants to play.
+fn explain(why: &str, never_started: bool) -> (&'static str, String) {
+    let has = |s: &str| why.contains(s);
+    if never_started {
+        let text = if has("in use by another emulator") {
+            "Its hard drive is in use by another window of xbox-eos. Turn that console off first, or attach another drive."
+        } else if has("onebl_key") || has("CB is not decrypted") {
+            "The 1BL key is missing or wrong, so the first bootloader stays closed."
+        } else if has("os error 2") || has("os error 3") {
+            "One of its files is not where it was."
+        } else {
+            "One of its files cannot be used."
+        };
+        return ("The console could not start", text.into());
+    }
+    let text = if has("unimplemented") || has("unsupported") {
+        "It came to something xbox-eos cannot do yet. Starting again may help, but the same place will probably stop it again."
+    } else if has("bus fault") {
+        "The console used a part of its hardware that is not emulated yet, and xbox-eos is set to stop at that."
+    } else if has("every thread suspended") {
+        "All of the console's processors went to sleep, as they do when its software shuts it down."
+    } else {
+        "xbox-eos itself broke down. This is a fault in xbox-eos, not in your files."
+    };
+    ("The console has stopped", text.into())
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.screenshot(&ctx);
+        self.console.update(&ctx, frame, &self.sound.queue);
+        self.sound.update();
+        if ctx.input(|i| i.viewport().close_requested()) && self.console.running() && !self.closing && self.options.snap.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.question = Some(Question::Close);
+        }
+        self.dropped(&ctx, frame);
+        self.hotkeys(&ctx, frame);
+        self.drive_controller(&ctx);
+        if let Some(p) = job::take(&mut self.picking_disc).and_then(|p| p.into_iter().next()) {
+            self.act(&ctx, frame, Act::Insert(p));
+        }
+        if let Some((game, saved)) = self.console.cover.as_ref().and_then(|(g, rx)| Some((g.clone(), rx.try_recv().ok()?))) {
+            self.console.cover = None;
+            self.library.forget_picture(&game);
+            match saved {
+                Ok(()) => self.say("The library shows this picture now.", false),
+                Err(e) => self.say(format!("The picture could not be kept: {e}."), true),
+            }
+        }
+        if self.console.snap.message != self.told {
+            self.told = self.console.snap.message.clone();
+            if !self.told.is_empty() {
+                let bad = !["saved", "resumed", "inserted"].iter().any(|w| self.told.starts_with(w));
+                let text = match self.told.split_whitespace().next() {
+                    Some("saved") => "Saved. F9 comes back to this moment.".into(),
+                    Some("resumed") => "Back at the saved moment.".into(),
+                    Some("inserted") => format!("{} is in the drive.", self.disc_name().unwrap_or_default()),
+                    _ => self.told.clone(),
+                };
+                self.say(text, bad);
+            }
+        }
+        if ctx.input(|i| i.pointer.delta() != vec2(0.0, 0.0) || i.pointer.any_down()) {
+            self.moved = Instant::now();
+        }
+
+        let watching = self.page == Page::Watch && self.console.on();
+        if self.page == Page::Watch && !watching {
+            self.page = Page::Library;
+        }
+        let mut acts = Vec::new();
+        if watching && !self.developer {
+            const LINGER: Duration = Duration::from_millis(2500);
+            let rect = ui.max_rect();
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.watch_page(ui, frame));
+            let awake = self.moved.elapsed() < LINGER;
+            if awake {
+                ctx.request_repaint_after(LINGER - self.moved.elapsed());
+            }
+            let held = self.console.cover.is_some();
+            let show = !held && (awake || self.menu || !self.console.running() || egui::Popup::is_any_open(&ctx));
+            let t = ctx.animate_bool_with_time(egui::Id::unique("strip"), show, 0.16);
+            if t > 0.0 {
+                let at = Rect::from_min_size(pos2(rect.left(), rect.bottom() - strip::HEIGHT * t), vec2(rect.width(), strip::HEIGHT));
+                let area = egui::Area::new(egui::Id::unique("strip over the picture")).fixed_pos(at.min).constrain(false);
+                area.show(&ctx, |ui| {
+                    ui.set_min_size(at.size());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| acts = self.strip(ui, true));
+                });
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            }
+        } else {
+            egui::Panel::bottom("strip").exact_size(strip::HEIGHT).frame(egui::Frame::new()).show(ui, |ui| acts = self.strip(ui, watching));
+            if watching {
+                self.developer_view(ui, frame);
+            } else {
+                let top = egui::Frame::new().fill(NIGHT).inner_margin(egui::Margin::symmetric(24, 12));
+                if let Some(p) = egui::Panel::top("header").frame(top).show(ui, |ui| self.header(ui)).inner {
+                    acts.push(Act::Go(p));
+                }
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(NIGHT)).show(ui, |ui| match self.page {
+                    Page::Setup => {
+                        if self.setup.show(ui, frame, &self.home) {
+                            self.say("Your console is set up.", false);
+                            acts.push(Act::Go(Page::Library));
+                        }
+                    }
+                    _ => acts.extend(self.library.show(ui, frame, &self.home, &mut self.settings, self.console.on())),
+                });
+            }
+        }
+        for a in acts {
+            self.act(&ctx, frame, a);
+        }
+        self.ask(&ctx, frame);
+        self.toast(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.console.stop();
+        self.console.wait();
+    }
+}
+
+impl App {
+    fn strip(&mut self, ui: &mut Ui, watching: bool) -> Vec<Act> {
+        let (disc, gamepad) = (self.disc_name(), self.input.gamepad());
+        let drive = self.drive().map(|d| d.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let ready = self.ready();
+        let facts = strip::Facts {
+            console: &self.console,
+            disc: disc.as_deref(),
+            drive: drive.as_deref(),
+            gamepad: gamepad.as_deref(),
+            watching,
+            ready,
+            fullscreen: self.fullscreen,
+        };
+        strip::show(ui, &facts, &mut self.sound)
+    }
+
+    fn developer_view(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let side = egui::Frame::new().fill(NIGHT).inner_margin(12);
+        let time = self.t0.elapsed().as_secs_f32();
+        egui::Panel::top("machine").frame(egui::Frame::new().fill(NIGHT).inner_margin(12)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.machine_inside, false, "Picture");
+                ui.selectable_value(&mut self.machine_inside, true, "Processor");
+            });
+            machine::top(ui, &self.console.snap, time, |c| self.console.send(c));
+        });
+        egui::Panel::left("signals").default_size(270.0).frame(side).show(ui, |ui| machine::left(ui, &self.console.snap));
+        egui::Panel::right("devices").default_size(340.0).frame(side).show(ui, |ui| machine::right(ui, &self.console.snap));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(NIGHT)).show(ui, |ui| {
+            if self.machine_inside {
+                machine::center(ui, &self.console.snap);
+            } else {
+                self.watch_page(ui, frame);
+            }
+        });
+    }
+}

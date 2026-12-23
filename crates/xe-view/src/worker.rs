@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::input::Controls;
@@ -178,6 +179,9 @@ pub struct Worker {
     pub tx: Sender<Cmd>,
     pub snap: Arc<Mutex<Snapshot>>,
     pub shown: Arc<Shown>,
+    /// Ends some time after `tx` is dropped, and with it the hold on the
+    /// drives' files.
+    pub thread: JoinHandle<()>,
 }
 
 /// The newest picture that is complete.
@@ -210,11 +214,11 @@ pub fn spawn(
     let its = shown.clone();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("emulator".into())
         .spawn(move || run(cfg, resume, autorun, rx, shared, sound, its))
         .expect("spawn emulator thread");
-    Worker { tx, snap, shown }
+    Worker { tx, snap, shown, thread }
 }
 
 struct Session {

@@ -1,6 +1,6 @@
 [package]
 name = "xe-view"
-description = "Live viewer: watch the emulated console boot"
+description = "The app: set up a console, start games and play them in a window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,3 +15,11 @@ xe-machine = { path = "../xe-machine" }
 xe-boot = { path = "../xe-boot" }
 gilrs = "0.11"
 cpal = "0.18"
+dirs = "7"
+pollster = "0.4"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

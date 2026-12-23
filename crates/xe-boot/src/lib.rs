@@ -3,6 +3,7 @@
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
+pub mod games;
 pub mod setup;
 
 use std::path::{Path, PathBuf};

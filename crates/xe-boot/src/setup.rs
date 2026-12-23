@@ -127,11 +127,10 @@ fn hex_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
 
 fn read_fuses(text: &str) -> Option<[u64; 12]> {
     let mut rows = [None; 12];
-    for line in text.lines() {
-        let Some((_, rest)) = line.to_ascii_lowercase().split_once("fuseset").map(|(a, b)| (a.len(), b.to_string())) else { continue };
-        let (n, value) = rest.split_once(':')?;
+    for part in text.to_ascii_lowercase().split("fuseset").skip(1) {
+        let (n, value) = part.split_once(':')?;
         let row = rows.get_mut(n.trim().parse::<usize>().ok()?)?;
-        let value = hex_words(value).find(|w| w.1.len() == 16)?.1;
+        let value = hex_words(value).map(|w| w.1).find(|w| w.len() == 16)?;
         let value = u64::from_str_radix(value, 16).ok();
         // A tool's guess at the fuses lists one row twice.
         if row.is_some() && *row != value {
@@ -255,8 +254,9 @@ impl Collection {
         let mut note = |s: &str| if !what.iter().any(|w| w == s) { what.push(s.to_string()) };
         for line in text.lines() {
             let lower = line.to_ascii_lowercase();
+            let mut from = 0;
             for (at, word) in hex_words(line).filter(|w| matches!(w.1.len(), 16 | 32)) {
-                let before = &lower[..at];
+                let before = &lower[std::mem::replace(&mut from, at + word.len())..at];
                 let bytes = parse_hex(word).unwrap();
                 if let Ok(eight) = <[u8; 8]>::try_from(&bytes[..]) {
                     if before.contains("security") {
@@ -336,8 +336,10 @@ impl Collection {
         let mut warnings = Vec::new();
 
         let nand = match b {
-            None if self.refused.iter().any(|r| r.1.contains("NAND")) => State::Bad("None of the backups can be used.".into()),
-            None => State::Missing,
+            None => match self.refused.iter().find(|r| r.1.contains("NAND") && !r.1.starts_with("not")) {
+                Some((path, why)) => State::Bad(format!("{}: {why}", path.file_name().unwrap_or_default().to_string_lossy())),
+                None => State::Missing,
+            },
             Some(b) => {
                 if b.damaged > 0 {
                     warnings.push(format!(
@@ -445,6 +447,7 @@ mod tests {
         let rows = |f: &dyn Fn(usize) -> String| (0..12).map(f).collect::<String>();
         let xell = rows(&|i| format!("fuseset {i:02}: {:016x}\r\n", i)) + "\r\nYour CPU key : 00112233445566778899AABBCCDDEEFF\n";
         assert_eq!(read_fuses(&xell).unwrap()[11], 11);
+        assert_eq!(read_fuses(&xell.replace("\r\n", " ")).unwrap()[11], 11, "pasted into one line");
         let noted = rows(&|i| format!("  FUSESET {i:02}: {:016X} (retail)\n", i * 16));
         assert_eq!(read_fuses(&noted).unwrap()[11], 176);
         let guess = xell.clone() + "fuseset 02: 00000000000000F0 (allow cseq 2)\n";
@@ -461,6 +464,7 @@ mod tests {
         assert_eq!(c.text(&format!("1BL Key set to  : 0x{hex} sum: 0x983\nxex Key set to  : 0x{hex}")), ["1BL key"]);
         assert_eq!(c.text(&format!("{hex} *nanddump1.bin")), [""; 0]);
         assert_eq!(c.text(&format!("cpu_key = \"{hex}\"\nonebl_key = \"{hex}\"\nsecurity_value = \"0011223344556677\"")).len(), 3);
+        assert_eq!(c.text(&format!("Your DVD key : {hex} Your 1BL key : {hex}")), ["1BL key"]);
         assert!(c.typed("0011").is_err());
         assert!(c.typed("not a key").is_err());
         assert_eq!(c.typed("00 11 22 33 44 55 66 77").unwrap(), "security value");
