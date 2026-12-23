@@ -52,12 +52,42 @@ pub(crate) struct Parallel {
     marks: Vec<AtomicU64>,
     /// Threads that did nothing but spin when they last ran.
     spinning: [bool; THREADS],
+    waits: [Waits; THREADS],
+}
+
+/// What a thread's registers were when it last stopped to spin.
+///
+/// Threads that answer each other quickly also do little but spin in every
+/// round. Only one whose registers come back to what they were is waiting.
+#[derive(Clone, Default)]
+struct Waits {
+    /// With the time base then. Some loops have a few places to stop at.
+    seen: [(u64, [u64; 32]); 4],
+    next: usize,
+}
+
+impl Waits {
+    /// Whether `t` has been here before. If it waits for a time, that may
+    /// have passed.
+    fn again(&mut self, t: &Thread) -> bool {
+        let timed = t.gpr.iter().any(|&r| r as u32 == t.tb as u32);
+        let again = self.seen.iter().any(|(tb, gpr)| {
+            let passed = t.tb.wrapping_sub(*tb) as u32;
+            t.gpr.iter().zip(gpr).all(|(new, old)| {
+                let d = new.wrapping_sub(*old) as u32;
+                new == old || timed && (d == passed || d == passed.wrapping_neg())
+            })
+        });
+        self.seen[self.next] = (t.tb, t.gpr);
+        self.next = (self.next + 1) % self.seen.len();
+        again
+    }
 }
 
 impl Parallel {
     fn new() -> std::io::Result<Parallel> {
         let hosts = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Ok(Parallel { pool: Pool::new(hosts.min(THREADS + 1) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS] })
+        Ok(Parallel { pool: Pool::new(hosts.min(THREADS + 1) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS], waits: Default::default() })
     }
 }
 
@@ -493,7 +523,7 @@ impl Machine {
         for s in slices {
             let s = s.into_inner().unwrap();
             state.spinning[s.id] = s.spinning;
-            idle &= s.spinning && s.n < SPIN_SLICE;
+            idle &= s.spinning && s.n < SPIN_SLICE && state.waits[s.id].again(s.t);
             longest = longest.max(s.n);
             self.icount += s.retired;
             runs += s.runs;
@@ -530,7 +560,7 @@ impl Machine {
         let ticks = self.time_acc / INSNS_PER_TICK;
         self.time_acc %= INSNS_PER_TICK;
         self.elapse(ticks);
-        if idle && stop.is_none() {
+        if idle && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
             self.skip_ahead();
         }
         stop

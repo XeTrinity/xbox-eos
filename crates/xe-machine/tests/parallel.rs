@@ -92,6 +92,39 @@ fn a_spinlock_keeps_others_out() {
 }
 
 #[test]
+fn time_is_not_skipped_while_threads_answer_each_other() {
+    let prog = [
+        // Numbers that cannot be taken for the time.
+        lis(12, 0x7000),
+        addi(6, 12, EACH),
+        cmpwi(0, 5, 0),
+        bne(0, 40),
+        // One counts at LOCK and waits until the other has counted as far.
+        addi(12, 12, 1),
+        stw(12, 3, 0),
+        PAUSE,
+        lwz(7, 4, 0),
+        cmpw(0, 7, 12),
+        bne(0, -12),
+        cmpw(0, 12, 6),
+        bne(0, -28),
+        b(36),
+        // The other copies what it sees.
+        PAUSE,
+        lwz(7, 3, 0),
+        cmpw(0, 7, 12),
+        beq(0, -12),
+        mr(12, 7),
+        stw(12, 4, 0),
+        cmpw(0, 12, 6),
+        bne(0, -28),
+        li(31, 1),
+        b(0),
+    ];
+    assert_eq!(run(2, &prog).skipped_ticks, 0);
+}
+
+#[test]
 fn sync_orders_a_load_after_a_store() {
     // Each of two threads stores to its own word and reads the other's. At
     // least one must see the other's store. They meet before every turn.
