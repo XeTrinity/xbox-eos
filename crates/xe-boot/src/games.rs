@@ -34,6 +34,8 @@ pub struct Entry {
     pub bytes: u64,
     pub kind: Kind,
     pub title: String,
+    /// Whether the title is only what the file is called.
+    pub guessed: bool,
     pub title_id: Option<u32>,
     /// This disc and how many the game has, if it is more than one.
     pub disc: Option<[u8; 2]>,
@@ -129,6 +131,47 @@ fn package_header(p: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
     Some((title, picture(0x1716, 0x571A).or_else(|| picture(0x1712, 0x171A))))
 }
 
+/// The name and picture of a running game, from the resource it has in the
+/// console's memory. On the disc that is encrypted.
+pub fn find_resource(ram: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
+    ram.as_chunks::<0x1000>().0.iter().enumerate().filter(|(_, page)| page.starts_with(b"XDBF")).find_map(|(n, _)| resource(&ram[n * 0x1000..], title_id))
+}
+
+fn resource(r: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
+    const ENTRY: usize = 18;
+    const PICTURES: u16 = 2;
+    const TEXTS: u16 = 3;
+    const TITLE: u32 = 0x8000;
+    const ENGLISH: u32 = 1;
+    const HEADER: u32 = u32::from_be_bytes(*b"XTHD");
+    let [room, count, free] = [be(r, 8)?, be(r, 12)?, be(r, 16)?].map(|n| n.min(0x1_0000) as usize);
+    let data = r.get(24 + room * ENTRY + free * 8..)?;
+    let entries: Vec<(u16, u32, &[u8])> = (0..count)
+        .filter_map(|i| {
+            let e = r.get(24 + i * ENTRY..)?.get(..ENTRY)?;
+            let at = be(e, 10)? as usize;
+            Some((u16::from_be_bytes([e[0], e[1]]), be(e, 6)?, data.get(at..at.checked_add(be(e, 14)? as usize)?)?))
+        })
+        .collect();
+    entries.iter().find(|e| e.1 == HEADER && be(e.2, 12) == Some(title_id))?;
+    let title = |text: &[u8]| {
+        let mut rest = text.get(14..)?;
+        while let [a, b, c, d, more @ ..] = rest {
+            let (value, next) = more.split_at_checked(u16::from_be_bytes([*c, *d]) as usize)?;
+            if u16::from_be_bytes([*a, *b]) as u32 == TITLE {
+                return Some(String::from_utf8_lossy(value).trim_matches(['\0', ' ']).to_string());
+            }
+            rest = next;
+        }
+        None
+    };
+    let mut texts: Vec<_> = entries.iter().filter(|e| e.0 == TEXTS && e.2.starts_with(b"XSTR")).collect();
+    texts.sort_by_key(|e| e.1 != ENGLISH);
+    let name = texts.iter().find_map(|e| title(e.2)).filter(|t| !t.is_empty())?;
+    let picture = entries.iter().find(|e| e.0 == PICTURES && e.1 == TITLE).map(|e| e.2.to_vec()).unwrap_or_default();
+    Some((name, picture))
+}
+
 /// A title made from a file's name, without what dumping tools add to it.
 fn from_name(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy().replace(['_', '.'], " ");
@@ -149,7 +192,7 @@ fn from_name(path: &Path) -> String {
 impl Entry {
     pub fn read(path: &Path) -> Result<Entry> {
         let bytes = std::fs::metadata(path)?.len();
-        let mut e = Entry { path: path.into(), bytes, kind: Kind::Data, title: from_name(path), title_id: None, disc: None, picture: None };
+        let mut e = Entry { path: path.into(), bytes, kind: Kind::Data, title: from_name(path), guessed: true, title_id: None, disc: None, picture: None };
         // Whatever the machine would refuse, in its own words.
         let disc = Disc::open(path);
         let Some(mut v) = Volume::open(path)? else {
@@ -168,7 +211,9 @@ impl Entry {
         if let Some(at) = v.find("nxeart")?
             && let Some((title, picture)) = package_header(&v.read(at, 0x971A)?)
         {
-            e.title = if title.is_empty() { e.title } else { title };
+            if !title.is_empty() {
+                (e.title, e.guessed) = (title, false);
+            }
             e.picture = picture;
         }
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -221,7 +266,7 @@ pub fn images(folder: &Path, depth: usize) -> Vec<PathBuf> {
 /// The error for a file that is no image at all.
 pub fn unreadable(path: &Path, e: &Error) -> Entry {
     let why = if e.kind() == ErrorKind::UnexpectedEof { invalid("the image is cut off").to_string() } else { e.to_string() };
-    Entry { path: path.into(), bytes: 0, kind: Kind::Unplayable(format!("{}.", capital(&why))), title: from_name(path), title_id: None, disc: None, picture: None }
+    Entry { path: path.into(), bytes: 0, kind: Kind::Unplayable(format!("{}.", capital(&why))), title: from_name(path), guessed: true, title_id: None, disc: None, picture: None }
 }
 
 #[cfg(test)]
@@ -289,6 +334,33 @@ mod tests {
         assert!(matches!(read("part.iso", &image(0, false)).kind, Kind::Unplayable(why) if why.contains("only the game's own part")));
         assert_eq!(read("loop.iso", &image(0, true)).title_id, Some(0x1234_5678));
         assert_eq!(read("data.iso", &vec![0; 64 * BLOCK]).kind, Kind::Data);
+    }
+
+    #[test]
+    fn a_running_game_is_recognised_by_its_number() {
+        let text = |t: &str| [&b"XSTR\0\0\0\x01\0\0\0\0\0\x02"[..], &[0, 5, 0, 1, b'x', 0x80, 0, 0, t.len() as u8], t.as_bytes()].concat();
+        let head = [&b"XTHD\0\0\0\x01\0\0\0\0"[..], &0x1234_5678u32.to_be_bytes()].concat();
+        let parts = [(1u16, u32::from_be_bytes(*b"XTHD"), head), (2, 0x8000, b"\x89PNG".to_vec()), (3, 2, text("Un jeu")), (3, 1, text("A Game"))];
+        let mut r = b"XDBF\0\x01\0\0\0\0\0\x08\0\0\0\x04\0\0\0\x01\0\0\0\0".to_vec();
+        let mut data = Vec::<u8>::new();
+        for (kind, id, d) in &parts {
+            r.extend(kind.to_be_bytes());
+            r.extend((*id as u64).to_be_bytes());
+            r.extend((data.len() as u32).to_be_bytes());
+            r.extend((d.len() as u32).to_be_bytes());
+            data.extend(d);
+        }
+        r.resize(24 + 8 * 18 + 8, 0);
+        r.extend(data);
+        let mut ram = vec![0; 0x4000];
+        ram[0x1000..0x1004].copy_from_slice(b"XDBF");
+        ram[0x2000..0x2000 + r.len()].copy_from_slice(&r);
+        assert_eq!(find_resource(&ram, 0x1234_5678), Some(("A Game".into(), b"\x89PNG".to_vec())));
+        assert_eq!(find_resource(&ram, 1), None);
+        for end in (0x2000..0x2000 + r.len()).step_by(7) {
+            ram[end..].fill(0xFF);
+            find_resource(&ram, 0x1234_5678);
+        }
     }
 
     #[test]

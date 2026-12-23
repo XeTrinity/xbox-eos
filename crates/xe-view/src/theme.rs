@@ -344,6 +344,17 @@ pub fn clipped(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
     ui.add(egui::Label::new(text).truncate())
 }
 
+/// A size as drives and files have it on the box.
+pub fn bytes(n: u64) -> String {
+    match n as f64 {
+        n if n >= 99.5e9 => format!("{:.0} GB", n / 1e9),
+        n if n >= 1e9 => format!("{:.1} GB", n / 1e9),
+        n if n >= 1e6 => format!("{:.0} MB", n / 1e6),
+        n if n >= 1e3 => format!("{:.0} KB", n / 1e3),
+        n => format!("{n} bytes"),
+    }
+}
+
 /// Text painted into a place, cut to `width`. Returns where it ended up.
 pub fn paint_text(p: &Painter, at: Pos2, anchor: Align2, text: &str, font: FontId, color: Color32, width: f32) -> Rect {
     let mut job = epaint::text::LayoutJob::simple_singleline(text.into(), font, color);

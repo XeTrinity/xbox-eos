@@ -52,7 +52,8 @@ Without options it opens on your library. These start the console at once:
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
   --page library|console  --size WIDTHxHEIGHT
-                       how the window opens";
+                       open the window there and like that; with a page, the console
+                       waits to be started";
 
 /// What the command line asks for.
 #[derive(Default)]
@@ -150,6 +151,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         }
         o.start |= starts;
     }
+    // Then the console is started from there, by hand.
+    o.start &= o.page.is_none();
     o.bench = length.map(|l| bench::Bench::new(l, warm, out));
     if let Some(s) = &mut o.snap {
         s.1 = after;
@@ -253,6 +256,7 @@ mod tests {
         let o = options("--lax --hdd a.img --disc b.iso --after 3 --snap c.png").unwrap();
         assert!(o.start);
         assert_eq!((o.hdd, o.disc, o.snap), (Some("a.img".into()), Some("b.iso".into()), Some(("c.png".into(), 3.0))));
+        assert!(!options("--disc b.iso --page library").unwrap().start);
         assert!(options("--disc").is_err());
         assert!(options("--bogus").is_err());
     }

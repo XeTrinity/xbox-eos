@@ -1,6 +1,6 @@
 //! The games the user has as disc images.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
@@ -9,7 +9,7 @@ use xe_boot::games::{self, Entry, Kind};
 use crate::app::Act;
 use crate::job::{self, Job, Picked};
 use crate::settings::Settings;
-use crate::theme::{self, BAD, EMBER, Icon, INK, LINE, MUTED, NIGHT, PANEL, RAISED, SUN, muted, small};
+use crate::theme::{self, BAD, EMBER, INK, Icon, MUTED, NIGHT, PANEL, RAISED, SUN, muted, small};
 
 const FOLDERS_DEEP: usize = 4;
 
@@ -19,14 +19,24 @@ pub struct Library {
     looking: Option<Job<Vec<Entry>>>,
     picking: Option<Picked>,
     pictures: HashMap<PathBuf, Option<TextureHandle>>,
+    /// Names of games by their number, learned while they ran.
+    names: BTreeMap<String, String>,
     /// The game whose trouble is explained.
     asked: Option<Entry>,
 }
 
+fn key(e: &Entry) -> String {
+    e.title_id.map_or_else(|| e.title.replace(|c: char| !c.is_alphanumeric(), "-"), |id| format!("{id:08X}"))
+}
+
 /// Where the picture a player took of a game is kept.
 pub fn cover_file(home: &Path, e: &Entry) -> PathBuf {
-    let name = e.title_id.map_or_else(|| e.title.replace(|c: char| !c.is_alphanumeric(), "-"), |id| format!("{id:08X}"));
-    home.join("covers").join(name + ".png")
+    home.join("covers").join(key(e) + ".png")
+}
+
+/// Where the picture a game has for itself is kept.
+fn own_file(home: &Path, key: &str) -> PathBuf {
+    home.join("covers").join(format!("{key}-own.png"))
 }
 
 fn texture(ctx: &egui::Context, png: &[u8]) -> Option<TextureHandle> {
@@ -37,6 +47,8 @@ fn texture(ctx: &egui::Context, png: &[u8]) -> Option<TextureHandle> {
 
 impl Library {
     pub fn look(&mut self, ctx: &egui::Context, home: &Path, s: &Settings) {
+        let names = std::fs::read_to_string(home.join("covers/names.toml"));
+        self.names = names.ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
         let folders: Vec<PathBuf> = std::iter::once(home.to_path_buf()).chain(s.folders.iter().cloned()).collect();
         self.looking = Some(Job::new(ctx, move || {
             let mut paths: Vec<PathBuf> = folders.iter().flat_map(|f| games::images(f, FOLDERS_DEEP)).collect();
@@ -48,8 +60,45 @@ impl Library {
         }));
     }
 
+    /// Take in what looking has found, on whichever page the player is.
+    pub fn update(&mut self) {
+        if let Some(entries) = job::take(&mut self.looking) {
+            self.entries = entries;
+            self.name();
+            self.pictures.clear();
+        }
+    }
+
     pub fn entry(&self, path: &Path) -> Option<&Entry> {
         self.entries.iter().find(|e| e.path == path)
+    }
+
+    fn name(&mut self) {
+        for e in self.entries.iter_mut().filter(|e| e.guessed) {
+            if let Some(n) = self.names.get(&key(e)) {
+                e.title = n.clone();
+            }
+        }
+    }
+
+    /// The number of a game that only its file has given a name so far.
+    pub fn nameless(&self, path: &Path) -> Option<u32> {
+        self.entry(path).filter(|e| e.guessed && !self.names.contains_key(&key(e)))?.title_id
+    }
+
+    /// Keep what a running game has said about itself.
+    pub fn learn(&mut self, home: &Path, id: u32, name: String, picture: &[u8]) -> Result<(), String> {
+        let id = format!("{id:08X}");
+        let folder = home.join("covers");
+        self.names.insert(id.clone(), name);
+        self.name();
+        let mine: Vec<PathBuf> = self.entries.iter().filter(|e| key(e) == id).map(|e| e.path.clone()).collect();
+        mine.iter().for_each(|p| self.forget_picture(p));
+        let names = toml::to_string(&self.names).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join("names.toml"), names))
+            .and_then(|()| std::fs::write(own_file(home, &id), picture))
+            .map_err(|e| format!("{}: {e}", folder.display()))
     }
 
     /// A game's picture has changed.
@@ -60,10 +109,6 @@ impl Library {
     pub fn show(&mut self, ui: &mut Ui, frame: &eframe::Frame, home: &Path, s: &mut Settings, on: bool) -> Vec<Act> {
         let mut acts = Vec::new();
         let ctx = ui.ctx().clone();
-        if let Some(entries) = job::take(&mut self.looking) {
-            self.entries = entries;
-            self.pictures.clear();
-        }
         if let Some(folders) = job::take(&mut self.picking)
             && !folders.is_empty()
         {
@@ -124,8 +169,8 @@ impl Library {
                 continue;
             };
             let picture = self.pictures.entry(e.path.clone()).or_insert_with(|| {
-                let taken = std::fs::read(cover_file(home, e)).ok();
-                taken.as_ref().or(e.picture.as_ref()).and_then(|png| texture(&ctx, png))
+                let own = || e.picture.clone().or_else(|| std::fs::read(own_file(home, &key(e))).ok());
+                std::fs::read(cover_file(home, e)).ok().or_else(own).and_then(|png| texture(&ctx, &png))
             });
             if let Some(asked) = game_tile(ui, at, e, picture.as_ref(), on, acts) {
                 self.asked = Some(asked);
@@ -212,20 +257,16 @@ fn game_tile(ui: &mut Ui, at: Rect, e: &Entry, picture: Option<&TextureHandle>, 
         }
         None => {
             backdrop(&p, art, &e.title, bad);
-            let mut job = egui::text::LayoutJob::simple(
-                e.title.clone(),
-                theme::title(26.0),
-                if bad { MUTED } else { INK },
-                art.width() - 28.0,
-            );
-            job.wrap.max_rows = 3;
-            job.halign = egui::Align::Center;
-            let galley = p.layout_job(job);
-            p.galley(pos2(art.center().x, art.center().y - galley.size().y / 2.0), galley, INK);
+            // A disc coming up over the horizon.
+            let c = pos2(art.center().x, art.bottom() - 2.0);
+            let pen = |a: f32| Stroke::new(1.5, INK.gamma_multiply(if bad { a * 0.4 } else { a }));
+            for (r, a) in [(0.14, 0.9), (0.20, 0.5), (0.52, 0.25), (0.60, 0.7)] {
+                p.circle_stroke(c, art.height() * r, pen(a));
+            }
         }
     }
     let disc = e.disc.map(|[n, of]| format!("Disc {n} of {of}"));
-    let size = format!("{:.1} GB", e.bytes as f64 / 1e9);
+    let size = theme::bytes(e.bytes);
     let below = match (&e.kind, disc) {
         (Kind::Unplayable(_), _) => "Cannot start: why?".to_string(),
         (Kind::Data, _) => format!("Data disc, {size}"),
@@ -274,16 +315,26 @@ fn game_tile(ui: &mut Ui, at: Rect, e: &Entry, picture: Option<&TextureHandle>, 
 
 /// A sky of the game's own, for want of a picture.
 fn backdrop(p: &egui::Painter, art: Rect, title: &str, bad: bool) {
-    let hash = title.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    let hue = [0.58, 0.62, 0.50, 0.94, 0.04, 0.76][hash as usize % 6];
-    let c = |s: f32, v: f32| Color32::from(egui::ecolor::Hsva::new(hue, s, if bad { v * 0.4 } else { v }, 1.0));
+    const N: usize = 12;
+    let hash = title.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let hue = [0.60, 0.68, 0.53, 0.92, 0.80, 0.98][hash as usize % 6];
+    let strength = if bad { 0.35 } else { 1.0 };
+    let sky = egui::Rgba::from(Color32::from(egui::ecolor::Hsva::new(hue, 0.55, 0.42, 1.0)));
+    let (night, ember) = (egui::Rgba::from(NIGHT), egui::Rgba::from(EMBER));
     let mut mesh = egui::Mesh::default();
-    let foot = if bad { LINE } else { EMBER.gamma_multiply(0.55) };
-    for (corner, color) in [(art.left_top(), c(0.55, 0.16)), (art.right_top(), c(0.5, 0.24)), (art.left_bottom(), c(0.45, 0.38)), (art.right_bottom(), foot)] {
-        mesh.colored_vertex(corner, color);
+    for i in 0..(N + 1) * (N + 1) {
+        let (x, y) = ((i % (N + 1)) as f32 / N as f32, (i / (N + 1)) as f32 / N as f32);
+        let glow = y.powi(4) * (-((x - 0.5) * 2.4).powi(2)).exp() * 0.75;
+        let c = night * (1.0 - y * strength) + sky * (y * strength) + ember * (glow * strength);
+        mesh.colored_vertex(art.min + art.size() * vec2(x, y), Color32::from(c));
     }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 2, 3);
+    for y in 0..N as u32 {
+        for x in 0..N as u32 {
+            let (a, row) = (y * (N as u32 + 1) + x, N as u32 + 1);
+            mesh.add_triangle(a, a + 1, a + row);
+            mesh.add_triangle(a + 1, a + row, a + row + 1);
+        }
+    }
     p.add(mesh);
 }
 

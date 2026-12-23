@@ -28,6 +28,9 @@ pub enum Cmd {
     Eject,
     /// Change what is in the tray.
     Disc(Option<PathBuf>),
+    /// Tell the name and the picture of the title with this number, if it is
+    /// running.
+    Name(u32, Sender<(String, Vec<u8>)>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -452,6 +455,11 @@ fn run(
                     }
                     Err(e) => s.message = format!("{}: {e}", p.display()),
                 },
+                Cmd::Name(id, tell) => {
+                    if let Some(found) = xe_boot::games::find_resource(&s.m.soc.ram, id) {
+                        let _ = tell.send(found);
+                    }
+                }
                 Cmd::Controls(c) => s.m.soc.usb.pad.set(c.buttons, c.triggers, c.sticks),
             }
         }

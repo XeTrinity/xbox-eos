@@ -1,6 +1,7 @@
 //! The app: its pages, what the user can do, and the console at its foot.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -92,6 +93,8 @@ pub struct App {
     t0: Instant,
     snapped: bool,
     closing: bool,
+    naming: Option<(u32, Receiver<(String, Vec<u8>)>)>,
+    asked_name: Instant,
 }
 
 impl App {
@@ -128,6 +131,8 @@ impl App {
             t0: Instant::now(),
             snapped: false,
             closing: false,
+            naming: None,
+            asked_name: Instant::now(),
             home,
             settings,
             options,
@@ -287,6 +292,26 @@ impl App {
             }
             Act::Keep => self.keep_settings(),
         }
+    }
+
+    /// Ask the console now and then what the game in it is called, if only its
+    /// file has given it a name.
+    fn learn_name(&mut self) {
+        if let Some((id, rx)) = &self.naming
+            && let Ok((name, picture)) = rx.try_recv()
+        {
+            let id = *id;
+            self.naming = None;
+            if let Err(e) = self.library.learn(&self.home, id, name, &picture) {
+                self.say(format!("The game's name could not be kept. {e}"), true);
+            }
+        }
+        let nameless = self.disc_path().and_then(|p| self.library.nameless(p));
+        let Some(id) = nameless.filter(|_| self.console.running() && self.asked_name.elapsed() > Duration::from_secs(5)) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.asked_name = Instant::now();
+        self.naming = Some((id, rx));
+        self.console.send(Cmd::Name(id, tx));
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -638,6 +663,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.question = Some(Question::Close);
         }
+        self.library.update();
+        self.learn_name();
         self.dropped(&ctx, frame);
         self.hotkeys(&ctx, frame);
         self.drive_controller(&ctx);
