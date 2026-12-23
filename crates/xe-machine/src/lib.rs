@@ -915,7 +915,10 @@ impl Machine {
         if format != STATE_FORMAT {
             return Err(xe_state::bad("made by another version"));
         }
-        self.load(&mut r)
+        self.load(&mut r)?;
+        // Whether others wrote there since is not in the file.
+        self.cpus.iter_mut().for_each(|c| c.reservation = None);
+        Ok(())
     }
 
     /// The physical address of an instruction fetch on thread `t`.
