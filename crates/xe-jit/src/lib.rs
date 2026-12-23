@@ -103,7 +103,7 @@ pub struct Ran {
 /// Runs of a piece of code before it is compiled.
 const HOT: u8 = 100;
 const HEAT: usize = 1 << 16;
-const ARENA: usize = 64 << 20;
+const ARENA: usize = 512 << 20;
 
 pub enum Found {
     Code(Compiled),

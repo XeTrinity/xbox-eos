@@ -64,6 +64,8 @@ pub(crate) struct Core {
     batch: u64,
     /// Memory that commands in `main` write.
     resolved: Vec<Range<usize>>,
+    /// Memory that the operation being recorded uses, as start and length.
+    needed: Vec<(usize, usize)>,
     /// There once a game has asked how many samples passed.
     counter: Option<Counter>,
     /// What to count from when there is no counter yet.
@@ -101,19 +103,28 @@ impl DerefMut for Frame<'_> {
     }
 }
 
-impl Frame<'_> {
-    /// Bring the card's copy of a range up to date.
+impl<'a> Frame<'a> {
+    /// Begin an operation.
+    fn new(core: &'a mut Core, ram: &'a [u8]) -> Self {
+        core.needed.clear();
+        Frame { core, ram }
+    }
+
+    /// Bring the card's copy of a range up to date, for the commands that
+    /// come next.
     fn upload(&mut self, at: usize, len: usize) {
-        if !self.pages.any_stale(at, len) {
-            return;
+        if self.pages.any_stale(at, len) {
+            // Uploads happen before everything not yet submitted, which may
+            // still need what is there now.
+            if self.pages.replaces(at, len, self.batch) {
+                self.submit();
+            }
+            let core = &mut *self.core;
+            core.pages.stale(at, len, |r| core.card.queue.write_buffer(&core.mem, r.start as u64, &self.ram[r]));
         }
-        // Uploads happen before everything not yet submitted, which may
-        // still need what is there now.
-        if self.pages.replaces(at, len) {
-            self.submit();
-        }
-        let core = &mut *self.core;
-        core.pages.stale(at, len, |r| core.card.queue.write_buffer(&core.mem, r.start as u64, &self.ram[r]));
+        let batch = self.batch;
+        self.pages.using(at, len, batch);
+        self.needed.push((at, len));
     }
 }
 
@@ -134,6 +145,7 @@ impl Core {
             pages: Pages::new(MEMORY as usize),
             batch: 1,
             resolved: Vec::new(),
+            needed: Vec::new(),
             counter: None,
             count_from: 0,
             card,
@@ -215,6 +227,10 @@ impl Core {
         self.card.queue.submit([early, main].into_iter().flatten().map(CommandEncoder::finish));
         self.batch += 1;
         self.resolved.clear();
+        // The operation being recorded goes into the next batch.
+        for &(at, len) in &self.needed {
+            self.pages.using(at, len, self.batch);
+        }
     }
 
     /// Submit, and read ranges of a buffer once everything is done.
@@ -382,7 +398,7 @@ impl Host {
 
     /// Get the content of EDRAM.
     pub fn save_edram(&mut self, edram: &Edram) {
-        let mut f = Frame { core: &mut self.core, ram: &[] };
+        let mut f = Frame::new(&mut self.core, &[]);
         f.room(0);
         self.targets.flush_all(&mut f);
         let buffer = self.core.edram.clone();
@@ -437,7 +453,7 @@ impl Host {
     /// See [`crate::Graphics::report_passed`].
     pub fn report_passed(&mut self, at: usize, ram: &[u8]) {
         let page = at & !(pages::PAGE - 1);
-        let mut f = Frame { core: &mut self.core, ram };
+        let mut f = Frame::new(&mut self.core, ram);
         f.upload(page, pages::PAGE);
         f.tally(Some(at & !3));
         f.pages.resolved(page, pages::PAGE);
@@ -454,7 +470,7 @@ impl Host {
     /// Have a target hold some rows, as if something small was drawn there.
     #[cfg(test)]
     fn touch(&mut self, key: target::Key, y: (u32, u32)) {
-        self.targets.acquire(&mut Frame { core: &mut self.core, ram: &[] }, key, y);
+        self.targets.acquire(&mut Frame::new(&mut self.core, &[]), key, y);
     }
 
     /// Memory is no longer what it was, all of it.
@@ -528,7 +544,7 @@ impl Host {
 
         // Uploads first: they may submit, and what follows counts on its
         // uniforms staying put.
-        let mut f = Frame { core: &mut self.core, ram };
+        let mut f = Frame::new(&mut self.core, ram);
         for &c in &vs.vertex_fetches {
             let (at, len) = texture::vertex_range(regs, c);
             f.upload(at, len);
@@ -672,7 +688,7 @@ impl Host {
         let width = draw::pitch(regs);
         let depth = target::Key::new(r.depth.base, width, r.msaa, target::DEPTH + r.float as u32);
         let color = r.color.map(|(s, f)| target::Key::new(s.base, width, r.msaa, f));
-        let mut f = Frame { core: &mut self.core, ram };
+        let mut f = Frame::new(&mut self.core, ram);
         // One that stores nothing needs nothing read either: only the
         // software renderer keeps the hash.
         if r.command < 2 {
@@ -745,7 +761,7 @@ impl Host {
     /// Draw the front buffer into a texture, `Rgba8Unorm` and at least its
     /// size.
     pub fn show(&mut self, front: &Front, ram: &[u8], picture: &TextureView) {
-        let mut f = Frame { core: &mut self.core, ram };
+        let mut f = Frame::new(&mut self.core, ram);
         let size = front.pitch.next_multiple_of(32) as usize * front.height.next_multiple_of(32) as usize * 4;
         f.upload((front.base & 0x1FFF_FFFF) as usize, size);
         f.room(0);

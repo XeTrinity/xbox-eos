@@ -17,6 +17,8 @@ pub struct Pages {
     state: Arc<[AtomicU8]>,
     /// The clock when the copy last changed.
     changed: Vec<u32>,
+    /// The batch of commands that last used the copy.
+    used: Vec<u64>,
     /// Counts changes to memory or the copy.
     pub clock: u32,
     /// Pages that memory does not have yet.
@@ -32,7 +34,7 @@ fn pages(at: usize, len: usize) -> Range<usize> {
 
 impl Pages {
     pub fn new(memory: usize) -> Pages {
-        Pages { state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(), changed: vec![0; memory >> SHIFT], clock: 1, pending: 0, claimed: false }
+        Pages { state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(), changed: vec![0; memory >> SHIFT], used: vec![0; memory >> SHIFT], clock: 1, pending: 0, claimed: false }
     }
 
     pub fn shared(&self) -> Arc<[AtomicU8]> {
@@ -93,9 +95,15 @@ impl Pages {
         }
     }
 
-    /// Whether [`Pages::stale`] would copy over an earlier copy.
-    pub fn replaces(&self, at: usize, len: usize) -> bool {
-        self.clip(at, len).any(|n| self.state[n].load(Relaxed) == 0 && self.changed[n] != 0)
+    /// Whether [`Pages::stale`] would copy over what commands in `batch` use.
+    pub fn replaces(&self, at: usize, len: usize, batch: u64) -> bool {
+        self.clip(at, len).any(|n| self.state[n].load(Relaxed) == 0 && self.used[n] == batch)
+    }
+
+    /// Commands in `batch` use this range.
+    pub fn using(&mut self, at: usize, len: usize, batch: u64) {
+        let r = self.clip(at, len);
+        self.used[r].fill(batch);
     }
 
     /// Whether [`Pages::stale`] would find anything.
@@ -168,6 +176,18 @@ mod tests {
         got.clear();
         p.stale(PAGE, 3 * PAGE, |r| got.push(r));
         assert_eq!(got, [2 * PAGE..3 * PAGE]);
+    }
+
+    #[test]
+    fn only_what_the_batch_uses_is_in_the_way_of_a_copy() {
+        let mut p = Pages::new(16 * PAGE);
+        p.stale(0, 4 * PAGE, |_| ());
+        p.using(0, PAGE, 1);
+        p.using(PAGE, PAGE, 2);
+        assert!(!p.replaces(0, 4 * PAGE, 2));
+        p.written(0, 4 * PAGE);
+        assert!(p.replaces(0, 4 * PAGE, 2));
+        assert!(!p.replaces(0, PAGE, 2) && !p.replaces(2 * PAGE, PAGE, 2));
     }
 
     #[test]

@@ -45,6 +45,8 @@ struct Scene {
     /// Vertices have a depth in the place of u.
     z: bool,
     ps: Vec<u32>,
+    /// Where vertices go.
+    verts: u32,
 }
 
 /// Run a test with each renderer.
@@ -80,7 +82,7 @@ impl Scene {
         if let Some(c) = card {
             r.use_card(c);
         }
-        Scene { regs, ram: vec![0; 0x10_0000], r, software, z: false, ps: [cf(exec_end(1, 1, 0), 0), mov(0, 0)].concat() }
+        Scene { regs, ram: vec![0; 0x10_0000], r, software, z: false, ps: [cf(exec_end(1, 1, 0), 0), mov(0, 0)].concat(), verts: VERTS }
     }
 
     fn write(&mut self, at: u32, b: &[u8]) {
@@ -92,7 +94,7 @@ impl Scene {
 
     fn vertices(&mut self, verts: &[[f32; 4]]) {
         for (n, v) in verts.iter().flatten().enumerate() {
-            self.write(VERTS + 4 * n as u32, &v.to_be_bytes());
+            self.write(self.verts + 4 * n as u32, &v.to_be_bytes());
         }
     }
 
@@ -192,6 +194,29 @@ fn a_textured_quad_comes_back_exactly() {
                 assert_eq!(*s.r.hash(), 0xFFB2_4467_5D62_CF23);
             }
         }
+    });
+}
+
+#[test]
+fn draws_keep_what_memory_held_when_they_were_made() {
+    both(|new| {
+        let mut s = new(24, 8);
+        let k = [1 << 31 | 1 << 22 | 2, TEX | 2 << 6 | 6, 7 << 13 | 7, 0o3210 << 1 | 2 << 23, 0, 1 << 9];
+        s.regs[0x4806..0x480C].copy_from_slice(&k);
+        s.ps = [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat();
+        let column = |n: f32| quad(8.0, 8.0).map(|[x, y, u, v]| [x + 8.0 * n, y, u, v]);
+        let paint = |s: &mut Scene, color: u32| s.write(TEX, &color.to_be_bytes().repeat(0x400));
+        paint(&mut s, 0x1111_1111);
+        s.draw(6, &column(0.0));
+        // The second draw reads new vertices, and a texture the first one
+        // needs as it was.
+        s.verts = VERTS + 0x2000;
+        s.regs[0x4800] = s.verts | 3;
+        paint(&mut s, 0x2222_2222);
+        s.draw(6, &column(1.0));
+        s.draw(6, &column(2.0));
+        let row: Vec<u32> = s.resolve(24, 8)[..24].to_vec();
+        assert_eq!(row, [[0x1111_1111; 8], [0x2222_2222; 8], [0x2222_2222; 8]].concat());
     });
 }
 
