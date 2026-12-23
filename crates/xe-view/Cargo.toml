@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 eframe = "0.37"
+lucide-icons = "1.95"
 image = { version = "0.25", default-features = false, features = ["png"] }
 wgpu = "30"
 xe-gpu = { path = "../xe-gpu" }

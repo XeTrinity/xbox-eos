@@ -40,8 +40,8 @@ pub struct Console {
     crash: Option<String>,
     /// Where the picture was painted last.
     pub shown_at: Option<Rect>,
-    /// A picture being taken for the library, and of which game.
-    pub cover: Option<(PathBuf, Receiver<Result<(), String>>)>,
+    /// A picture being taken for the library.
+    pub cover: Option<Receiver<Result<(), String>>>,
 }
 
 /// What the emulator thread said when it broke down.

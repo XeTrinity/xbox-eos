@@ -5,7 +5,7 @@ use eframe::egui::{Context, Key};
 use gilrs::{Axis, Button, Gilrs};
 use xe_machine::pad;
 
-use crate::settings::Settings;
+use xe_boot::settings::Settings;
 
 /// Everything the controller's report holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

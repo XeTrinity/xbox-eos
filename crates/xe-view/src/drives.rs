@@ -13,8 +13,8 @@ use xe_machine::package::Package;
 
 use crate::app::Act;
 use crate::job::{self, Job, Picked};
-use crate::settings::Settings;
-use crate::theme::{self, BAD, EMBER, GOOD, INK, Icon, LINE, MUTED, SUN, muted, small};
+use xe_boot::settings::Settings;
+use crate::theme::{self, BAD, BLUE, GOOD, INK, Icon, LINE, MUTED, muted, small};
 
 /// Sizes the console was sold with, in GB.
 const SIZES: [u64; 6] = [20, 60, 120, 250, 320, 500];
@@ -305,7 +305,7 @@ impl Drives {
             egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 28 }).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(900.0));
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Hard drives").font(theme::title(34.0)));
+                    ui.label(RichText::new("Hard drives").font(theme::title(23.0)));
                     ui.add_space(8.0);
                     if ui.button("New drive…").clicked() && self.making.is_none() {
                         self.making = Some(Making { name: self.fresh_name(), gb: USUAL, trouble: None });
@@ -314,7 +314,7 @@ impl Drives {
                         self.adding = Some(job::pick_files(&ctx, frame, "Hard drive", &[("Hard drives of xbox-eos", &["img"])]));
                     }
                     if self.looking.is_some() {
-                        ui.add(egui::Spinner::new().color(SUN));
+                        ui.add(egui::Spinner::new().color(INK));
                     }
                 });
                 ui.label(muted("Profiles, saved games and installed games live on the console's hard drive. It has one at a time."));
@@ -344,7 +344,7 @@ impl Drives {
         let Some(m) = &mut self.making else { return };
         let (mut go, mut close) = (false, false);
         theme::sheet(ui, |ui| {
-            ui.label(RichText::new("New hard drive").font(theme::title(22.0)));
+            ui.label(RichText::new("New hard drive").font(theme::title(15.0)));
             ui.horizontal(|ui| {
                 let l = ui.label("Name");
                 let r = ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(260.0).margin(egui::Margin::symmetric(10, 7))).labelled_by(l.id);
@@ -389,11 +389,11 @@ impl Drives {
         theme::sheet(ui, |ui| {
             let (done, all) = (w.progress.done.load(Relaxed), w.progress.all.load(Relaxed));
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().color(SUN));
+                ui.add(egui::Spinner::new().color(INK));
                 theme::clipped(ui, w.title.as_str());
             });
             if all > 0 {
-                ui.add(egui::ProgressBar::new(done as f32 / all as f32).fill(SUN).desired_height(6.0));
+                ui.add(egui::ProgressBar::new(done as f32 / all as f32).fill(INK).desired_height(6.0));
             }
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -409,7 +409,7 @@ impl Drives {
         let open = self.chosen.as_ref() == Some(&d.path);
         theme::sheet(ui, |ui| {
             ui.horizontal(|ui| {
-                theme::glyph(ui, Icon::Drive, 28.0, if mine { SUN } else { MUTED });
+                theme::glyph(ui, Icon::HardDrive, 28.0, if mine { INK } else { MUTED });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let usable = !matches!(d.state, State::Bad(_));
                     let why = "Turn the console off first.";
@@ -422,7 +422,7 @@ impl Drives {
                     }
                     let shown = ui.link(if open { "Close" } else { "Look inside" }).clicked();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let title = egui::Label::new(RichText::new(name(&d.path)).font(theme::bold(18.0))).truncate().sense(Sense::click());
+                        let title = egui::Label::new(RichText::new(name(&d.path)).font(theme::bold(16.0))).truncate().sense(Sense::click());
                         let room = (ui.available_width() - if mine { 110.0 } else { 0.0 }).max(40.0);
                         let title = ui.scope(|ui| {
                             ui.set_max_width(room);
@@ -432,7 +432,7 @@ impl Drives {
                             self.chosen = if open { Some(PathBuf::new()) } else { Some(d.path.clone()) };
                         }
                         if mine {
-                            ui.label(RichText::new("in the console").size(14.0).color(SUN));
+                            ui.label(RichText::new("in the console").size(13.0).color(INK));
                         }
                     });
                 });
@@ -546,7 +546,7 @@ fn shares(i: &Inside) -> Vec<(&'static str, u64, Color32)> {
     let saves = sum(&[Kind::Save, Kind::Profile]);
     // Files fill whole clusters, and folders take some as well.
     let other = (i.bytes - i.free).saturating_sub(games + more + saves);
-    let all = [("Games", games, SUN), ("Add-ons and updates", more, EMBER), ("Profiles and saves", saves, GOOD), ("Everything else", other, MUTED)];
+    let all = [("Games", games, INK), ("Add-ons and updates", more, BLUE), ("Profiles and saves", saves, GOOD), ("Everything else", other, MUTED)];
     all.into_iter().filter(|s| s.1 > 0).collect()
 }
 
@@ -583,7 +583,7 @@ fn about(c: &Content) -> String {
 fn row(ui: &mut Ui, name: &str, about: &str, bytes: u64, free: bool, copy: impl FnOnce()) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(free, egui::Link::new(RichText::new("Copy out…").size(14.0))).clicked() {
+            if ui.add_enabled(free, egui::Link::new(RichText::new("Copy out…").size(13.0))).clicked() {
                 copy();
             }
             ui.add_sized(vec2(76.0, 20.0), egui::Label::new(small(theme::bytes(bytes))));

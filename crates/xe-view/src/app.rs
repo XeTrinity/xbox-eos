@@ -9,17 +9,18 @@ use xe_boot::BootConfig;
 use xe_gpu::host::Card;
 use xe_machine::Stage;
 
+use crate::bar;
 use crate::console::{Console, Launch};
 use crate::drives::{self, Drives};
 use crate::input::{self, CONTROLS, Controls, Input};
 use crate::job::{self, Picked};
 use crate::options;
-use crate::library::{self, Library};
-use crate::settings::Settings;
+use crate::library::Library;
+use xe_boot::settings::Settings;
+use xe_boot::shelf;
 use crate::setup::Setup;
 use crate::sound::Sound;
-use crate::strip;
-use crate::theme::{self, BAD, INK, MUTED, NIGHT, SUN, muted, small};
+use crate::theme::{self, BAD, GROUND, INK, LINE, MUTED, muted, small};
 use crate::worker::{Cmd, RunState};
 use crate::{Options, machine};
 
@@ -63,6 +64,8 @@ pub enum Act {
     LookAgain,
     Say(String, bool),
     Fullscreen,
+    /// Show more or less about the frames.
+    Stats,
     Developer,
     /// The settings changed; keep them.
     Keep,
@@ -108,7 +111,7 @@ pub struct App {
     told: String,
     developer: bool,
     machine_inside: bool,
-    /// Whether the console's strip stays over the picture.
+    /// Whether the console's bar stays over the picture.
     menu: bool,
     fullscreen: bool,
     moved: Instant,
@@ -117,6 +120,8 @@ pub struct App {
     closing: bool,
     naming: Option<(u32, Receiver<(String, Vec<u8>)>)>,
     asked_name: Instant,
+    /// What the window is called.
+    called: Option<String>,
 }
 
 impl App {
@@ -138,7 +143,7 @@ impl App {
             held_now: Controls::default(),
             options_page: options::Page::default(),
             setup,
-            library: Library::default(),
+            library: Library::new(&home),
             drives: Drives::default(),
             held: false,
             tray: options.disc.clone(),
@@ -156,12 +161,18 @@ impl App {
             closing: false,
             naming: None,
             asked_name: Instant::now(),
+            called: None,
             home,
             settings,
             options,
         };
         if let Some(t) = trouble {
             app.say(t, true);
+        }
+        if app.options.alone {
+            app.start(app.options.resume.clone());
+            app.set_fullscreen(ctx, app.settings.fullscreen);
+            return app;
         }
         app.setup.take(ctx, app.options.look.clone());
         app.library.look(ctx, &app.home, &app.settings);
@@ -211,6 +222,9 @@ impl App {
     }
 
     fn start(&mut self, resume: Option<PathBuf>) {
+        if let Some(disc) = &self.tray {
+            self.library.shelf.add(disc);
+        }
         let card = self.card.clone().filter(|_| !self.settings.software && !self.options.software);
         let parallel = self.settings.parallel && !self.options.one_thread;
         self.told.clear();
@@ -232,8 +246,25 @@ impl App {
         self.settings.volume = self.sound.volume;
         // `--mute` is only for this once.
         self.settings.mute = self.sound.mute && !self.options.mute;
-        if let Err(e) = self.settings.save(&self.home) {
+        let kept = if self.options.alone {
+            // The rest is the launcher's.
+            let (volume, mute) = (self.settings.volume, self.settings.mute);
+            Settings::change(&self.home, |s| (s.volume, s.mute) = (volume, mute)).map(drop)
+        } else {
+            self.settings.save(&self.home)
+        };
+        if let Err(e) = kept {
             self.say(format!("The settings could not be kept. {e}"), true);
+        }
+    }
+
+    /// What there is to see when the console is off.
+    fn leave(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.options.alone {
+            self.closing = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.act(ctx, frame, Act::Go(Page::Library));
         }
     }
 
@@ -251,7 +282,7 @@ impl App {
 
     fn disc_name(&self) -> Option<String> {
         let p = self.disc_path()?;
-        let title = self.library.entry(p).map(|e| e.title.clone());
+        let title = self.library.shelf.entry(p).map(|e| e.title.clone());
         Some(title.unwrap_or_else(|| p.file_stem().unwrap_or_default().to_string_lossy().into_owned()))
     }
 
@@ -292,6 +323,7 @@ impl App {
                 self.picking_disc = Some(job::pick_files(ctx, frame, "Disc image", &[("Disc images", &["iso"])]));
             }
             Act::Insert(p) => {
+                self.library.shelf.add(&p);
                 if self.console.on() {
                     self.console.send(Cmd::Disc(Some(p.clone())));
                     self.watch();
@@ -333,11 +365,12 @@ impl App {
                 self.keep_settings();
                 self.look_at_drives(ctx);
             }
-            Act::Reveal(path) => library::reveal(&path),
-            Act::Open(folder) => library::open_folder(&folder),
+            Act::Reveal(path) => shelf::reveal(&path),
+            Act::Open(folder) => shelf::open_folder(&folder),
             Act::LookAgain => self.library.look(ctx, &self.home, &self.settings),
             Act::Say(text, bad) => self.say(text, bad),
             Act::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
+            Act::Stats => self.options.stats = self.options.stats.next(),
             Act::Developer => {
                 self.developer ^= true;
                 self.page = Page::Watch;
@@ -373,11 +406,13 @@ impl App {
         {
             let id = *id;
             self.naming = None;
-            if let Err(e) = self.library.learn(&self.home, id, name, &picture) {
+            let learned = self.library.shelf.learn(&self.home, id, name, &picture);
+            self.library.forget_pictures();
+            if let Err(e) = learned {
                 self.say(format!("The game's name could not be kept. {e}"), true);
             }
         }
-        let nameless = self.disc_path().and_then(|p| self.library.nameless(p));
+        let nameless = self.disc_path().and_then(|p| self.library.shelf.nameless(p));
         let Some(id) = nameless.filter(|_| self.console.running() && self.asked_name.elapsed() > Duration::from_secs(5)) else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         self.asked_name = Instant::now();
@@ -398,10 +433,10 @@ impl App {
     }
 
     fn take_cover(&mut self, ctx: &egui::Context) {
-        let Some(e) = self.disc_path().and_then(|p| self.library.entry(p)).cloned() else {
+        let Some(e) = self.disc_path().and_then(|p| self.library.shelf.entry(p)).cloned() else {
             return self.say("There is no game in the drive.", false);
         };
-        let file = library::cover_file(&self.home, &e);
+        let file = shelf::cover_file(&self.home, &e);
         let shown = self.console.shown_at;
         let scale = ctx.pixels_per_point();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -412,7 +447,7 @@ impl App {
             let _ = tx.send(saved);
             again.request_repaint();
         });
-        self.console.cover = Some((e.path, rx));
+        self.console.cover = Some(rx);
         self.menu = false;
         self.moved = Instant::now() - Duration::from_secs(60);
     }
@@ -425,6 +460,7 @@ impl App {
         let on = self.console.on();
         let mut acts = Vec::new();
         for (key, can, act) in [
+            (Key::F3, on, Act::Stats),
             (Key::F5, on, Act::Save),
             (Key::F8, on, Act::TogglePause),
             (Key::F9, on, Act::Load),
@@ -436,17 +472,15 @@ impl App {
             }
         }
         if pressed(Key::Escape) && self.page == Page::Watch {
-            if self.menu {
+            if self.menu && !self.options.alone {
                 acts.push(Act::Go(Page::Library));
             } else {
-                self.menu = true;
+                self.menu ^= true;
+                self.moved = Instant::now() - Duration::from_secs(60);
             }
         }
         for a in acts {
             self.act(ctx, frame, a);
-        }
-        if on && pressed(Key::F3) {
-            self.options.stats = self.options.stats.next();
         }
     }
 
@@ -458,6 +492,7 @@ impl App {
         let disc = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")));
         match disc {
             Some(d) if self.ready() => self.act(ctx, frame, Act::Insert(d.clone())),
+            _ if self.options.alone => self.say("Only a disc image (.iso) can go in here.", false),
             _ if self.page == Page::Drives => {
                 if self.drives.take(ctx, &self.home, &mut self.settings, paths) {
                     self.keep_settings();
@@ -496,20 +531,16 @@ impl App {
     fn header(&mut self, ui: &mut Ui) -> Option<Page> {
         let mut to = None;
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-            let p = ui.painter().clone();
-            theme::sun(&p, rect.center().x, rect.top() + 18.0, 8.0, 0.5);
-            theme::horizon(&p, Rect::from_min_size(rect.left_top() + vec2(0.0, 18.0), vec2(26.0, 2.0)), 1.0);
-            ui.label(RichText::new("xbox-eos").font(theme::title(24.0)));
-            ui.add_space(18.0);
+            ui.label(RichText::new("xbox-eos").font(theme::title(15.0)));
+            ui.add_space(14.0);
             for (page, name) in [(Page::Library, "Library"), (Page::Drives, "Hard drives"), (Page::Setup, "Console"), (Page::Settings, "Settings")] {
                 let here = self.page == page;
-                let text = RichText::new(name).font(if here { theme::bold(16.0) } else { egui::FontId::proportional(16.0) });
+                let text = RichText::new(name).font(if here { theme::bold(14.0) } else { egui::FontId::proportional(14.0) });
                 let r = ui.add(egui::Button::new(text.color(if here { INK } else { MUTED })).frame(false));
                 ui.add_space(6.0);
                 if here {
                     let y = r.rect.bottom() - 1.0;
-                    ui.painter().hline(r.rect.x_range().shrink(14.0), y, egui::Stroke::new(2.0, SUN));
+                    ui.painter().hline(r.rect.x_range().shrink(14.0), y, egui::Stroke::new(2.0, INK));
                 }
                 if r.clicked() {
                     to = Some(page);
@@ -519,11 +550,12 @@ impl App {
         to
     }
 
-    fn watch_page(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+    /// `covered` is how much of the top the bar lies over.
+    fn watch_page(&mut self, ui: &mut Ui, frame: &eframe::Frame, covered: f32) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
         let paused = self.console.snap.state == RunState::Paused;
-        let dim = if paused || self.menu { 0.55 } else { 1.0 };
+        let dim = if paused || self.menu && !self.options.alone { 0.55 } else { 1.0 };
         if self.console.trouble().is_some() {
             self.console.paint(ui, rect, 0.2);
             self.trouble(ui, frame);
@@ -531,43 +563,65 @@ impl App {
         }
         self.console.shown_at = self.console.paint(ui, rect, dim);
         if let Some(m) = self.console.meter() {
-            crate::perf::draw(ui.painter(), rect, self.options.stats, &m);
+            crate::perf::draw(ui.painter(), rect.with_min_y(rect.top() + covered), self.options.stats, &m);
         }
         if self.console.shown_at.is_none() {
-            self.sunrise(ui, rect);
+            self.starting(ui, rect);
         } else if paused {
             let p = ui.painter();
-            p.circle_filled(rect.center(), 44.0, NIGHT.gamma_multiply(0.85));
-            theme::icon(p, Rect::from_center_size(rect.center(), vec2(44.0, 44.0)), theme::Icon::Pause, SUN);
+            p.rect_filled(Rect::from_center_size(rect.center(), vec2(64.0, 64.0)), theme::CORNER, GROUND);
+            theme::icon(p, Rect::from_center_size(rect.center(), vec2(24.0, 24.0)), theme::Icon::Pause, INK);
         }
     }
 
-    /// While the console has no picture yet: the sun comes up with the stages
-    /// of its start.
-    fn sunrise(&self, ui: &Ui, rect: Rect) {
-        let s = &self.console.snap;
-        let steps = machine::JOURNEY.len() as f32;
-        let reached = machine::JOURNEY.iter().rposition(|j| j.0.is_none_or(|st| s.stages.iter().any(|x| x.1 == st))).unwrap_or(0);
-        let up = ui.ctx().animate_value_with_time(egui::Id::unique("sunrise"), (reached as f32 + 1.0) / steps, 0.8);
-        let y = rect.top() + rect.height() * 0.62;
+    /// While the console has no picture yet: how far its start is.
+    fn starting(&mut self, ui: &Ui, rect: Rect) {
+        const ART: f32 = 72.0;
+        const TRACK: f32 = 240.0;
+        let ctx = ui.ctx();
+        let disc = self.disc_path().map(Path::to_path_buf);
+        let picture = disc.and_then(|d| self.library.picture(ctx, &self.home, &d));
         let p = ui.painter();
-        p.rect_filled(rect, 0.0, NIGHT);
-        theme::sky(p, Rect::from_min_max(rect.min, pos2(rect.right(), y)), 0.15 + 0.85 * up);
-        theme::sun(p, rect.center().x, y, rect.height() * 0.09, 0.62 * up);
-        theme::horizon(p, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 2.0)), 1.0);
+        p.rect_filled(rect, 0.0, GROUND);
+        let (x, y) = (rect.center().x, rect.center().y - 60.0);
+        let art = Rect::from_center_size(pos2(x, y - ART * 0.5), vec2(ART, ART));
+        match picture {
+            Some(t) => {
+                let size = t.size_vec2();
+                let shown = Rect::from_center_size(art.center(), size * (ART / size.max_elem()));
+                p.image(t.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                p.rect_stroke(art, theme::CORNER, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+                theme::icon(p, art.shrink(24.0), if self.tray.is_some() { theme::Icon::Disc3 } else { theme::Icon::Gamepad2 }, MUTED);
+            }
+        }
+        let centred = |y: f32, text: &str, font: egui::FontId, color: Color32| {
+            theme::paint_text(p, pos2(x, y), Align2::CENTER_TOP, text, font, color, rect.width() - 40.0);
+        };
+        let game = self.disc_name();
+        centred(y + 20.0, game.as_deref().unwrap_or("Console"), theme::title(20.0), INK);
+
+        let s = &self.console.snap;
+        let steps = machine::JOURNEY.len();
+        let reached = machine::JOURNEY.iter().rposition(|j| j.0.is_none_or(|st| s.stages.iter().any(|x| x.1 == st))).unwrap_or(0);
         let doing = match machine::JOURNEY[reached].0 {
-            Some(Stage::Title) => "Opening its menu",
-            Some(Stage::Kernel | Stage::Hypervisor) => "Starting its system software",
+            Some(Stage::Title) => "Opening the dashboard",
+            Some(Stage::Kernel | Stage::Hypervisor) => "Starting the system software",
             _ => "Waking up the hardware",
         };
-        theme::paint_text(p, pos2(rect.center().x, y + 26.0), Align2::CENTER_TOP, "Your console is starting", theme::title(28.0), INK, rect.width());
-        theme::paint_text(p, pos2(rect.center().x, y + 64.0), Align2::CENTER_TOP, doing, egui::FontId::proportional(15.0), MUTED, rect.width());
+        centred(y + 50.0, doing, egui::FontId::proportional(13.0), MUTED);
+        let step = TRACK / steps as f32;
+        for i in 0..steps {
+            let lit = ctx.animate_bool_with_time(egui::Id::unique(("step", i)), i <= reached, 0.3);
+            let at = Rect::from_min_size(pos2(x - TRACK * 0.5 + i as f32 * step, y + 84.0), vec2(step - 3.0, 3.0));
+            p.rect_filled(at, 0.0, LINE.lerp_to_gamma(INK, lit));
+        }
         // The console does not start a disc by itself.
-        if let Some(game) = self.disc_name() {
+        if game.is_some() {
             let keys = CONTROLS[0].keys(&self.settings).into_iter().map(input::key_name).collect::<Vec<_>>().join(" or ");
-            let keys = if keys.is_empty() { String::new() } else { format!(" ({keys} on the keyboard)") };
-            let text = format!("When its menu is there, press A to play {game}{keys}");
-            theme::paint_text(p, pos2(rect.center().x, y + 100.0), Align2::CENTER_TOP, &text, egui::FontId::proportional(17.0), SUN, rect.width() - 40.0);
+            let keys = if keys.is_empty() { String::new() } else { format!(" ({keys})") };
+            centred(y + 112.0, &format!("When the dashboard is there, press A{keys} to play"), egui::FontId::proportional(13.0), INK);
         }
     }
 
@@ -581,10 +635,10 @@ impl App {
         ui.add_space(top);
         ui.vertical_centered(|ui| {
             ui.set_max_width(width);
-            egui::Frame::new().fill(theme::PANEL).corner_radius(12).inner_margin(24).show(ui, |ui| {
+            egui::Frame::new().fill(theme::PANEL).corner_radius(theme::CORNER).inner_margin(24).show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(title).font(theme::title(30.0)));
+                    ui.label(RichText::new(title).font(theme::title(20.0)));
                     ui.label(text);
                     egui::CollapsingHeader::new(small("Details")).id_salt("details").show(ui, |ui| {
                         ui.label(RichText::new(&why).monospace().color(MUTED));
@@ -600,12 +654,12 @@ impl App {
                         if self.quick().exists() && ui.button("Load the quick save").clicked() {
                             acts.push(Act::Load);
                         }
-                        if self.console.never_started() && ui.button("Look at the console's files").clicked() {
+                        if self.console.never_started() && !self.options.alone && ui.button("Look at the console's files").clicked() {
                             acts.push(Act::Go(Page::Setup));
                         }
                         if ui.button("Turn it off").clicked() {
                             self.console.stop();
-                            acts.push(Act::Go(Page::Library));
+                            self.leave(&ctx, frame);
                         }
                     });
                 });
@@ -619,14 +673,15 @@ impl App {
     fn ask(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(q) = self.question else { return };
         let (title, yes) = match q {
+            Question::Close if self.options.alone => ("Turn the console off?", "Turn it off"),
             Question::Stop => ("Turn the console off?", "Turn it off"),
             Question::Restart => ("Restart the console?", "Restart it"),
             Question::Close => ("Close xbox-eos?", "Turn it off and close"),
         };
         let mut answer = None;
-        let shown = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+        let shown = theme::dialog(&ctx.global_style(), "question").show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.label(RichText::new(title).font(theme::title(26.0)));
+            ui.label(RichText::new(title).font(theme::title(18.0)));
             ui.label(muted("Whatever the game has not saved is lost."));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -649,7 +704,7 @@ impl App {
         match q {
             Question::Stop => {
                 self.console.stop();
-                self.act(ctx, frame, Act::Go(Page::Library));
+                self.leave(ctx, frame);
             }
             Question::Restart => self.act(ctx, frame, Act::StartTray),
             Question::Close => {
@@ -667,10 +722,11 @@ impl App {
             return;
         };
         ctx.request_repaint_after(left);
-        let at = egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -strip::HEIGHT - 18.0));
+        let foot = if self.page == Page::Watch { 0.0 } else { bar::HEIGHT };
+        let at = egui::Area::new(egui::Id::unique("toast")).anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -foot - 16.0));
         let r = at.order(egui::Order::Tooltip).show(ctx, |ui| {
-            let edge = egui::Stroke::new(1.0, if t.bad { BAD } else { theme::LINE });
-            egui::Frame::new().fill(theme::RAISED).stroke(edge).corner_radius(10).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+            let edge = egui::Stroke::new(1.0, if t.bad { BAD } else { LINE });
+            egui::Frame::new().fill(theme::RAISED).stroke(edge).corner_radius(theme::CORNER).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.set_max_width(560.0_f32.min(ctx.content_rect().width() - 80.0));
                 ui.label(&t.text);
             });
@@ -775,9 +831,9 @@ impl eframe::App for App {
         if let Some(p) = job::take(&mut self.picking_disc).and_then(|p| p.into_iter().next()) {
             self.act(&ctx, frame, Act::Insert(p));
         }
-        if let Some((game, saved)) = self.console.cover.as_ref().and_then(|(g, rx)| Some((g.clone(), rx.try_recv().ok()?))) {
+        if let Some(saved) = self.console.cover.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.console.cover = None;
-            self.library.forget_picture(&game);
+            self.library.forget_pictures();
             match saved {
                 Ok(()) => self.say("The library shows this picture now.", false),
                 Err(e) => self.say(format!("The picture could not be kept: {e}."), true),
@@ -802,40 +858,50 @@ impl eframe::App for App {
 
         let watching = self.page == Page::Watch && self.console.on();
         if self.page == Page::Watch && !watching {
+            if self.options.alone {
+                return;
+            }
             self.page = Page::Library;
+        }
+        let called = self.disc_name().filter(|_| self.console.on());
+        if called != self.called {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(called.clone().unwrap_or_else(|| "xbox-eos".into())));
+            self.called = called;
         }
         let mut acts = Vec::new();
         if watching && !self.developer {
             const LINGER: Duration = Duration::from_millis(2500);
             let rect = ui.max_rect();
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.watch_page(ui, frame));
             let awake = self.moved.elapsed() < LINGER;
             if awake {
                 ctx.request_repaint_after(LINGER - self.moved.elapsed());
             }
             let held = self.console.cover.is_some();
             let show = !held && (awake || self.menu || !self.console.running() || egui::Popup::is_any_open(&ctx));
-            let t = ctx.animate_bool_with_time(egui::Id::unique("strip"), show, 0.16);
+            let t = ctx.animate_bool_with_time(egui::Id::unique("bar"), show, 0.12);
+            let covered = bar::HEIGHT * t;
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.watch_page(ui, frame, covered));
             if t > 0.0 {
-                let at = Rect::from_min_size(pos2(rect.left(), rect.bottom() - strip::HEIGHT * t), vec2(rect.width(), strip::HEIGHT));
-                let area = egui::Area::new(egui::Id::unique("strip over the picture")).fixed_pos(at.min).constrain(false);
+                let at = Rect::from_min_size(pos2(rect.left(), rect.top() + covered - bar::HEIGHT), vec2(rect.width(), bar::HEIGHT));
+                let area = egui::Area::new(egui::Id::unique("bar over the picture")).fixed_pos(at.min).constrain(false);
                 area.show(&ctx, |ui| {
                     ui.set_min_size(at.size());
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| acts = self.strip(ui, true));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| acts = self.bar(ui, true));
                 });
             } else {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
             }
         } else {
-            egui::Panel::bottom("strip").exact_size(strip::HEIGHT).frame(egui::Frame::new()).show(ui, |ui| acts = self.strip(ui, watching));
+            let side = if watching { egui::Panel::top("bar") } else { egui::Panel::bottom("bar") };
+            side.exact_size(bar::HEIGHT).frame(egui::Frame::new()).show(ui, |ui| acts = self.bar(ui, watching));
             if watching {
                 self.developer_view(ui, frame);
             } else {
-                let top = egui::Frame::new().fill(NIGHT).inner_margin(egui::Margin::symmetric(24, 12));
+                let top = egui::Frame::new().fill(GROUND).inner_margin(egui::Margin::symmetric(24, 12));
                 if let Some(p) = egui::Panel::top("header").frame(top).show(ui, |ui| self.header(ui)).inner {
                     acts.push(Act::Go(p));
                 }
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(NIGHT)).show(ui, |ui| match self.page {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(GROUND)).show(ui, |ui| match self.page {
                     Page::Setup => {
                         if self.setup.show(ui, frame, &self.home) {
                             self.say("Your console is set up. Start it, or add your games.", false);
@@ -877,26 +943,27 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn strip(&mut self, ui: &mut Ui, watching: bool) -> Vec<Act> {
+    fn bar(&mut self, ui: &mut Ui, watching: bool) -> Vec<Act> {
         let (disc, gamepad) = (self.disc_name(), self.input.gamepad());
         let drive = self.drive().map(|d| d.file_stem().unwrap_or_default().to_string_lossy().into_owned());
         let ready = self.ready();
-        let facts = strip::Facts {
+        let facts = bar::Facts {
             console: &self.console,
             disc: disc.as_deref(),
             drive: drive.as_deref(),
             gamepad: gamepad.as_deref(),
             watching,
+            alone: self.options.alone,
             ready,
             fullscreen: self.fullscreen,
         };
-        strip::show(ui, &facts, &mut self.sound)
+        bar::show(ui, &facts, &mut self.sound)
     }
 
     fn developer_view(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        let side = egui::Frame::new().fill(NIGHT).inner_margin(12);
+        let side = egui::Frame::new().fill(GROUND).inner_margin(12);
         let time = self.t0.elapsed().as_secs_f32();
-        egui::Panel::top("machine").frame(egui::Frame::new().fill(NIGHT).inner_margin(12)).show(ui, |ui| {
+        egui::Panel::top("machine").frame(egui::Frame::new().fill(GROUND).inner_margin(12)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.machine_inside, false, "Picture");
                 ui.selectable_value(&mut self.machine_inside, true, "Processor");
@@ -905,11 +972,11 @@ impl App {
         });
         egui::Panel::left("signals").default_size(270.0).frame(side).show(ui, |ui| machine::left(ui, &self.console.snap));
         egui::Panel::right("devices").default_size(340.0).frame(side).show(ui, |ui| machine::right(ui, &self.console.snap));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(NIGHT)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(GROUND)).show(ui, |ui| {
             if self.machine_inside {
                 machine::center(ui, &self.console.snap);
             } else {
-                self.watch_page(ui, frame);
+                self.watch_page(ui, frame, 0.0);
             }
         });
     }

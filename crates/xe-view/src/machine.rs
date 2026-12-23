@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, Ui, vec2};
 use xe_machine::Stage;
 
-use crate::theme::{BAD as RED, MUTED as DIM, INK as TEXT, LINE, NIGHT as BG, PANEL as CARD, SUN as AMBER};
+use crate::theme::{BAD as RED, MUTED as DIM, INK as TEXT, LINE, GROUND as BG, PANEL as CARD, WARN as AMBER};
 use crate::worker::{Cmd, RunState, Snapshot};
 
 const TEAL: Color32 = Color32::from_rgb(0x57, 0xc7, 0xb3);
@@ -71,7 +71,7 @@ fn pill(ui: &mut Ui, text: &str, col: Color32) {
     egui::Frame::new()
         .fill(col.gamma_multiply(0.18))
         .stroke(Stroke::new(1.0, col))
-        .corner_radius(10)
+        .corner_radius(crate::theme::CORNER)
         .inner_margin(egui::Margin::symmetric(10, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(col).strong().size(12.0));
@@ -171,7 +171,7 @@ fn section(ui: &mut Ui, title: &str, extra: &str) {
 fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(CARD)
-        .corner_radius(6)
+        .corner_radius(crate::theme::CORNER)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -187,7 +187,7 @@ fn mono(text: impl Into<String>, col: Color32) -> RichText {
 fn signals(ui: &mut Ui, s: &Snapshot) {
     section(ui, "Now", "");
     card(ui, |ui| {
-        ui.label(RichText::new(s.stage.name()).size(15.0).color(TEAL));
+        ui.label(RichText::new(s.stage.name()).size(13.0).color(TEAL));
         let mode = if s.msr & (1 << 60) != 0 {
             "hypervisor mode"
         } else if s.msr & (1 << 14) != 0 {

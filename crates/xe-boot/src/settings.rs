@@ -72,6 +72,14 @@ impl Settings {
         }
     }
 
+    /// Change what is kept in `home` now. Another program of ours may have
+    /// changed it since this one read it.
+    pub fn change(home: &Path, with: impl FnOnce(&mut Self)) -> Result<Self, String> {
+        let (mut s, _) = Self::load(home);
+        with(&mut s);
+        s.save(home).map(|()| s)
+    }
+
     pub fn add_folders(&mut self, folders: Vec<PathBuf>) {
         self.folders.extend(folders);
         self.folders.sort();
@@ -97,7 +105,7 @@ pub fn home() -> PathBuf {
     // Any folder above may have one called `user` that is not about this.
     let ours = |d: &Path| d.join("user/keys.toml").exists() || d.join("Cargo.toml").exists() && d.join("user").is_dir();
     let here = std::env::current_dir().ok();
-    let above = program.iter().flat_map(|p| p.ancestors().skip(2).take(3));
+    let above = program.iter().flat_map(|p| p.ancestors().skip(2).take(5));
     let project = || here.as_deref().into_iter().chain(above).find(|d| ours(d)).map(|d| d.join("user"));
     beside.or_else(project).unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| ".".into()).join("xbox-eos"))
 }

@@ -9,9 +9,9 @@ use crate::app::Act;
 use crate::input::{self, CONTROLS, Control, Controls, Input, RESERVED};
 use crate::job::{self, Picked};
 use crate::pad_view;
-use crate::settings::Settings;
+use xe_boot::settings::Settings;
 use crate::sound::Sound;
-use crate::theme::{self, Icon, MUTED, SUN, muted, small};
+use crate::theme::{self, Icon, MUTED, INK, muted, small};
 
 #[derive(Default)]
 pub struct Page {
@@ -51,7 +51,7 @@ fn button_text(c: &Control, input: &Input, s: &Settings) -> &'static str {
 
 fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(14.0);
-    ui.label(RichText::new(title).font(theme::title(24.0)));
+    ui.label(RichText::new(title).font(theme::title(16.0)));
     ui.add_space(2.0);
     theme::sheet(ui, add);
 }
@@ -84,7 +84,7 @@ impl Page {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 40 }).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(900.0));
-                ui.label(RichText::new("Settings").font(theme::title(34.0)));
+                ui.label(RichText::new("Settings").font(theme::title(23.0)));
                 section(ui, "Controller", |ui| {
                     if self.controller(ui, s, w.input, w.controls) {
                         acts.push(Act::Keep);
@@ -127,7 +127,7 @@ impl Page {
                         ui.horizontal(|ui| {
                             theme::glyph(ui, Icon::Folder, 18.0, MUTED);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let r = ui.link(RichText::new("Remove").size(14.0)).on_hover_text("Off the list only: nothing is deleted");
+                                let r = ui.link(RichText::new("Remove").size(13.0)).on_hover_text("Off the list only: nothing is deleted");
                                 if r.clicked() {
                                     gone = Some(f.clone());
                                 }
@@ -203,7 +203,7 @@ impl Page {
         let mut picked = None;
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            theme::glyph(ui, Icon::Pad, 22.0, SUN);
+            theme::glyph(ui, Icon::Gamepad2, 22.0, INK);
             match input.gamepad() {
                 Some(name) => ui.label(format!("{name}, and the keyboard")),
                 None => ui.label("The keyboard. A gamepad works as soon as it is plugged in."),
@@ -219,7 +219,7 @@ impl Page {
                 Some(c) => format!("Press a key for {}. Esc leaves it as it was.", c.name),
                 None => "Try your controller or keys here. Click a part to change it.".into(),
             };
-            ui.label(RichText::new(text).color(if self.asking.is_some() { SUN } else { MUTED }));
+            ui.label(RichText::new(text).color(if self.asking.is_some() { INK } else { MUTED }));
         });
         ui.add_space(6.0);
         let columns = ((ui.available_width() + 20.0) / 290.0).floor().clamp(1.0, 3.0) as usize;
@@ -229,7 +229,7 @@ impl Page {
                 // Buttons and shoulders share the first of three columns.
                 let ui = &mut columns[if count == 3 { [0, 1, 1, 2, 2][g] } else { g * count / GROUPS.len() }];
                 ui.add_space(6.0);
-                ui.label(RichText::new(*name).font(theme::bold(16.0)));
+                ui.label(RichText::new(*name).font(theme::bold(14.0)));
                 for id in *ids {
                     let i = CONTROLS.iter().position(|c| c.id == *id).unwrap();
                     if self.row(ui, i, s, input) {
@@ -271,7 +271,7 @@ impl Page {
         name[..1].make_ascii_uppercase();
         let (x, y, w) = (rect.left(), rect.center().y, rect.width());
         theme::paint_text(p, egui::pos2(x, y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(15.0), theme::INK, w * 0.42);
-        let (text, color) = if asked { ("press…".into(), SUN) } else { (keys, MUTED) };
+        let (text, color) = if asked { ("press…".into(), INK) } else { (keys, MUTED) };
         theme::paint_text(p, egui::pos2(x + w * 0.44, y), egui::Align2::LEFT_CENTER, &text, egui::FontId::proportional(14.0), color, w * 0.56);
         r.clicked()
     }

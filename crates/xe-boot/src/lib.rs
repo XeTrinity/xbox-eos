@@ -4,7 +4,9 @@
 //! both start from exactly the same state.
 
 pub mod games;
+pub mod settings;
 pub mod setup;
+pub mod shelf;
 
 use std::path::{Path, PathBuf};
 

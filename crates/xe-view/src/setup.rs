@@ -7,7 +7,7 @@ use xe_boot::BootConfig;
 use xe_boot::setup::{Collection, State, Verdict};
 
 use crate::job::{self, Job, Picked};
-use crate::theme::{self, BAD, GOOD, INK, Icon, LINE, MUTED, SUN, muted, small};
+use crate::theme::{self, BAD, GOOD, INK, Icon, LINE, MUTED, WARN, muted, small};
 
 pub struct Setup {
     collection: Collection,
@@ -21,8 +21,6 @@ pub struct Setup {
     explained: Option<usize>,
     /// A console is set up already.
     again: bool,
-    /// How far the sun is up, on its way to what is known.
-    light: f32,
 }
 
 struct Need {
@@ -71,7 +69,7 @@ impl Setup {
         collection.found.clear();
         let verdict = collection.verdict();
         let again = verdict.ready();
-        Setup { collection, verdict, looking: None, picking: None, typed: String::new(), note: None, explained: None, again, light: 0.0 }
+        Setup { collection, verdict, looking: None, picking: None, typed: String::new(), note: None, explained: None, again }
     }
 
     pub fn take(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
@@ -108,11 +106,6 @@ impl Setup {
             }
             self.verdict = self.collection.verdict();
         }
-        let up = self.states()[..3].iter().filter(|s| s.good()).count() as f32 / 3.0;
-        self.light = ctx.animate_value_with_time(egui::Id::unique("setup light"), up, 0.9);
-
-        let page = ui.max_rect();
-        theme::sky(ui.painter(), page, 0.15 + 0.5 * self.light);
         let mut done = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let width = (ui.available_width() - 48.0).min(780.0);
@@ -135,7 +128,7 @@ impl Setup {
                  backups here. It is looked through, and every file is checked at once. Nothing leaves this computer.",
             )
         };
-        ui.label(RichText::new(title).font(theme::title(40.0)));
+        ui.label(RichText::new(title).font(theme::title(27.0)));
         ui.label(muted(text));
         ui.add_space(12.0);
         self.drop_zone(ui, frame);
@@ -155,7 +148,7 @@ impl Setup {
         });
         for w in &self.verdict.warnings {
             ui.add_space(4.0);
-            said(ui, Icon::Warning, SUN, w);
+            said(ui, Icon::TriangleAlert, WARN, w);
         }
         ui.add_space(10.0);
         self.key_field(ui);
@@ -168,18 +161,18 @@ impl Setup {
 
     fn drop_zone(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let over = ui.input(|i| !i.raw.hovered_files.is_empty());
-        let (edge, fill) = if over { (SUN, theme::RAISED) } else { (LINE, theme::PANEL.gamma_multiply(0.7)) };
-        egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.5, edge)).corner_radius(10).inner_margin(egui::Margin::symmetric(18, 18)).show(
+        let (edge, fill) = if over { (INK, theme::RAISED) } else { (LINE, theme::PANEL.gamma_multiply(0.7)) };
+        egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.5, edge)).corner_radius(theme::CORNER).inner_margin(egui::Margin::symmetric(18, 18)).show(
             ui,
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     if self.looking.is_some() {
-                        ui.add(egui::Spinner::new().color(SUN));
+                        ui.add(egui::Spinner::new().color(INK));
                         ui.label("Looking through the files…");
                         return;
                     }
-                    theme::glyph(ui, Icon::Folder, 30.0, if over { SUN } else { MUTED });
+                    theme::glyph(ui, Icon::Folder, 30.0, if over { INK } else { MUTED });
                     ui.label(if over { "Let go to have it checked" } else { "Drop a folder or files here, or" });
                     let ctx = ui.ctx().clone();
                     if ui.button("Choose a folder…").clicked() {
@@ -197,9 +190,9 @@ impl Setup {
         let (need, optional) = (&NEEDS[n], n == 3);
         let (icon, color, word) = match state {
             State::Good(_) => (Icon::Check, GOOD, ""),
-            State::Bad(_) => (Icon::Cross, BAD, "cannot be used"),
-            State::Missing if optional => (Icon::Dash, MUTED, "not here"),
-            State::Missing => (Icon::Dash, SUN, "still missing"),
+            State::Bad(_) => (Icon::X, BAD, "cannot be used"),
+            State::Missing if optional => (Icon::Minus, MUTED, "not here"),
+            State::Missing => (Icon::Minus, WARN, "still missing"),
         };
         ui.spacing_mut().interact_size.y = 24.0;
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -207,12 +200,12 @@ impl Setup {
             theme::glyph(ui, icon, 24.0, color);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(need.name).font(theme::bold(17.0)));
-                    ui.label(RichText::new(word).size(14.0).color(color));
+                    ui.label(RichText::new(need.name).font(theme::bold(15.0)));
+                    ui.label(RichText::new(word).size(13.0).color(color));
                     if !state.good() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let open = self.explained == Some(n);
-                            if ui.link(RichText::new(if open { "Close" } else { "How to get it" }).size(14.0)).clicked() {
+                            if ui.link(RichText::new(if open { "Close" } else { "How to get it" }).size(13.0)).clicked() {
                                 self.explained = (!open).then_some(n);
                             }
                         });
@@ -220,12 +213,12 @@ impl Setup {
                 });
                 match state {
                     State::Good(what) => ui.label(small(what.as_str())),
-                    State::Bad(why) => ui.label(RichText::new(why).size(14.0).color(BAD)),
+                    State::Bad(why) => ui.label(RichText::new(why).size(13.0).color(BAD)),
                     State::Missing => ui.label(small(need.what)),
                 };
                 if self.explained == Some(n) && !state.good() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(need.how).size(15.0));
+                    ui.label(RichText::new(need.how).size(13.0));
                 }
             });
         });
@@ -248,7 +241,7 @@ impl Setup {
         });
         match &self.note {
             Some(Ok(what)) => said(ui, Icon::Check, GOOD, what),
-            Some(Err(why)) => said(ui, Icon::Cross, BAD, why),
+            Some(Err(why)) => said(ui, Icon::X, BAD, why),
             None => {}
         }
     }
@@ -257,7 +250,7 @@ impl Setup {
         let (found, refused) = (&self.collection.found, &self.collection.refused);
         if !self.verdict.ready() {
             for (path, why) in refused.iter().take(6) {
-                said(ui, Icon::Cross, BAD, &format!("{}: {why}", name(path)));
+                said(ui, Icon::X, BAD, &format!("{}: {why}", name(path)));
             }
         }
         if found.is_empty() {
@@ -299,6 +292,6 @@ fn name(p: &Path) -> String {
 fn said(ui: &mut Ui, icon: Icon, color: egui::Color32, text: &str) {
     ui.horizontal_top(|ui| {
         theme::glyph(ui, icon, 20.0, color);
-        ui.vertical(|ui| ui.label(RichText::new(text).size(15.0).color(color)));
+        ui.vertical(|ui| ui.label(RichText::new(text).size(13.0).color(color)));
     });
 }

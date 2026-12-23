@@ -2218,6 +2218,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lucide-icons"
+version = "1.95.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "168ac28229ac9040490f262297f1d390d3811ac6b736ed0387cf785483e059de"
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4903,6 +4909,9 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 name = "xe-boot"
 version = "0.1.0"
 dependencies = [
+ "dirs",
+ "serde",
+ "toml",
  "xe-crypto",
  "xe-machine",
  "xe-nand",
@@ -4985,6 +4994,7 @@ dependencies = [
  "eframe",
  "gilrs",
  "image",
+ "lucide-icons",
  "pollster 0.4.0",
  "rfd",
  "serde",

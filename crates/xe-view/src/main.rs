@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bar;
 mod console;
 mod drives;
 mod input;
@@ -15,10 +16,8 @@ mod machine;
 mod options;
 mod pad_view;
 mod perf;
-mod settings;
 mod setup;
 mod sound;
-mod strip;
 mod theme;
 mod worker;
 
@@ -38,6 +37,7 @@ Without options it opens on your library. These start the console at once:
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
   --boot               as it is
+  --console            in a window of its own, without the other pages
   --paused             but do not let it run yet
   --one-thread         with the CPU threads taking turns, so that runs repeat
   --strict             and stop at the first access to missing hardware
@@ -73,6 +73,8 @@ pub struct Options {
     pub resume: Option<PathBuf>,
     /// Start the console at once.
     pub start: bool,
+    /// Be nothing but the console; the launcher has the rest.
+    pub alone: bool,
     pub paused: bool,
     pub mute: bool,
     pub software: bool,
@@ -90,7 +92,7 @@ pub struct Options {
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
-    let mut o = Options { home: settings::home(), ..Default::default() };
+    let mut o = Options { home: xe_boot::settings::home(), ..Default::default() };
     let mut args = args.peekable();
     let mut after = 20.0;
     let (mut length, mut warm, mut out) = (None, 0.0, String::from("user/out/bench.txt"));
@@ -107,6 +109,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--disc" => o.disc = Some(value()?.into()),
             "--load" => o.resume = Some(value()?.into()),
             "--boot" => {}
+            "--console" => o.alone = true,
             "--paused" => o.paused = true,
             "--one-thread" => o.one_thread = true,
             // What used to be asked for with --lax is the rule now.
@@ -162,6 +165,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     // Then the console is started from there, by hand.
     o.start &= o.page.is_none();
+    o.alone &= o.start;
     o.bench = length.map(|l| bench::Bench::new(l, warm, out));
     if let Some(s) = &mut o.snap {
         s.1 = after;
@@ -269,6 +273,8 @@ mod tests {
         assert!(o.start);
         assert_eq!((o.hdd, o.disc, o.snap), (Some("a.img".into()), Some("b.iso".into()), Some(("c.png".into(), 3.0))));
         assert!(!options("--disc b.iso --page library").unwrap().start);
+        assert!(options("--console").unwrap().alone);
+        assert!(!options("--console --page drives").unwrap().alone);
         assert!(options("--disc").is_err());
         assert!(options("--bogus").is_err());
     }
