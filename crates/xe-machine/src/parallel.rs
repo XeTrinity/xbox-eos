@@ -412,6 +412,11 @@ impl Slice<'_> {
                             return;
                         }
                         stuck = ran.bail || ran.insns == 0;
+                        // What is left of the budget is not worth the
+                        // interpreter: the end need not be exact.
+                        if ran.insns == 0 && !ran.bail && self.n > 0 && !alone {
+                            return;
+                        }
                         if !stuck || self.n >= limit {
                             continue;
                         }

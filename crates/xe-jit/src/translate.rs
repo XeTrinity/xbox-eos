@@ -23,10 +23,10 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use xe_cpu::insn::{Insn, mask64};
-use xe_cpu::state::{CHAIN_SIZE, Chain, ERAT_SIZE, FAST_SIZE, Xer};
-use xe_cpu::{Fast, Thread, msr, spr};
+use xe_cpu::state::{CHAIN_SIZE, Chain, ERAT_SIZE, FAST_SIZE, Xer, chain_part, chain_slot};
+use xe_cpu::{Fast, Thread, irq, msr, spr};
 
-use crate::region::{Block, Flow, PAGE, Region, displacement, flow};
+use crate::region::{Block, Budget, Flow, PAGE, Region, displacement, flow};
 use crate::{Ctx, Mode, PART};
 
 /// Set in a region's result when the interpreter has to do the next
@@ -206,12 +206,20 @@ pub fn translate(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, inp
 /// signatures are the same.
 const REGION: CallConv = if cfg!(debug_assertions) { CallConv::Tail } else { CallConv::Winch };
 
-/// Thread, context, instructions executed so far, the region's address (for
-/// [`miss`]) -> instructions executed. Regions go on to each other by tail
-/// calls.
+/// How far the pointer to the thread is moved, so that an offset of one
+/// signed byte reaches the first 256 bytes.
+const BIAS: i32 = 128;
+
+/// The offset of a field, given that in the thread.
+pub(crate) const fn field(at: usize) -> i32 {
+    at as i32 - BIAS
+}
+
+/// Thread (moved by [`BIAS`]), context, the region's address (for [`miss`])
+/// -> 0 or [`BAIL`]. Regions go on to each other by tail calls.
 fn region_signature() -> Signature {
     let mut s = Signature::new(REGION);
-    s.params.extend([AbiParam::new(I64); 4]);
+    s.params.extend([AbiParam::new(I64); 3]);
     s.returns.push(AbiParam::new(I64));
     s
 }
@@ -228,7 +236,8 @@ pub fn enter(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, call_co
     let [code, thread, ctx] = *b.block_params(start) else { unreachable!() };
     let sig = b.import_signature(region_signature());
     let zero = b.ins().iconst(I64, 0);
-    let call = b.ins().call_indirect(sig, code, &[thread, ctx, zero, zero]);
+    let thread = b.ins().iadd_imm_s(thread, BIAS as i64);
+    let call = b.ins().call_indirect(sig, code, &[thread, ctx, zero]);
     let n = b.inst_results(call)[0];
     b.ins().return_(&[n]);
     b.seal_all_blocks();
@@ -242,9 +251,10 @@ pub fn miss(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, frontend
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let [thread, _, n, pc] = *b.block_params(start) else { unreachable!() };
-    b.ins().store(MemFlagsData::trusted(), pc, thread, offset_of!(Thread, pc) as i32);
-    b.ins().return_(&[n]);
+    let [thread, _, pc] = *b.block_params(start) else { unreachable!() };
+    b.ins().store(MemFlagsData::trusted(), pc, thread, field(offset_of!(Thread, pc)));
+    let none = b.ins().iconst(I64, 0);
+    b.ins().return_(&[none]);
     b.seal_all_blocks();
     b.finalize(frontend);
 }
@@ -264,6 +274,12 @@ struct Known {
     version: [u32; 32],
 }
 
+/// Where to go on outside the region.
+enum Target {
+    Fixed(u64),
+    Found(Value),
+}
+
 enum Ahead {
     Many,
     One(Option<Known>),
@@ -279,8 +295,7 @@ pub(crate) struct Tr<'a, 'b> {
     pub b: FunctionBuilder<'b>,
     pub input: &'a Input<'a>,
     vars: [Variable; VARS],
-    /// Instructions executed before the current block.
-    count: Variable,
+    budget: Budget,
     pub thread: Value,
     ctx: Value,
     fast: Value,
@@ -294,7 +309,7 @@ pub(crate) struct Tr<'a, 'b> {
     fprf: Option<Fprf>,
     /// Where the block ends.
     end: usize,
-    /// Word of the page and instructions done in this block so far.
+    /// Word of the page and instructions the budget has not been charged for.
     at: usize,
     done: u64,
     state: AliasRegion,
@@ -321,33 +336,33 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
     let sig_region = b.import_signature(region_signature());
 
     let vars = std::array::from_fn(|v| b.declare_var(var_type(v)));
-    let count = b.declare_var(I64);
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let [thread, ctx, before, _] = *b.block_params(start) else { unreachable!() };
+    let [thread, ctx, _] = *b.block_params(start) else { unreachable!() };
     let fast = b.ins().load(
         I64,
         MemFlagsData::trusted().with_readonly(true).with_alias_region(Some(state)),
         thread,
-        offset_of!(Thread, fast) as i32,
+        field(offset_of!(Thread, fast)),
     );
     // Filled in last, when it is known which registers are used.
     let loads = b.create_block();
     b.ins().jump(loads, &[]);
 
+    let sources = input.region.sources(input.words, input.mode.real_mode_fetch());
     let mut t = Tr {
         b,
         input,
         vars,
-        count,
+        budget: Budget::new(&input.region.blocks, &sources),
         thread,
         ctx,
         fast,
         touched: 0,
         dirty: 0,
         known: Known::default(),
-        ahead: input.region.ways_in(input.words, input.mode.real_mode_fetch()).into_iter().map(|n| if n == 1 { Ahead::One(None) } else { Ahead::Many }).collect(),
+        ahead: sources.iter().enumerate().map(|(k, from)| if k != 0 && from.len() == 1 { Ahead::One(None) } else { Ahead::Many }).collect(),
         fprf: None,
         end: 0,
         at: 0,
@@ -369,7 +384,7 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
             Ahead::One(known) => known.take().unwrap_or_default(),
             Ahead::Many => Known::default(),
         };
-        t.block(block, &blocks, &mut edges);
+        t.block(k, block, &blocks, &mut edges);
         for (to, dirty) in edges.drain(..) {
             if dirty & !guess[to] != 0 {
                 guess[to] |= dirty;
@@ -384,7 +399,6 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
             t.b.def_var(vars[v], x);
         }
     }
-    t.b.def_var(count, before);
     t.b.ins().jump(blocks[0], &[]);
     t.b.seal_all_blocks();
     t.b.finalize(input.frontend);
@@ -392,7 +406,7 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
 }
 
 fn thread_offset(v: usize) -> i32 {
-    (match v {
+    field(match v {
         0..FPR => offset_of!(Thread, gpr) + 8 * v,
         FPR..LR => offset_of!(Thread, fpr) + 8 * (v - FPR),
         LR => offset_of!(Thread, lr),
@@ -401,7 +415,7 @@ fn thread_offset(v: usize) -> i32 {
         SO => offset_of!(Thread, xer) + offset_of!(Xer, so),
         FPSCR => offset_of!(Thread, fpscr),
         _ => offset_of!(Thread, cr),
-    }) as i32
+    })
 }
 
 impl Tr<'_, '_> {
@@ -538,7 +552,7 @@ impl Tr<'_, '_> {
         }
         if dirty & CR_SET != 0 {
             let cr = self.whole_cr(dirty);
-            self.b.ins().store(f, cr, self.thread, offset_of!(Thread, cr) as i32);
+            self.b.ins().store(f, cr, self.thread, field(offset_of!(Thread, cr)));
         }
     }
 
@@ -561,7 +575,7 @@ impl Tr<'_, '_> {
             return all.unwrap();
         }
         let f = self.state_flags();
-        let old = self.b.ins().load(I32, f, self.thread, offset_of!(Thread, cr) as i32);
+        let old = self.b.ins().load(I32, f, self.thread, field(offset_of!(Thread, cr)));
         match all {
             Some(a) => {
                 let old = self.b.ins().band_imm_u(old, keep as i64);
@@ -584,45 +598,54 @@ impl Tr<'_, '_> {
 
     fn store_pc(&mut self, pc: Value) {
         let f = self.state_flags();
-        self.b.ins().store(f, pc, self.thread, offset_of!(Thread, pc) as i32);
+        self.b.ins().store(f, pc, self.thread, field(offset_of!(Thread, pc)));
     }
 
     /// Leave the region for `pc`, `done` instructions into the block.
     fn leave(&mut self, pc: Value, done: u64, flags: u64) {
         self.write_back(self.dirty);
         self.store_pc(pc);
-        let n = self.count_with(done);
-        let n = if flags != 0 {
-            let f = self.imm(flags as i64);
-            self.b.ins().bor(n, f)
-        } else {
-            n
-        };
-        self.b.ins().return_(&[n]);
+        self.charge(done);
+        let flags = self.imm(flags as i64);
+        self.b.ins().return_(&[flags]);
     }
 
-    fn count_with(&mut self, done: u64) -> Value {
-        let n = self.b.use_var(self.count);
-        self.b.ins().iadd_imm_u(n, done as i64)
+    fn charge(&mut self, n: u64) {
+        if n != 0 {
+            let (f, at) = (MemFlagsData::trusted(), offset_of!(Ctx, left) as i32);
+            let left = self.b.ins().load(I32, f, self.ctx, at);
+            let left = self.b.ins().iadd_imm_s(left, -(n as i64));
+            self.b.ins().store(f, left, self.ctx, at);
+        }
     }
 
     /// Go on at `pc` outside the region: straight to its code if that is
     /// known, back to the caller otherwise.
-    fn chain(&mut self, pc: Value, done: u64) {
+    fn chain(&mut self, pc: Target, done: u64) {
         self.write_back(self.dirty);
-        let n = self.count_with(done);
+        self.charge(done);
         let f = self.state_flags();
-        let table = self.b.ins().load(I64, f.with_readonly(true), self.thread, offset_of!(Thread, chain) as i32);
-        let slot = self.b.ins().ishl_imm_u(pc, 3);
-        let slot = self.b.ins().band_imm_u(slot, ((CHAIN_SIZE - 1) << 5) as i64);
-        let entry = self.b.ins().iadd(table, slot);
-        let page = self.b.ins().ushr_imm_u(pc, 12 - 3);
-        let page = self.b.ins().band_imm_u(page, ((ERAT_SIZE - 1) << 3) as i64);
-        let generation = self.b.ins().iadd(self.thread, page);
-        let tag = self.b.ins().load(I64, f, generation, offset_of!(Thread, chain_gen) as i32);
+        let table = self.b.ins().load(I64, f.with_readonly(true), self.thread, field(offset_of!(Thread, chain)));
+        const SIZE: usize = size_of::<Chain>();
+        let generations = offset_of!(Thread, chain_gen);
+        let (pc, entry, at, generation, page) = match pc {
+            Target::Fixed(pc) => {
+                let at = SIZE * chain_slot(pc, self.input.mode.0);
+                (self.imm(pc as i64), table, at, self.thread, 8 * ((pc >> 12) as usize & (ERAT_SIZE - 1)))
+            }
+            Target::Found(pc) => {
+                let slot = self.b.ins().ishl_imm_u(pc, 3);
+                let slot = self.b.ins().band_imm_u(slot, ((CHAIN_SIZE - 1) * SIZE) as i64);
+                let slot = self.b.ins().bxor_imm_u(slot, (chain_part(self.input.mode.0) * SIZE) as i64);
+                let page = self.b.ins().ushr_imm_u(pc, 12 - 3);
+                let page = self.b.ins().band_imm_u(page, ((ERAT_SIZE - 1) << 3) as i64);
+                (pc, self.b.ins().iadd(table, slot), 0, self.b.ins().iadd(self.thread, page), 0)
+            }
+        };
+        let tag = self.b.ins().load(I64, f, generation, field(generations + page));
         let tag = self.b.ins().bor_imm_u(tag, self.input.mode.0 as i64);
-        let its_tag = self.b.ins().load(I64, f, entry, offset_of!(Chain, tag) as i32);
-        let its_pc = self.b.ins().load(I64, f, entry, offset_of!(Chain, pc) as i32);
+        let its_tag = self.b.ins().load(I64, f, entry, (at + offset_of!(Chain, tag)) as i32);
+        let its_pc = self.b.ins().load(I64, f, entry, (at + offset_of!(Chain, pc)) as i32);
         let a = self.b.ins().bxor(tag, its_tag);
         let b = self.b.ins().bxor(pc, its_pc);
         let miss = self.b.ins().bor(a, b);
@@ -631,21 +654,22 @@ impl Tr<'_, '_> {
         self.b.ins().brif(miss, out, &[], on, &[]);
         self.b.switch_to_block(out);
         self.store_pc(pc);
-        self.b.ins().return_(&[n]);
+        let none = self.imm(0);
+        self.b.ins().return_(&[none]);
         self.b.switch_to_block(on);
-        let code = self.b.ins().load(I64, f, entry, offset_of!(Chain, code) as i32);
-        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, pc]);
+        let code = self.b.ins().load(I64, f, entry, (at + offset_of!(Chain, code)) as i32);
+        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, pc]);
     }
 
     /// The same for a word of this page. Being here means its translation
     /// holds, so nothing has to be checked.
     fn link(&mut self, word: usize, done: u64) {
         self.write_back(self.dirty);
-        let n = self.count_with(done);
+        self.charge(done);
         let pc = self.imm(self.pc_of(word as i64) as i64);
         let links = self.symbol(Symbol::Links);
         let code = self.b.ins().load(I64, MemFlagsData::trusted(), links, 8 * word as i32);
-        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, pc]);
+        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, pc]);
     }
 
     /// Leave before the current instruction, which the interpreter must do.
@@ -664,27 +688,27 @@ impl Tr<'_, '_> {
         self.b.switch_to_block(on);
     }
 
-    fn block(&mut self, block: &Block, blocks: &[ir::Block], edges: &mut Vec<(usize, Set)>) {
-        let len = block.len as u64;
+    fn block(&mut self, k: usize, block: &Block, blocks: &[ir::Block], edges: &mut Vec<(usize, Set)>) {
+        let before = self.budget.before[k] as u64;
+        let len = before + block.len as u64;
         self.at = block.start;
         self.end = block.start + block.len;
-        self.done = 0;
-        // Run a block only if the budget covers all of it.
-        let n = self.b.use_var(self.count);
-        let end = self.b.ins().iadd_imm_u(n, len as i64);
-        let limit = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, offset_of!(Ctx, limit) as i32);
-        let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, limit);
-        let (out, on) = (self.b.create_block(), self.b.create_block());
-        self.b.set_cold_block(out);
-        self.b.ins().brif(short, out, &[], on, &[]);
-        self.b.switch_to_block(out);
-        let pc = self.imm(self.pc_of(block.start as i64) as i64);
-        self.leave(pc, 0, 0);
-        self.b.switch_to_block(on);
+        self.done = before;
+        if before == 0 {
+            let left = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, offset_of!(Ctx, left) as i32);
+            let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, left, self.budget.cover[k] as i64);
+            let (out, on) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(out);
+            self.b.ins().brif(short, out, &[], on, &[]);
+            self.b.switch_to_block(out);
+            let pc = self.imm(self.pc_of(block.start as i64) as i64);
+            self.leave(pc, 0, 0);
+            self.b.switch_to_block(on);
+        }
 
         for k in 0..block.len {
             self.at = block.start + k;
-            self.done = k as u64;
+            self.done = before + k as u64;
             let w = self.input.words[self.at];
             let i = Insn(w);
             let flow = flow(self.at, w, self.input.mode.real_mode_fetch());
@@ -741,7 +765,7 @@ impl Tr<'_, '_> {
                     });
                     let to = self.b.ins().band_imm_s(to, -4);
                     let to = self.ea_mask(to);
-                    self.chain(to, len);
+                    self.chain(Target::Found(to), len);
                     if let Some(no) = no {
                         self.b.switch_to_block(no);
                         self.go(Ok(self.at as i64 + 1), len, blocks, edges);
@@ -750,7 +774,7 @@ impl Tr<'_, '_> {
                 }
                 Flow::MaybeLeave | Flow::Leave if i.opcd() == 31 && i.xo10() == 444 => {
                     let (f, one) = (self.state_flags(), self.b.ins().iconst(I8, 1));
-                    self.b.ins().store(f, one, self.thread, offset_of!(Thread, yield_hint) as i32);
+                    self.b.ins().store(f, one, self.thread, field(offset_of!(Thread, yield_hint)));
                     let pc = self.imm(self.pc_of(self.at as i64 + 1) as i64);
                     self.leave(pc, len, 0);
                     return;
@@ -778,9 +802,9 @@ impl Tr<'_, '_> {
             _ => None,
         };
         if let Some(k) = inside {
-            let n = self.b.use_var(self.count);
-            let n = self.b.ins().iadd_imm_u(n, len as i64);
-            self.b.def_var(self.count, n);
+            if self.budget.before[k as usize] == 0 {
+                self.charge(len);
+            }
             edges.push((k as usize, self.dirty));
             if let Ahead::One(known) = &mut self.ahead[k as usize] {
                 *known = Some(self.known.clone());
@@ -794,8 +818,7 @@ impl Tr<'_, '_> {
             Err(a) if self.input.mode.sf() => a,
             Err(a) => a & 0xFFFF_FFFF,
         };
-        let pc = self.imm(pc as i64);
-        self.chain(pc, len);
+        self.chain(Target::Fixed(pc), len);
     }
 
     /// Whether a conditional branch is taken; counts CTR down.
@@ -927,11 +950,15 @@ impl Tr<'_, '_> {
             on
         });
         // The interpreter set the pc. A halt does not count.
-        let n = self.b.use_var(self.count);
-        let halted = self.b.ins().icmp_imm_u(IntCC::Equal, status, 2);
-        let (a, b) = (self.b.ins().iadd_imm_u(n, self.done as i64), self.b.ins().iadd_imm_u(n, self.done as i64 + 1));
-        let n = self.b.ins().select(halted, a, b);
-        self.b.ins().return_(&[n]);
+        self.charge(self.done);
+        let ran = self.b.ins().icmp_imm_u(IntCC::NotEqual, status, 2);
+        let ran = self.b.ins().uextend(I32, ran);
+        let (f, at) = (MemFlagsData::trusted(), offset_of!(Ctx, left) as i32);
+        let left = self.b.ins().load(I32, f, self.ctx, at);
+        let left = self.b.ins().isub(left, ran);
+        self.b.ins().store(f, left, self.ctx, at);
+        let none = self.imm(0);
+        self.b.ins().return_(&[none]);
         let Some(on) = on else { return };
         self.b.switch_to_block(on);
         for v in 0..VARS {
@@ -1758,11 +1785,19 @@ impl Tr<'_, '_> {
                 let old = self.b.ins().band_imm_s(old, !BITS);
                 let new = self.b.ins().bor(old, v);
                 let f = self.state_flags();
-                self.b.ins().store(f, new, self.thread, offset_of!(Thread, msr) as i32);
-                // Interrupts that were held back may be due now.
-                let irq = self.b.ins().load(I32, f, self.thread, offset_of!(Thread, irq) as i32);
+                self.b.ins().store(f, new, self.thread, field(offset_of!(Thread, msr)));
+                // Interrupts that EE held back may be due now. The timer of
+                // the hypervisor, which never uses its own, is often pending
+                // without being that: EE only holds it back there.
+                let all = irq::EXTERNAL | irq::DECREMENTER | if self.input.mode.hv() { irq::HDECREMENTER } else { 0 };
+                let irq = self.b.ins().load(I32, f, self.thread, field(offset_of!(Thread, irq)));
+                let held = self.b.ins().band_imm_u(irq, all as i64);
+                let none = self.imm32(0);
+                let ee = self.b.ins().band_imm_u(v, msr::EE as i64);
+                let due = self.b.ins().select(ee, held, none);
                 let (out, on) = (self.b.create_block(), self.b.create_block());
-                self.b.ins().brif(irq, out, &[], on, &[]);
+                self.b.set_cold_block(out);
+                self.b.ins().brif(due, out, &[], on, &[]);
                 self.b.switch_to_block(out);
                 let pc = self.imm(self.pc_of(self.at as i64 + 1) as i64);
                 self.leave(pc, self.done + 1, 0);
@@ -2031,12 +2066,12 @@ impl Tr<'_, '_> {
 
     fn thread_field(&mut self, at: usize) -> Value {
         let f = self.state_flags();
-        self.b.ins().load(I64, f, self.thread, at as i32)
+        self.b.ins().load(I64, f, self.thread, field(at))
     }
 
     fn sprs(&mut self) -> Value {
         let f = self.state_flags().with_readonly(true);
-        self.b.ins().load(I64, f, self.thread, offset_of!(Thread, sprs) as i32)
+        self.b.ins().load(I64, f, self.thread, field(offset_of!(Thread, sprs)))
     }
 
     fn mfspr(&mut self, i: Insn) -> bool {

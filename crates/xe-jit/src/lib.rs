@@ -34,7 +34,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{MachReloc, RelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
 use sha1::{Digest, Sha1};
-use xe_cpu::state::{CHAIN_SIZE, Chain};
+use xe_cpu::state::{Chain, chain_slot};
 use xe_cpu::{Bus, Halt, Thread, msr};
 
 pub use region::PAGE;
@@ -57,6 +57,9 @@ impl Mode {
     }
     fn sf(self) -> bool {
         self.0 & 4 != 0
+    }
+    fn hv(self) -> bool {
+        self.0 & 2 != 0
     }
     fn pr(self) -> bool {
         self.0 & 8 != 0
@@ -101,12 +104,21 @@ impl Key {
 struct Ctx<'a> {
     /// Result of a slow load, or 16 bytes to store, in memory order.
     value: [u64; 2],
+    /// Instructions that may run before control goes back to [`Jit::run`].
+    left: i32,
+    /// Those taken away by [`Ctx::stop`].
+    unused: i32,
     thread: *mut Thread,
     bus: *mut (dyn Bus + 'a),
     mode: Mode,
     halt: Option<Halt>,
-    /// Instructions that may run before control goes back to [`Jit::run`].
-    limit: u64,
+}
+
+impl Ctx<'_> {
+    /// Have the region leave soon.
+    fn stop(&mut self) {
+        self.unused += std::mem::take(&mut self.left);
+    }
 }
 
 /// Host code of a region; called through [`Enter`] only.
@@ -336,7 +348,7 @@ impl Jit {
     /// The code for `key`, which is where `t` is.
     #[inline]
     pub fn find(&self, t: &Thread, key: Key) -> Found {
-        let c = &t.chain[(key.ea >> 2) as usize & (CHAIN_SIZE - 1)];
+        let c = &t.chain[chain_slot(key.ea, key.mode.0)];
         if t.chain_epoch == self.epoch && c.pc == key.ea && c.tag == t.chain_tag(key.mode.0) {
             return Found::Code(Compiled(c.code));
         }
@@ -428,16 +440,17 @@ impl Jit {
             t.chain_epoch = self.epoch;
             t.chain_flush();
         }
-        t.chain[(t.pc >> 2) as usize & (CHAIN_SIZE - 1)] = Chain { pc: t.pc, tag: t.chain_tag(mode.0), code: code.0 };
+        t.chain[chain_slot(t.pc, mode.0)] = Chain { pc: t.pc, tag: t.chain_tag(mode.0), code: code.0 };
         let thread: *mut Thread = t;
-        let mut ctx = Ctx { value: [0; 2], thread, bus, mode, halt: None, limit };
+        let limit = limit.min(i32::MAX as u64) as i32;
+        let mut ctx = Ctx { value: [0; 2], left: limit, unused: 0, thread, bus, mode, halt: None };
         // SAFETY: the code came from `compile`, for this thread's current
         // mode, and only touches the thread, the context and pages the bus
         // gave out through `ram_page`.
-        let n = unsafe { (self.enter)(code.0, thread, &mut ctx) };
-        let insns = n & !BAIL;
+        let flags = unsafe { (self.enter)(code.0, thread, &mut ctx) };
+        let insns = (limit - ctx.unused - ctx.left) as u64;
         t.icount = before + insns;
-        Ran { insns, bail: n & BAIL != 0, halt: ctx.halt }
+        Ran { insns, bail: flags & BAIL != 0, halt: ctx.halt }
     }
 }
 
@@ -676,7 +689,7 @@ unsafe extern "C" fn slow_write(ctx: *mut Ctx, ea: u64, how: u64, v: u64) -> u32
         bus.write(pa, &v.to_be_bytes()[8 - size..])
     };
     if bus.attention() {
-        ctx.limit = 0;
+        ctx.stop();
     }
     r.is_err() as u32
 }
@@ -696,7 +709,7 @@ unsafe extern "C" fn store_reserved(ctx: *mut Ctx, ea: u64, size: u64, v: u64) -
     let Some(ok) = t.try_store_conditional(bus, ea, size as usize, v) else { return 1 };
     ctx.value[0] = ok as u64;
     if bus.attention() {
-        ctx.limit = 0;
+        ctx.stop();
     }
     0
 }

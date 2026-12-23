@@ -93,23 +93,31 @@ impl Xer {
     }
 }
 
-/// One hardware thread.
+/// One hardware thread. Recompiled code reaches the first 256 bytes with
+/// the shortest instructions, so what it uses most comes first.
 #[derive(Clone)]
+#[repr(C)]
 pub struct Thread {
+    pub lr: u64,
+    pub ctr: u64,
+    /// Address of the next instruction to execute.
+    pub pc: u64,
+    /// Host addresses of RAM pages for recompiled code. Not part of the
+    /// thread's state: refilled on demand, dropped with the translations.
+    pub fast: Box<[Fast; FAST_SIZE]>,
+    /// Where recompiled code goes on without returning. An entry counts
+    /// until the translation of its page may have changed.
+    pub chain: Box<[Chain; CHAIN_SIZE]>,
+    pub cr: u32,
+    pub fpscr: u32,
+    pub xer: Xer,
     pub gpr: [u64; 32],
     /// Floating point registers, as raw IEEE double bits.
     pub fpr: [u64; 32],
     /// VMX128 has 128 vector registers.
     pub vr: [u128; 128],
-    pub cr: u32,
-    pub lr: u64,
-    pub ctr: u64,
-    pub xer: Xer,
-    pub fpscr: u32,
     pub vscr: u32,
     pub msr: u64,
-    /// Address of the next instruction to execute.
-    pub pc: u64,
     /// Every other SPR, indexed by SPR number.
     pub sprs: Box<[u64; 1024]>,
     /// Time base, counts in "ticks" the harness advances.
@@ -138,14 +146,8 @@ pub struct Thread {
     /// `translate`): EA page -> real page, per translation mode.
     pub erat_i: Box<[Erat; ERAT_SIZE]>,
     pub erat_d: Box<[Erat; ERAT_SIZE]>,
-    /// Host addresses of RAM pages for recompiled code. Not part of the
-    /// thread's state: refilled on demand, dropped with the translations.
-    pub fast: Box<[Fast; FAST_SIZE]>,
-    /// Where recompiled code goes on without returning. An entry counts
-    /// only while the code's page is in `erat_i`.
-    pub chain: Box<[Chain; CHAIN_SIZE]>,
-    /// The part of a valid [`Chain::tag`] above the mode, for code pages
-    /// by their place in `erat_i`.
+    /// The part of a valid [`Chain::tag`] above the mode, by the low bits of
+    /// the page.
     pub chain_gen: [u64; ERAT_SIZE],
     /// Which of the recompiler's code the entries are about.
     pub chain_epoch: u64,
@@ -211,7 +213,18 @@ pub struct Fast {
     pub add: u64,
 }
 
-pub const CHAIN_SIZE: usize = 1 << 13;
+pub const CHAIN_SIZE: usize = 1 << 14;
+
+/// Where code goes in [`Thread::chain`] that runs at `pc`. Much of it runs
+/// both with floating point or vectors enabled and without, by turns.
+pub const fn chain_slot(pc: u64, mode: u8) -> usize {
+    (pc >> 2) as usize & (CHAIN_SIZE - 1) ^ chain_part(mode)
+}
+
+/// What the mode adds to that.
+pub const fn chain_part(mode: u8) -> usize {
+    (mode as usize >> 5) << 12
+}
 
 /// Recompiled code for a program address.
 #[derive(Debug, Clone, Copy, Default)]
@@ -341,7 +354,7 @@ impl Thread {
         }
     }
 
-    /// The same for the page at `erat_i[i]`.
+    /// The same for the pages whose low bits are `i`.
     #[inline]
     pub fn chain_flush_page(&mut self, i: usize) {
         self.chain_gen[i] += 0x100;
@@ -366,10 +379,10 @@ impl Thread {
         let pages = (size >> 12) as usize;
         let first = if pages < ERAT_SIZE { (va >> 12) as usize } else { 0 };
         for i in (first..first + pages.min(ERAT_SIZE)).map(|p| p & (ERAT_SIZE - 1)) {
-            if self.erat_i[i].tag != 0 && within(self.erat_i[i].tag >> 4 << 12) {
+            if within(self.erat_i[i].tag >> 4 << 12) {
                 self.erat_i[i] = Erat::default();
-                self.chain_flush_page(i);
             }
+            self.chain_flush_page(i);
             if within(self.erat_d[i].tag >> 4 << 12) {
                 self.erat_d[i] = Erat::default();
             }
