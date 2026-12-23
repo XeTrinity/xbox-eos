@@ -195,25 +195,19 @@ pub enum Icon {
     Power,
     Play,
     Pause,
-    Restart,
-    Eject,
     Disc,
     Drive,
     Pad,
     Sound,
     Silent,
     Save,
-    Load,
     Full,
     Folder,
-    File,
     Check,
     Cross,
     Dash,
-    Back,
     More,
     Warning,
-    Plus,
 }
 
 pub fn icon(p: &Painter, at: Rect, icon: Icon, color: Color32) {
@@ -247,14 +241,6 @@ pub fn icon(p: &Painter, at: Rect, icon: Icon, color: Color32) {
             area(&[(6.5, 5.0), (10.0, 5.0), (10.0, 19.0), (6.5, 19.0)]);
             area(&[(14.0, 5.0), (17.5, 5.0), (17.5, 19.0), (14.0, 19.0)]);
         }
-        Icon::Restart => {
-            arc(12.0, 12.5, 7.0, -40.0, 230.0);
-            line(&[(17.8, 3.6), (17.6, 8.2), (13.0, 8.0)]);
-        }
-        Icon::Eject => {
-            area(&[(12.0, 5.0), (19.0, 13.0), (5.0, 13.0)]);
-            line(&[(5.0, 17.5), (19.0, 17.5)]);
-        }
         Icon::Disc => {
             ring(12.0, 12.0, 8.5);
             ring(12.0, 12.0, 2.2);
@@ -280,11 +266,10 @@ pub fn icon(p: &Painter, at: Rect, icon: Icon, color: Color32) {
                 line(&[(20.5, 9.5), (15.5, 14.5)]);
             }
         }
-        Icon::Save | Icon::Load => {
+        Icon::Save => {
             line(&[(4.5, 14.5), (4.5, 19.0), (19.5, 19.0), (19.5, 14.5)]);
             line(&[(12.0, 4.0), (12.0, 14.5)]);
-            let (tip, wing) = if icon == Icon::Save { (14.5, 10.0) } else { (4.0, 8.5) };
-            line(&[(7.5, wing), (12.0, tip), (16.5, wing)]);
+            line(&[(7.5, 10.0), (12.0, 14.5), (16.5, 10.0)]);
         }
         Icon::Full => {
             for (x, y, dx, dy) in [(4.5, 4.5, 1.0, 1.0), (19.5, 4.5, -1.0, 1.0), (4.5, 19.5, 1.0, -1.0), (19.5, 19.5, -1.0, -1.0)] {
@@ -292,17 +277,12 @@ pub fn icon(p: &Painter, at: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Folder => line(&[(3.5, 18.5), (3.5, 5.5), (9.5, 5.5), (11.5, 8.0), (20.5, 8.0), (20.5, 18.5), (3.5, 18.5)]),
-        Icon::File => {
-            line(&[(6.0, 3.5), (14.0, 3.5), (18.5, 8.0), (18.5, 20.5), (6.0, 20.5), (6.0, 3.5)]);
-            line(&[(14.0, 3.5), (14.0, 8.0), (18.5, 8.0)]);
-        }
         Icon::Check => line(&[(5.0, 12.5), (10.0, 17.5), (19.5, 7.0)]),
         Icon::Cross => {
             line(&[(6.5, 6.5), (17.5, 17.5)]);
             line(&[(17.5, 6.5), (6.5, 17.5)]);
         }
         Icon::Dash => line(&[(8.0, 12.0), (16.0, 12.0)]),
-        Icon::Back => line(&[(14.5, 5.0), (8.0, 12.0), (14.5, 19.0)]),
         Icon::More => {
             for x in [5.5, 12.0, 18.5] {
                 p.circle_filled(pt(x, 12.0), 1.7 * k, color);
@@ -312,10 +292,6 @@ pub fn icon(p: &Painter, at: Rect, icon: Icon, color: Color32) {
             line(&[(12.0, 4.0), (21.0, 19.5), (3.0, 19.5), (12.0, 4.0)]);
             line(&[(12.0, 10.0), (12.0, 14.0)]);
             p.circle_filled(pt(12.0, 16.8), 1.1 * k, color);
-        }
-        Icon::Plus => {
-            line(&[(12.0, 5.0), (12.0, 19.0)]);
-            line(&[(5.0, 12.0), (19.0, 12.0)]);
         }
     }
 }

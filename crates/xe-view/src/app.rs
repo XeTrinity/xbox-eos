@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, Ui, pos2, vec2};
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
+use xe_machine::Stage;
 
 use crate::console::{Console, Launch};
 use crate::drives::{self, Drives};
@@ -553,9 +554,13 @@ impl App {
         theme::sky(p, Rect::from_min_max(rect.min, pos2(rect.right(), y)), 0.15 + 0.85 * up);
         theme::sun(p, rect.center().x, y, rect.height() * 0.09, 0.62 * up);
         theme::horizon(p, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 2.0)), 1.0);
-        let (name, what) = (machine::JOURNEY[reached].1, machine::JOURNEY[reached].2);
+        let doing = match machine::JOURNEY[reached].0 {
+            Some(Stage::Title) => "Opening its menu",
+            Some(Stage::Kernel | Stage::Hypervisor) => "Starting its system software",
+            _ => "Waking up the hardware",
+        };
         theme::paint_text(p, pos2(rect.center().x, y + 26.0), Align2::CENTER_TOP, "Your console is starting", theme::title(28.0), INK, rect.width());
-        theme::paint_text(p, pos2(rect.center().x, y + 64.0), Align2::CENTER_TOP, &format!("{name}: {what}"), egui::FontId::proportional(15.0), MUTED, rect.width());
+        theme::paint_text(p, pos2(rect.center().x, y + 64.0), Align2::CENTER_TOP, doing, egui::FontId::proportional(15.0), MUTED, rect.width());
         // The console does not start a disc by itself.
         if let Some(game) = self.disc_name() {
             let keys = CONTROLS[0].keys(&self.settings).into_iter().map(input::key_name).collect::<Vec<_>>().join(" or ");
