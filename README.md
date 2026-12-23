@@ -18,7 +18,7 @@ which can be used with a controller. A hard drive can be formatted and holds
 profiles. PowerPC code is recompiled to host code, and drawing is done on the
 computer's graphics card or in software ([docs/GRAPHICS.md](docs/GRAPHICS.md)).
 
-Sound plays. Games do not run yet.
+Sound plays. Games can be installed on the hard drive, but none has run yet.
 
 ## Layout
 
@@ -49,6 +49,7 @@ target/release/xe-view --lax             # boot it in a window; the keys are lis
 target/release/xeos boot --lax --steps 7000000000 --frame out.png   # to the dashboard, no window
 target/release/xeos disasm FILE --offset 0x3e0
 target/release/xeos disk create user/hdd.img   # a blank hard drive
+target/release/xeos disk install user/hdd.img PACKAGE   # after formatting it on the console
 target/release/xe-view --lax --hdd user/hdd.img --disc FILE.iso
 ```
 
@@ -84,6 +85,13 @@ number. Profiles and saves then stay on the drive.
 - A saved state fits only the drive contents it was saved with, and loading it
   later fails with a message. With `--hdd-scratch` the drive's file stays as it
   is, and what the console writes is kept in saved states instead.
+
+`xeos disk install` copies a signed package (a game, demo or add-on) to a
+formatted drive: the file from a console's drive, with its `.data` folder next
+to it if it has one, or an `.xcp`. The console itself decides whether it may be
+played. A purchased game names the console or profile that bought it. An `.xcp`
+straight from Microsoft's servers names nobody and its signature is not valid
+yet, so the console lists it but does not start it.
 
 `--disc` takes an image of 2048 byte blocks and never writes to it. In the
 viewer, drop an `.iso` on the window to change discs, and press E for the

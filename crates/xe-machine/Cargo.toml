@@ -14,6 +14,7 @@ xe-gpu = { path = "../xe-gpu" }
 xe-xma = { path = "../xe-xma" }
 aes = "0.9"
 des = "0.9"
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }

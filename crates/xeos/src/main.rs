@@ -15,10 +15,10 @@ USAGE:
   xeos disasm FILE    [--offset N] [--count N] [--base ADDR]
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
-                      [--steps N] [--break ADDR] [--trace N] [--lax]
+                      [--steps N] [--break ADDR,...] [--trace N] [--lax]
                       [--interpret] [--parallel]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
-                      [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
+                      [--log-pc ADDR,... --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--wav FILE.wav] [--draws FILE.txt [--draw-images DIR]]
                       [--renderer gpu|software] [--compare DIR [--stray]]
                       [--blind FROM-TO] [--pad COUNT:plug|pull|eject|BUTTON,...]
@@ -30,6 +30,10 @@ USAGE:
   xeos disk create FILE [--gb N]
                       make a blank hard drive, by default 20 GB; the file
                       only takes the space that is used
+  xeos disk install FILE PACKAGE
+                      copy a signed package (a game, demo or add-on from a
+                      console's drive, or an .xcp) to a hard drive that the
+                      console has formatted
 
 --rtc sets the console's clock (UTC) at power-on, by default to the computer's
 time. Runs from power-on only repeat exactly with the same --rtc.
@@ -37,7 +41,7 @@ time. Runs from power-on only repeat exactly with the same --rtc.
 until the end of the run (and goes into --save states).
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
---trace, --calls, --watch, --break and --interpret run every instruction in the
+--trace, --calls, --watch and --interpret run every instruction in the
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
 --parallel runs the CPU threads side by side on several host threads. That is
 faster when many are busy, but does not repeat exactly.
@@ -107,6 +111,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["disasm", file] => disasm(&o, file),
         ["boot"] => boot(&o),
         ["disk", "create", file] => disk_create(&o, file),
+        ["disk", "install", file, game] => disk_install(file, game),
         [] | ["help"] => {
             println!("{USAGE}");
             Ok(())
@@ -268,6 +273,18 @@ fn disk_create(o: &Opts, file: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn disk_install(file: &str, game: &str) -> Result<(), String> {
+    let mut disk = xe_machine::disk_image::DiskImage::open(Path::new(file), false).map_err(|e| format!("{file}: {e}"))?;
+    let package = xe_machine::package::Package::open(Path::new(game)).map_err(|e| format!("{game}: {e}"))?;
+    println!("{} ({:08X})", package.name, package.title);
+    if !package.licensed() {
+        println!("note: the package holds no license for any console or profile, so the console will not play it");
+    }
+    package.install(&mut disk, |done, all| eprint!("\r{done} of {all} pieces{}", if done == all { "\n" } else { "" })).map_err(|e| format!("{game}: {e}"))?;
+    println!("installed on {file}");
+    Ok(())
+}
+
 /// Unix milliseconds of a UTC time written as YYYY-MM-DD[THH:MM[:SS]].
 fn parse_time(s: &str) -> Result<u64, String> {
     let parse = || {
@@ -368,65 +385,61 @@ fn boot(o: &Opts) -> Result<(), String> {
     let clock = m.cpus[0].tb;
 
     let steps = o.num("steps", 10_000_000)?;
-    let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
+    let list = |name: &str| o.get(name).map_or(Ok(Vec::new()), |v| v.split(',').map(parse_num).collect::<Result<Vec<u64>, _>>());
+    let mut bps = list("break")?;
+    let logged = list("log-pc")?;
+    bps.extend(&logged);
+    let regs: Vec<usize> = o
+        .get("log-regs")
+        .unwrap_or("3,4,5")
+        .split(',')
+        .map(|r| r.trim().parse().ok().filter(|&r| r < 32).ok_or(format!("bad --log-regs: {r}")))
+        .collect::<Result<_, String>>()?;
     let t0 = std::time::Instant::now();
-    let stop = match o.get("log-pc").map(parse_num).transpose()? {
-        None => {
-            let mut stop = Stop::Limit;
-            for (at, event) in timeline(&o)? {
-                stop = m.run(at.min(steps).saturating_sub(m.icount), &bps);
-                if !matches!(stop, Stop::Limit) || at > steps {
-                    break;
-                }
-                match event {
-                    Do::Blind(on) => m.soc.gpu.blind = on,
-                    Do::Plug(on) => m.soc.plug_pad(on),
-                    Do::Eject => m.soc.press_eject(),
-                    Do::Press(button, down) => m.soc.usb.pad.press(button, down),
-                }
-            }
-            if matches!(stop, Stop::Limit) { m.run(steps.saturating_sub(m.icount), &bps) } else { stop }
-        }
-        Some(at) => {
-            // Stop at `at` repeatedly, print chosen registers, continue.
-            let regs: Vec<usize> = o
-                .get("log-regs")
-                .unwrap_or("3,4,5")
-                .split(',')
-                .map(|r| r.trim().parse().map_err(|e| format!("bad --log-regs: {e}")))
-                .collect::<Result<_, String>>()?;
-            let mut last = String::new();
-            let mut repeats = 0u64;
-            let mut stop = xe_machine::Stop::Limit;
-            let mut bps2 = bps.clone();
-            bps2.push(at);
-            while m.icount < steps {
-                stop = m.run(steps - m.icount, &bps2);
-                match stop {
-                    xe_machine::Stop::Breakpoint(a) if a == at => {
-                        let line: String = regs.iter().map(|&r| format!("r{r}={:x} ", m.cpu().gpr[r])).collect();
-                        if line == last {
-                            repeats += 1;
-                        } else {
-                            if repeats > 0 {
-                                println!("    (x{repeats} more)");
-                            }
-                            println!("  @{:>10} t{} {line}", m.icount, m.cur);
-                            last = line;
-                            repeats = 0;
+    let mut last = String::new();
+    let mut repeats = 0u64;
+    let mut advance = |m: &mut xe_machine::Machine, to: u64| {
+        while m.icount < to {
+            match m.run(to - m.icount, &bps) {
+                Stop::Breakpoint(a) if logged.contains(&a) => {
+                    let line: String = regs.iter().map(|&r| format!(" r{r}={:x}", m.cpu().gpr[r])).collect();
+                    let line = format!("t{} {a:#x} lr={:x}{line}", m.cur, m.cpu().lr);
+                    if line == last {
+                        repeats += 1;
+                    } else {
+                        if repeats > 0 {
+                            println!("    (x{repeats} more)");
                         }
-                        let t = m.cur;
-                        m.step_thread(t).map_err(|h| h.to_string())?;
+                        println!("  @{:>10} {line}", m.icount);
+                        last = line;
+                        repeats = 0;
                     }
-                    _ => break,
+                    if let Err(h) = m.step_thread(m.cur) {
+                        return Stop::Halt(h);
+                    }
                 }
+                Stop::Limit => {}
+                stop => return stop,
             }
-            if repeats > 0 {
-                println!("    (x{repeats} more)");
-            }
-            stop
         }
+        Stop::Limit
     };
+    let mut stop = Stop::Limit;
+    for (at, event) in timeline(&o)? {
+        stop = advance(&mut m, at.min(steps));
+        if !matches!(stop, Stop::Limit) || at > steps {
+            break;
+        }
+        match event {
+            Do::Blind(on) => m.soc.gpu.blind = on,
+            Do::Plug(on) => m.soc.plug_pad(on),
+            Do::Eject => m.soc.press_eject(),
+            Do::Press(button, down) => m.soc.usb.pad.press(button, down),
+        }
+    }
+    if matches!(stop, Stop::Limit) {
+        stop = advance(&mut m, steps);
+    }
     let dt = t0.elapsed();
     let ran = m.icount - resumed_at;
     println!(

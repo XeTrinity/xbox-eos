@@ -15,6 +15,10 @@ const PAUSE: u32 = 0x7FFF_FB78;
 /// `threads` threads at `prog` with r3 = LOCK, r4 = COUNT and r5 their
 /// number, run until r31 of each is 1.
 fn run(threads: usize, prog: &[u32]) -> Machine {
+    run_until(threads, prog, |_| false)
+}
+
+fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) -> Machine {
     let mut soc = Soc::new(vec![], [0; 12]);
     for (i, w) in prog.iter().enumerate() {
         soc.write(CODE + 4 * i as u64, &w.to_be_bytes()).unwrap();
@@ -28,7 +32,7 @@ fn run(threads: usize, prog: &[u32]) -> Machine {
         c.pc = CODE;
         (c.gpr[3], c.gpr[4], c.gpr[5]) = (LOCK, COUNT, n as u64);
     }
-    while m.cpus[..threads].iter().any(|c| c.gpr[31] != 1) {
+    while !enough(&m) && m.cpus[..threads].iter().any(|c| c.gpr[31] != 1) {
         assert!(m.icount < 2_000_000_000, "stuck: {:x?}", m.cpus.iter().map(|c| c.pc).collect::<Vec<_>>());
         assert!(matches!(m.run(1_000_000, &[]), Stop::Limit));
     }
@@ -136,7 +140,7 @@ fn others_call_new_code_once_it_is_announced() {
     // Thread 0 patches `li r7, n` into the function, flushes it and
     // announces n; the others wait for n, call and compare. Each reports
     // back before the next one.
-    let turns = 800;
+    let turns = 20_000;
     let icbi = |ra, rb| x(31, 0, ra, rb, 982, false);
     let dcbst = |ra, rb| x(31, 0, ra, rb, 54, false);
     let mut prog = vec![
@@ -183,7 +187,9 @@ fn others_call_new_code_once_it_is_announced() {
     prog.extend([li(31, 1), b(0)]);
     prog.resize((FUNCTION as usize - CODE as usize) / 4, 0);
     prog.extend([li(7, 0), blr()]);
-    let m = run(THREADS, &prog);
+    // How often it gets compiled between two patches is up to the host.
+    let replaced = |m: &Machine| m.jit.as_ref().is_some_and(|j| j.stats.dropped > 50);
+    let m = run_until(THREADS, &prog, |m| replaced(m) && m.soc.peek_u32(LOCK) >= Some(800));
     assert!(m.cpus.iter().all(|c| c.gpr[14] == 0), "called old code");
-    assert!(m.jit.unwrap().stats.dropped > 50, "the function was hardly ever compiled");
+    assert!(replaced(&m), "the function was hardly ever compiled");
 }

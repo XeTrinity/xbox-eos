@@ -221,3 +221,11 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   checks Microsoft's signature on it, and only then sends challenges from its
   table through page 0x3E (made at 0x2_7CF0). The drive refuses with sense
   5/6F, and the kernel goes on to treat the disc as a data disc.
+- **Packages.** The system software (0x8167_C468) hashes the 16 license entries,
+  content id and header size (0x22C to 0x344) and has the kernel check
+  Microsoft's signature on that. If it fails, storage settings show the package
+  as "Corrupted" and My Games says "Can't launch", without reading the drive
+  again. A package as Microsoft's servers send it has empty license entries and
+  a signature that does not decrypt to anything well formed. The system update
+  on the same game's disc passes with the same key, so the check itself works.
+  A first entry of all ones means anyone may use the package.

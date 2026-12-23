@@ -1,8 +1,12 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use xe_cpu::Bus;
+use xe_crypto::sha1;
 use xe_machine::disk_image::DiskImage;
 use xe_machine::disc::Disc;
+use xe_machine::fatx::STORAGE;
+use xe_machine::package::Package;
 use xe_machine::{Soc, State, dvd_auth, sata};
 
 const RAM: u64 = 0;
@@ -253,4 +257,91 @@ fn a_changed_disc_reads_and_a_read_past_its_end_does_not() {
     packet(&mut s, [0; 12]);
     settle(&mut s);
     assert_eq!(sense(&mut s), [2, 0x3A, 1]);
+}
+
+/// A game of `blocks` blocks in one piece, as the package a server sends.
+fn game(blocks: usize) -> Vec<u8> {
+    let data: Vec<u8> = (0..blocks * 0x1000).map(|i| (i / 0x1000 + i % 251) as u8).collect();
+    let mut hashes = [0; 0x1000];
+    for (h, b) in hashes.chunks_mut(20).zip(data.chunks(0x1000)) {
+        h.copy_from_slice(&sha1(&[b]));
+    }
+    let mut top = [0; 0x1000];
+    top[..20].copy_from_slice(&sha1(&[&hashes]));
+    let mut h = vec![0; 0x2000];
+    h[..4].copy_from_slice(b"LIVE");
+    for (at, v) in [(0x340, 0x2000u32), (0x344, 0x7000), (0x360, 0x1234_5678), (0x39D, 1), (0x3A5, (blocks as u32 + 2) << 12), (0x3A9, 1)] {
+        h[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    h[0x37D..0x391].copy_from_slice(&sha1(&[&top]));
+    let id = sha1(&[&h[0x344..]]);
+    h[0x32C..0x340].copy_from_slice(&id);
+    [&h[..], &top, &hashes, &data].concat()
+}
+
+/// Packed as several streams, as the servers do.
+fn pack(game: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in game.chunks(0x3456) {
+        let mut z = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
+        z.write_all(part).unwrap();
+        z.finish().unwrap();
+    }
+    out
+}
+
+fn find(whole: &[u8], part: &[u8]) -> Option<usize> {
+    whole.windows(part.len()).position(|w| w == part)
+}
+
+#[test]
+fn a_game_is_installed_whole_or_not_at_all() {
+    let (img, xcp) = (Temp::new("install"), Temp::new("game"));
+    DiskImage::create(&img.0, 8_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    // What the console's own formatting leaves: a table with the root
+    // directory in cluster 1, which is empty.
+    let start = STORAGE / 512;
+    let sectors = d.sectors - start;
+    let table = (sectors / 32 * 4).next_multiple_of(4096) / 512;
+    let mut header = [0xFF; 512];
+    header[..16].copy_from_slice(b"XTAF\x12\x34\x56\x78\0\0\0\x20\0\0\0\x01");
+    d.write(start, &header).unwrap();
+    let mut first = [0; 512];
+    first[..8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
+    d.write(start + 8, &first).unwrap();
+    let root = start + 8 + table;
+    d.write(root, &[0xFF; 0x4000]).unwrap();
+
+    let good = game(9);
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let mut install = |g: &[u8]| {
+        std::fs::write(&xcp.0, pack(g)).unwrap();
+        let r = Package::open(&xcp.0).unwrap().install(&mut d, |_, _| ());
+        let (mut fat, mut data) = (vec![0; 512], vec![0; 16 * 0x4000]);
+        d.read(start + 8, &mut fat).unwrap();
+        d.read(root, &mut data).unwrap();
+        (r, fat, data)
+    };
+    let (r, fat, data) = install(&bad);
+    assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(fat, first);
+    assert!(data[..0x4000].iter().all(|&b| b == 0xFF));
+
+    let (r, fat, data) = install(&good);
+    r.unwrap();
+    let piece = find(&data, &good[0x2000..]).expect("the piece in one run");
+    let entry = find(&data, b"\x08\0Data0000").unwrap();
+    let cluster = u32::from_be_bytes(data[entry + 44..entry + 48].try_into().unwrap());
+    assert_eq!((cluster as usize - 1) * 0x4000, piece);
+    assert_eq!(data[entry + 48..entry + 52], 0xB000u32.to_be_bytes());
+    let chain: Vec<u32> = fat[cluster as usize * 4..][..12].chunks(4).map(|e| u32::from_be_bytes(e.try_into().unwrap())).collect();
+    assert_eq!(chain, [cluster + 1, cluster + 2, 0xFFFF_FFFF]);
+    assert!(find(&data, &good[..0x2000]).is_some());
+    for name in ["Content", "0000000000000000", "12345678", "00007000"] {
+        assert!(find(&data, &[&[name.len() as u8, 0x10], name.as_bytes()].concat()).is_some(), "{name}");
+    }
+
+    assert_eq!(install(&good).0.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
 }

@@ -4777,6 +4777,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "des",
+ "flate2",
  "windows-sys 0.61.2",
  "xe-cpu",
  "xe-crypto",

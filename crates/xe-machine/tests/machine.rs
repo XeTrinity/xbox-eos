@@ -139,3 +139,27 @@ fn code_rewritten_by_another_thread_replaces_what_was_recompiled() {
     m.run(1000, &[]);
     assert_eq!(m.cpus[0].gpr[3], 2);
 }
+
+#[test]
+fn recompiled_code_stops_at_breakpoints() {
+    let mut m = machine(&[addi(3, 3, 1), addi(4, 4, 1), addi(5, 5, 1), b(-12)]);
+    m.trace_len = 0;
+    let compile = |m: &mut Machine, stops: &[u64], at_least: u64| {
+        while m.jit.as_ref().is_none_or(|j| (j.stats.compiled as u64) < at_least) {
+            if let Stop::Breakpoint(_) = m.run(10_000, stops) {
+                m.step_thread(0).unwrap();
+            }
+        }
+        m.jit.as_ref().unwrap().stats.compiled as u64
+    };
+    let before = compile(&mut m, &[], 1);
+    let at = CODE + 8;
+    compile(&mut m, &[at], before + 1);
+    for _ in 0..100 {
+        assert!(matches!(m.run(10_000, &[at]), Stop::Breakpoint(a) if a == at));
+        assert_eq!(m.cpus[0].gpr[4], m.cpus[0].gpr[5] + 1);
+        let turn = m.cpus[0].gpr[5];
+        m.step_thread(0).unwrap();
+        assert_eq!(m.cpus[0].gpr[5], turn + 1);
+    }
+}

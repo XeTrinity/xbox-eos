@@ -17,12 +17,14 @@ pub mod dvd;
 pub mod dvd_auth;
 pub mod edram_link;
 pub mod enet;
+pub mod fatx;
 pub mod fuses;
 pub mod gpu;
 pub mod smc;
 pub mod hle;
 pub mod iic;
 pub mod pad;
+pub mod package;
 mod parallel;
 pub mod pci;
 mod pool;
@@ -138,6 +140,8 @@ pub struct Machine {
     pub entered: u64,
     /// The code map's epoch and the number of hooks compiled code goes by.
     jit_for: (u64, usize),
+    /// The breakpoints compiled code leaves to the interpreter.
+    jit_stops: Vec<u64>,
     /// When recompiled code was last sampled for `stage`.
     stage_at: u64,
 }
@@ -298,6 +302,7 @@ impl Machine {
             jit: None,
             entered: 0,
             jit_for: (0, 0),
+            jit_stops: Vec::new(),
             stage_at: 0,
         };
         for core in 0..THREADS / 2 {
@@ -321,7 +326,13 @@ impl Machine {
 
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let end = self.icount.saturating_add(max);
-        let parallel = self.parallel && self.fast(breakpoints);
+        let parallel = self.parallel && self.fast() && breakpoints.is_empty();
+        if self.jit_stops != breakpoints {
+            self.jit_stops = breakpoints.to_vec();
+            if let Some(j) = &mut self.jit {
+                j.clear();
+            }
+        }
         while self.icount < end {
             let Some(t) = self.pick() else {
                 if !self.idle() {
@@ -344,8 +355,8 @@ impl Machine {
 
     /// Whether recompiled code may run: tools that look at every
     /// instruction need the interpreter.
-    fn fast(&self, breakpoints: &[u64]) -> bool {
-        self.recompile && self.trace_len == 0 && self.calls_len == 0 && breakpoints.is_empty() && self.soc.watch.is_none()
+    fn fast(&self) -> bool {
+        self.recompile && self.trace_len == 0 && self.calls_len == 0 && self.soc.watch.is_none()
     }
 
     /// Execute exactly one instruction on thread `t` (debuggers).
@@ -383,7 +394,7 @@ impl Machine {
         // A slice cut short by the caller's limit instead resumes with the
         // same thread and its reservation.
         let mut stop = None;
-        let recompile = self.fast(breakpoints);
+        let recompile = self.fast();
         if recompile {
             if start.abs_diff(self.stage_at) >= STAGE_EVERY {
                 self.stage_at = start;
@@ -539,9 +550,14 @@ impl Machine {
     fn request_code(&mut self, key: Key, pa: u64) {
         let page = soc::unalias(pa) & !0xFFF;
         let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
-        let hooks = &self.hooks;
+        let (hooks, stops) = (&self.hooks, &self.jit_stops);
         let jit = self.jit.as_mut().unwrap();
-        let Some(lines) = jit.request(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64)) else { return };
+        let start = key.ea & !0xFFF;
+        let interpret = |i: usize| {
+            let at = 4 * i as u64;
+            hooks.iter().any(|h| h.phys == page + at) || stops.contains(&(start + at))
+        };
+        let Some(lines) = jit.request(key, &words, interpret) else { return };
         if self.soc.code.add(key.at, lines) {
             // Stores to the page have to be seen from now on.
             for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
@@ -972,4 +988,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, parallel, in_parallel, entered, jit, jit_for, stage_at });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, parallel, in_parallel, entered, jit, jit_for, jit_stops, stage_at });
