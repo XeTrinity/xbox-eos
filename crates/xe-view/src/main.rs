@@ -68,7 +68,7 @@ const JOURNEY: [(Option<Stage>, &str, &str); 8] = [
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut cfg = xe_boot::BootConfig::default();
+    let mut cfg = xe_boot::BootConfig { code_cache: Some("user/cache".into()), ..Default::default() };
     let mut autorun = true;
     let mut mute = false;
     let mut snap: Option<(String, f32)> = None;
@@ -136,6 +136,10 @@ fn main() -> eframe::Result {
             }
             "--hdd" => {
                 cfg.hdd = Some(val(i).into());
+                i += 1;
+            }
+            "--cache" => {
+                cfg.code_cache = Some(val(i).into());
                 i += 1;
             }
             "--hdd-scratch" => cfg.hdd_scratch = true,

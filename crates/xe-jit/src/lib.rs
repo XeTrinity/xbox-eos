@@ -5,32 +5,41 @@
 //! registers, memory, order of device accesses and instruction count, so a
 //! run may switch between the two at any instruction.
 //!
-//! Host code is position-dependent only through absolute helper addresses
-//! and is never freed on its own: when the guest has rewritten code its
-//! blocks are forgotten, and when the arena is full it starts over.
+//! Host code depends on where things are only through [`Symbol`]s, so it can
+//! be kept in a file for the next run. In memory it is never freed on its
+//! own: when the guest has rewritten code its blocks are forgotten, and when
+//! the arena is full it starts over.
 //!
 //! Compiling happens on other threads. When its results arrive depends on
 //! the host, and changes nothing but speed.
 
+mod cache;
 mod region;
 mod translate;
 mod vmx;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
 
+use cache::{Cache, Hash};
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::ExternalName;
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{MachReloc, RelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
+use sha1::{Digest, Sha1};
 use xe_cpu::state::{CHAIN_SIZE, Chain};
 use xe_cpu::{Bus, Halt, Thread, msr};
 
 pub use region::PAGE;
 use region::Region;
-use translate::{BAIL, Helpers, Input};
+use translate::{BAIL, Input, SYMBOLS, Symbol};
 
 /// The machine state compiled code depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +173,7 @@ struct Done {
     id: u64,
     key: Key,
     code: Vec<u8>,
+    kept: bool,
     insns: u64,
     nanos: u64,
 }
@@ -191,12 +201,15 @@ pub struct Jit {
     last_id: u64,
     jobs: mpsc::Sender<Box<Job>>,
     done: Mutex<mpsc::Receiver<Done>>,
+    compilers: Vec<JoinHandle<()>>,
     pub stats: Stats,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     pub compiled: u64,
+    /// Of these, how many were there from an earlier run.
+    pub kept: u64,
     pub insns: u64,
     pub host_bytes: u64,
     pub dropped: u64,
@@ -210,8 +223,9 @@ unsafe impl Send for Jit {}
 unsafe impl Sync for Jit {}
 
 impl Jit {
-    /// With `threads` threads that compile.
-    pub fn new(threads: usize) -> Result<Self, String> {
+    /// With `threads` threads that compile. What they make is kept in the
+    /// folder `cache` for the next time.
+    pub fn new(threads: usize, cache: Option<&Path>) -> Result<Self, String> {
         let mut flags = settings::builder();
         for (k, v) in [
             // Optimizing takes longer to compile and the result is no faster.
@@ -225,7 +239,8 @@ impl Jit {
         }
         let isa = cranelift_native::builder()?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
         let mut arena = region_alloc::alloc(ARENA, region_alloc::Protection::READ_WRITE_EXECUTE).map_err(|e| e.to_string())?;
-        let mut c = Compiler::new(isa.clone());
+        let kept = Arc::new(Kept { dir: cache.map(Path::to_path_buf), cache: OnceLock::new() });
+        let mut c = Compiler::new(isa.clone(), kept.clone());
         translate::enter(&mut c.cctx.func, &mut c.fctx, isa.default_call_conv(), isa.frontend_config());
         let mut fixed = 0;
         // SAFETY: the arena is larger.
@@ -236,14 +251,15 @@ impl Jit {
             p
         };
         // SAFETY: this is a function of this type.
-        let enter = unsafe { std::mem::transmute::<*mut u8, Enter>(place(c.finish())) };
+        let enter = unsafe { std::mem::transmute::<*mut u8, Enter>(place(c.finish().code)) };
         translate::miss(&mut c.cctx.func, &mut c.fctx, isa.frontend_config());
-        let miss = place(c.finish()) as Code;
+        let miss = place(c.finish().code) as Code;
         let (jobs, queue) = mpsc::channel::<Box<Job>>();
         let queue = Arc::new(Mutex::new(queue));
         let (finished, done) = mpsc::channel();
+        let mut compilers = Vec::new();
         for _ in 0..threads {
-            let (queue, finished, mut c) = (queue.clone(), finished.clone(), Compiler::new(isa.clone()));
+            let (queue, finished, mut c) = (queue.clone(), finished.clone(), Compiler::new(isa.clone(), kept.clone()));
             let work = move || {
                 loop {
                     let next = queue.lock().unwrap().recv();
@@ -253,7 +269,7 @@ impl Jit {
                     }
                 }
             };
-            std::thread::Builder::new().name("recompiler".into()).spawn(work).map_err(|e| e.to_string())?;
+            compilers.push(std::thread::Builder::new().name("recompiler".into()).spawn(work).map_err(|e| e.to_string())?);
         }
         Ok(Jit {
             arena,
@@ -270,6 +286,7 @@ impl Jit {
             last_id: 0,
             jobs,
             done: Mutex::new(done),
+            compilers,
             stats: Stats::default(),
         })
     }
@@ -382,6 +399,7 @@ impl Jit {
             };
             self.used = at + d.code.len();
             self.stats.compiled += 1;
+            self.stats.kept += d.kept as u64;
             self.stats.insns += d.insns;
             self.stats.host_bytes += d.code.len() as u64;
             if let Some(h) = self.homes.get(&d.key.page()) {
@@ -414,6 +432,17 @@ impl Jit {
     }
 }
 
+impl Drop for Jit {
+    /// The next one can only use the cache when the compiler threads are gone.
+    fn drop(&mut self) {
+        self.jobs = mpsc::channel().0;
+        self.done = Mutex::new(mpsc::channel().1);
+        for c in self.compilers.drain(..) {
+            let _ = c.join();
+        }
+    }
+}
+
 fn hash(k: &Key) -> usize {
     ((k.ea >> 2) ^ (k.ea >> 16)) as usize
 }
@@ -441,56 +470,141 @@ impl Hasher for KeyHasher {
     }
 }
 
+/// The cache, opened by the first compiler thread to need it.
+struct Kept {
+    dir: Option<PathBuf>,
+    cache: OnceLock<Option<Mutex<Cache>>>,
+}
+
+impl Kept {
+    /// Without one things work as well, only slower.
+    fn cache(&self, isa: &OwnedTargetIsa) -> Option<&Mutex<Cache>> {
+        let open = |dir: &PathBuf| {
+            // Any change to the emulator may change what its code looks like.
+            let mut id = Sha1::new();
+            id.update(std::fs::read(std::env::current_exe().ok()?).ok()?);
+            id.update(isa.flags().to_string());
+            isa.isa_flags().iter().for_each(|f| id.update(f.to_string()));
+            Cache::open(dir, &id.finalize().into()).ok()?.map(Mutex::new)
+        };
+        self.cache.get_or_init(|| self.dir.as_ref().and_then(open)).as_ref()
+    }
+}
+
+/// Host code that does not yet know where the [`Symbol`]s are.
+struct Unlinked {
+    /// Offset of an address in the code, and which.
+    symbols: Vec<(u32, u32)>,
+    code: Vec<u8>,
+}
+
+impl Unlinked {
+    fn link(mut self, addrs: &[usize; SYMBOLS]) -> Vec<u8> {
+        for (at, s) in self.symbols {
+            self.code[at as usize..at as usize + 8].copy_from_slice(&addrs[s as usize].to_le_bytes());
+        }
+        self.code
+    }
+
+    fn save(&self) -> Vec<u8> {
+        let words = std::iter::once(self.symbols.len() as u32).chain(self.symbols.iter().flat_map(|&(at, s)| [at, s]));
+        words.flat_map(u32::to_le_bytes).chain(self.code.iter().copied()).collect()
+    }
+
+    fn load(data: &[u8]) -> Option<Self> {
+        let (n, rest) = data.split_first_chunk()?;
+        let (symbols, code) = rest.split_at_checked(8 * u32::from_le_bytes(*n) as usize)?;
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        let symbols = symbols.chunks_exact(8).map(|b| (word(&b[..4]), word(&b[4..]))).collect();
+        Some(Unlinked { symbols, code: code.to_vec() })
+    }
+}
+
 struct Compiler {
     isa: OwnedTargetIsa,
     fctx: FunctionBuilderContext,
     cctx: cranelift_codegen::Context,
+    kept: Arc<Kept>,
 }
 
 impl Compiler {
-    fn new(isa: OwnedTargetIsa) -> Self {
-        Compiler { isa, fctx: FunctionBuilderContext::new(), cctx: cranelift_codegen::Context::new() }
+    fn new(isa: OwnedTargetIsa, kept: Arc<Kept>) -> Self {
+        Compiler { isa, fctx: FunctionBuilderContext::new(), cctx: cranelift_codegen::Context::new(), kept }
     }
 
     fn compile(&mut self, job: &Job) -> Done {
         let start = std::time::Instant::now();
-        let helpers = Helpers {
-            read: slow_read as *const () as usize,
-            write: slow_write as *const () as usize,
-            reserve: reserve as *const () as usize,
-            store_reserved: store_reserved as *const () as usize,
-            interp: interpret as *const () as usize,
+        let mut addrs = [0; SYMBOLS];
+        addrs[Symbol::Read as usize] = slow_read as *const () as usize;
+        addrs[Symbol::Write as usize] = slow_write as *const () as usize;
+        addrs[Symbol::Reserve as usize] = reserve as *const () as usize;
+        addrs[Symbol::StoreReserved as usize] = store_reserved as *const () as usize;
+        addrs[Symbol::Interp as usize] = interpret as *const () as usize;
+        addrs[Symbol::Links as usize] = job.links;
+
+        let input = Input {
+            words: &job.words,
+            region: &job.region,
+            page: job.key.ea & !0xFFF,
+            mode: job.key.mode,
+            call_conv: self.isa.default_call_conv(),
+            frontend: self.isa.frontend_config(),
         };
-        translate::translate(
-            &mut self.cctx.func,
-            &mut self.fctx,
-            &Input {
-                words: &job.words,
-                region: &job.region,
-                page: job.key.ea & !0xFFF,
-                mode: job.key.mode,
-                helpers: &helpers,
-                links: job.links,
-                call_conv: self.isa.default_call_conv(),
-                frontend: self.isa.frontend_config(),
-            },
-        );
-        let code = self.finish();
-        let insns = job.region.blocks.iter().map(|b| b.len as u64).sum();
-        Done { id: job.id, key: job.key, code, insns, nanos: start.elapsed().as_nanos() as u64 }
+        let kept = self.kept.clone();
+        let cache = kept.cache(&self.isa);
+        let name = cache.map(|_| name(&input));
+        let old = cache.and_then(|c| Unlinked::load(&c.lock().unwrap().get(&name?)?));
+        let found = old.is_some();
+        let code = old.unwrap_or_else(|| {
+            translate::translate(&mut self.cctx.func, &mut self.fctx, &input);
+            let new = self.finish();
+            if let (Some(c), Some(name)) = (cache, name) {
+                // It is no worse than not having it if the disk is full.
+                let _ = c.lock().unwrap().put(name, &new.save());
+            }
+            new
+        });
+        Done {
+            id: job.id,
+            key: job.key,
+            code: code.link(&addrs),
+            kept: found,
+            insns: job.region.blocks.iter().map(|b| b.len as u64).sum(),
+            nanos: start.elapsed().as_nanos() as u64,
+        }
     }
 
     /// The host code of the function in `cctx`, which is empty afterwards.
-    fn finish(&mut self) -> Vec<u8> {
+    fn finish(&mut self) -> Unlinked {
         let code = match self.cctx.compile(&*self.isa, &mut ControlPlane::default()) {
             Ok(c) => c,
             Err(e) => panic!("{:?}\n{}", e.inner, e.func.display()),
         };
-        assert!(code.buffer.relocs().is_empty(), "compiled code must stand alone");
         let bytes = code.code_buffer().to_vec();
+        let relocs = code.buffer.relocs().to_vec();
+        let names = self.cctx.func.params.user_named_funcs();
+        let symbols = relocs.iter().map(|r| match r {
+            MachReloc { offset, kind: Reloc::Abs8, target: RelocTarget::ExternalName(ExternalName::User(n)), addend: 0 } => {
+                (*offset, names[*n].index)
+            }
+            _ => panic!("compiled code must stand alone: {r:?}"),
+        });
+        let symbols = symbols.collect();
         self.cctx.clear();
-        bytes
+        Unlinked { symbols, code: bytes }
     }
+}
+
+/// Everything a translation depends on.
+fn name(input: &Input) -> Hash {
+    let mut h = Sha1::new();
+    h.update(input.page.to_le_bytes());
+    h.update([input.mode.0]);
+    for b in &input.region.blocks {
+        h.update([b.start as u32, b.len as u32].map(u32::to_le_bytes).concat());
+        input.words[b.start..b.start + b.len].iter().for_each(|w| h.update(w.to_le_bytes()));
+    }
+    h.finalize().into()
 }
 
 /// `how`: size, and 0x100 for little-endian. Nonzero if the interpreter

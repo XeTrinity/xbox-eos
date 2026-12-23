@@ -38,6 +38,7 @@ pub mod xma;
 pub mod xsm3;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use xe_cpu::{Bus, Event, Fast, Halt, Thread, ctrl, irq, msr, spr, tscr};
 use xe_gpu::host::{Claims, Held};
@@ -132,6 +133,8 @@ pub struct Machine {
     /// Run code that is used a lot as host code. The results are the same
     /// either way.
     pub recompile: bool,
+    /// A folder to keep host code in for the next run.
+    pub code_cache: Option<PathBuf>,
     /// Run the threads at the same time on several host threads, where no
     /// tool has to see every instruction. Such a run does not repeat
     /// exactly, and may go on past the limit for up to a round.
@@ -303,6 +306,7 @@ impl Machine {
             round_slices: 0,
             skipped_ticks: 0,
             recompile: true,
+            code_cache: None,
             parallel: false,
             in_parallel: None,
             jit: None,
@@ -558,7 +562,7 @@ impl Machine {
 
     fn start_jit(&mut self) -> bool {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 12);
-        match Jit::new(threads) {
+        match Jit::new(threads, self.code_cache.as_deref()) {
             Ok(j) => self.jit = Some(j),
             Err(e) => {
                 self.hle_log.push((self.icount, format!("no recompiler: {e}")));
@@ -1024,4 +1028,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, parallel, in_parallel, entered, jit, jit_for, jit_stops, stage_at, ticks, until });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, code_cache, parallel, in_parallel, entered, jit, jit_for, jit_stops, stage_at, ticks, until });

@@ -28,6 +28,9 @@ pub struct BootConfig {
     pub hdd_scratch: bool,
     /// The disc in the drive: a file of 2048 byte blocks, only ever read.
     pub disc: Option<PathBuf>,
+    /// A folder where recompiled code is kept for the next run. It is made
+    /// from the console's own programs, so it is as private as they are.
+    pub code_cache: Option<PathBuf>,
     /// The clock at power-on in Unix milliseconds; the host's time if not set.
     /// The same time gives the same run.
     pub rtc: Option<u64>,
@@ -45,6 +48,7 @@ impl Default for BootConfig {
             hdd: None,
             hdd_scratch: false,
             disc: None,
+            code_cache: None,
             rtc: None,
         }
     }
@@ -153,6 +157,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     }
     let mut m = Machine::new(soc);
     m.trace_len = cfg.trace_len;
+    m.code_cache = cfg.code_cache.clone();
     let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
     let key = cb.key.ok_or("CB has no key")?;
     let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;

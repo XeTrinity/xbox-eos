@@ -25,7 +25,7 @@ USAGE:
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
                       [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
-                      [--rtc YYYY-MM-DD[THH:MM[:SS]]]
+                      [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
                       make a blank hard drive, by default 20 GB; the file
@@ -45,6 +45,7 @@ Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
 --parallel runs the CPU threads side by side on several host threads. That is
 faster when many are busy, but does not repeat exactly.
+--cache keeps recompiled code in a folder for the next run.
 --speed N tells how long every N instructions took.
 A --pad EVENT is plug, pull, eject, or a control to hold: NAME[=TO][/LENGTH].
 Names are a b x y up down left right start back guide lb rb ls rs, the triggers
@@ -327,6 +328,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         trace_len: o.num("trace", 0)? as usize,
         hdd: o.get("hdd").map(Into::into),
         disc: o.get("disc").map(Into::into),
+        code_cache: o.get("cache").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
         rtc: o.get("rtc").map(parse_time).transpose()?,
         ..Default::default()
@@ -465,8 +467,9 @@ fn boot(o: &Opts) -> Result<(), String> {
     if let Some(j) = &m.jit {
         let s = &j.stats;
         println!(
-            "recompiled {} blocks: {} instructions into {} KB in {:.0} ms, {} dropped; entered {} times",
+            "recompiled {} blocks ({} kept from earlier): {} instructions into {} KB in {:.0} ms, {} dropped; entered {} times",
             s.compiled,
+            s.kept,
             s.insns,
             s.host_bytes / 1024,
             s.nanos as f64 / 1e6,

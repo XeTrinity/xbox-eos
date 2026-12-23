@@ -4768,6 +4768,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-native",
  "region",
+ "sha1",
  "xe-cpu",
  "xe-state",
 ]
