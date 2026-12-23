@@ -188,6 +188,8 @@ pub struct Host {
     /// What was copied since [`Host::begin_beside`], and as what.
     beside: Option<(Vec<Range<usize>>, Vec<u8>)>,
     batch: Batch,
+    /// The drawing thread has been told to start on everything before `batch`.
+    submitted: bool,
     batches: Option<SyncSender<Batch>>,
     spare: Receiver<Batch>,
     thread: Option<JoinHandle<()>>,
@@ -235,6 +237,7 @@ impl Host {
             reports: Vec::new(),
             beside: None,
             batch: Batch::default(),
+            submitted: true,
             batches: Some(batches),
             spare,
             thread: Some(thread),
@@ -268,6 +271,7 @@ impl Host {
     fn send(&mut self) {
         let next = self.spare.try_recv().unwrap_or_default();
         let batch = std::mem::replace(&mut self.batch, next);
+        self.submitted = matches!(batch.work.last(), Some(Work::Submit));
         if let Err(TrySendError::Full(batch)) = self.batches.as_ref().unwrap().try_send(batch) {
             let _blocked = Stopwatch::new(&self.card.timings, |t| &t.blocked_nanos);
             self.batches.as_ref().unwrap().send(batch).expect("the drawing thread has stopped");
@@ -290,8 +294,13 @@ impl Host {
         answer.recv().expect("the drawing thread has stopped")
     }
 
-    /// Start working on what has been recorded.
+    /// Start working on what has been recorded. While the console waits for
+    /// something this comes every 0.1 ms, and there is only room for
+    /// [`WAITING`] batches.
     pub fn submit(&mut self) {
+        if self.submitted && self.batch.work.is_empty() {
+            return;
+        }
         self.batch.work.push(Work::Submit);
         self.send();
     }
