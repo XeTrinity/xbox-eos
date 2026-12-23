@@ -723,6 +723,15 @@ impl Bus for Soc {
         }
     }
 
+    /// Whether anything changed since a reservation in a parallel round,
+    /// which has a mark, is known only there.
+    fn store_reserved(&mut self, addr: u64, data: &[u8], _old: u64, mark: u64) -> Result<bool, BusFault> {
+        if mark != 0 {
+            return Ok(false);
+        }
+        self.write(addr, data).map(|()| true)
+    }
+
     fn attention(&self) -> bool {
         self.iic.dirty || !self.code.stale.is_empty() || self.gpu.renderer.claims()
     }

@@ -1168,6 +1168,7 @@ impl Thread {
                 } else {
                     self.msr = (self.msr & !0xFFFF_FFFF) | (v & 0xFFFF_FFFF);
                 }
+                return Ok(self.ea(next));
             }
             178 => {
                 // mtmsrd
@@ -1181,6 +1182,7 @@ impl Thread {
                     let hv = self.msr & msr::HV & v;
                     self.msr = (v & !msr::HV) | hv;
                 }
+                return Ok(self.ea(next));
             }
             339 => {
                 // mfspr
@@ -1316,7 +1318,7 @@ impl Thread {
             }
             // ---- cache and sync: no cache model yet, so these are no-ops
             // except dcbz which zeroes memory.
-            598 if i.0 >> 21 & 3 == 0 => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst), // sync
+            598 if i.0 >> 21 & 3 != 1 => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst), // sync
             54 | 86 | 246 | 278 | 598 | 854 => {} // dcbst dcbf dcbtst dcbt lwsync eieio
             982 => {
                 // icbi

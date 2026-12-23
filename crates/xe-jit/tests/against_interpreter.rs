@@ -1,6 +1,7 @@
 //! Random programs, run by the interpreter and by compiled code, must end
 //! in the same state.
 
+use xe_cpu::asm::mr;
 use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, TlbEntry, irq, msr, spr};
 use xe_jit::{Found, Jit, Key, Mode, PAGE};
 use xe_state::State;
@@ -168,7 +169,9 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
                 _ => form(31, field, any(g), any(g), 32 << 1),
             }
         }
-        13 => match g.below(8) {
+        13 => match g.below(9) {
+            // Moves of a register to itself, which are hints.
+            8 => g.pick(&[mr(1, 1), mr(31, 31)]) | rc,
             0 => {
                 let xo = g.pick(&[257, 449, 193, 225, 33, 289, 129, 417]);
                 form(19, any(g), any(g), any(g), xo << 1)
