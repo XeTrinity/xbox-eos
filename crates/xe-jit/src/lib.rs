@@ -17,6 +17,8 @@ mod translate;
 mod vmx;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 
 use cranelift_codegen::control::ControlPlane;
@@ -101,10 +103,7 @@ pub struct Ran {
 /// Runs of a piece of code before it is compiled.
 const HOT: u8 = 100;
 const HEAT: usize = 1 << 16;
-const FRONT: usize = 1 << 14;
 const ARENA: usize = 64 << 20;
-
-const NO_KEY: Key = Key { ea: u64::MAX, at: u32::MAX, mode: Mode(0) };
 
 pub enum Found {
     Code(Compiled),
@@ -141,6 +140,8 @@ struct Done {
     nanos: u64,
 }
 
+/// Finding and running code only takes a shared reference, so guest threads
+/// can do it on several host threads at once.
 pub struct Jit {
     arena: region_alloc::Allocation,
     used: usize,
@@ -148,16 +149,15 @@ pub struct Jit {
     enter_len: usize,
     /// Changes when code has been forgotten.
     epoch: u64,
-    blocks: HashMap<Key, Entry>,
+    blocks: HashMap<Key, Entry, BuildHasherDefault<KeyHasher>>,
     /// Keys of the blocks in each page of code.
     pages: HashMap<u32, Vec<Key>>,
-    front: Box<[(Key, Code)]>,
     /// How often code that is not compiled was wanted, by a hash of its key.
-    heat: Box<[u8]>,
+    heat: Box<[AtomicU8]>,
     pending: HashMap<Key, Pending>,
     last_id: u64,
     jobs: mpsc::Sender<Box<Job>>,
-    done: mpsc::Receiver<Done>,
+    done: Mutex<mpsc::Receiver<Done>>,
     pub stats: Stats,
 }
 
@@ -169,12 +169,12 @@ pub struct Stats {
     pub dropped: u64,
     /// Time spent on all compiler threads together.
     pub nanos: u64,
-    /// Times compiled code was entered from outside.
-    pub runs: u64,
 }
 
-// The arena and the function pointers into it belong to the Jit.
+// SAFETY: the arena and the function pointers into it belong to the Jit, and
+// the arena changes only through a unique reference.
 unsafe impl Send for Jit {}
+unsafe impl Sync for Jit {}
 
 impl Jit {
     /// With `threads` threads that compile.
@@ -223,14 +223,13 @@ impl Jit {
             enter,
             enter_len: code.len(),
             epoch: 0,
-            blocks: HashMap::new(),
+            blocks: HashMap::default(),
             pages: HashMap::new(),
-            front: vec![(NO_KEY, 0); FRONT].into(),
-            heat: vec![0; HEAT].into(),
+            heat: (0..HEAT).map(|_| AtomicU8::new(0)).collect(),
             pending: HashMap::new(),
             last_id: 0,
             jobs,
-            done,
+            done: Mutex::new(done),
             stats: Stats::default(),
         })
     }
@@ -241,8 +240,7 @@ impl Jit {
         self.epoch += 1;
         self.blocks.clear();
         self.pages.clear();
-        self.front.fill((NO_KEY, 0));
-        self.heat.fill(0);
+        self.heat.iter_mut().for_each(|h| *h.get_mut() = 0);
         self.pending.clear();
     }
 
@@ -253,38 +251,32 @@ impl Jit {
         self.pending.retain(|k, p| k.at >> 12 != page || p.lines & line == 0);
         let Some(keys) = self.pages.get_mut(&page) else { return };
         self.epoch += 1;
-        let (blocks, front, stats) = (&mut self.blocks, &mut self.front, &mut self.stats);
+        let (blocks, stats) = (&mut self.blocks, &mut self.stats);
         keys.retain(|k| {
             if blocks.get(k).is_none_or(|e| e.lines & line == 0) {
                 return true;
             }
             blocks.remove(k);
-            let f = &mut front[hash(k) & (FRONT - 1)];
-            if f.0 == *k {
-                f.0 = NO_KEY;
-            }
             stats.dropped += 1;
             false
         });
     }
 
+    /// The code for `key`, which is where `t` is.
     #[inline]
-    pub fn find(&mut self, key: Key) -> Found {
-        let h = hash(&key);
-        let f = &mut self.front[h & (FRONT - 1)];
-        if f.0 == key {
-            return Found::Code(Compiled(f.1));
+    pub fn find(&self, t: &Thread, key: Key) -> Found {
+        let c = &t.chain[(key.ea >> 2) as usize & (CHAIN_SIZE - 1)];
+        if t.chain_epoch == self.epoch && c.pc == key.ea && c.tag == t.chain_tag(key.mode.0) {
+            return Found::Code(Compiled(c.code));
         }
         if let Some(e) = self.blocks.get(&key) {
-            *f = (key, e.code);
             return Found::Code(Compiled(e.code));
         }
-        let heat = &mut self.heat[h & (HEAT - 1)];
-        *heat += 1;
-        let hot = *heat == HOT;
-        if hot {
-            *heat = 0;
-        }
+        // Counts that two host threads make at once may get lost.
+        let heat = &self.heat[hash(&key) & (HEAT - 1)];
+        let n = heat.load(Relaxed) + 1;
+        let hot = n >= HOT;
+        heat.store(if hot { 0 } else { n }, Relaxed);
         Found::None { hot }
     }
 
@@ -313,7 +305,8 @@ impl Jit {
     /// everything asked for.
     pub fn poll(&mut self, wait: bool) {
         while !self.pending.is_empty() {
-            let next = if wait { self.done.recv().ok() } else { self.done.try_recv().ok() };
+            let done = self.done.get_mut().unwrap();
+            let next = if wait { done.recv().ok() } else { done.try_recv().ok() };
             let Some(d) = next else { return };
             self.stats.nanos += d.nanos;
             // Its code may have changed since.
@@ -343,7 +336,7 @@ impl Jit {
 
     /// Run compiled code for at most `limit` instructions. The thread's
     /// `icount` includes them afterwards.
-    pub fn run(&mut self, code: Compiled, t: &mut Thread, bus: &mut dyn Bus, limit: u64) -> Ran {
+    pub fn run(&self, code: Compiled, t: &mut Thread, bus: &mut dyn Bus, limit: u64) -> Ran {
         let before = t.icount;
         let mode = Mode::of(t);
         if t.chain_epoch != self.epoch {
@@ -359,13 +352,35 @@ impl Jit {
         let n = unsafe { (self.enter)(code.0, thread, &mut ctx, limit) };
         let insns = n & !BAIL;
         t.icount = before + insns;
-        self.stats.runs += 1;
         Ran { insns, bail: n & BAIL != 0, halt: ctx.halt }
     }
 }
 
 fn hash(k: &Key) -> usize {
     ((k.ea >> 2) ^ (k.ea >> 16)) as usize
+}
+
+/// Keys are close together, and there are millions of lookups a second.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        let x = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = x ^ x >> 32;
+    }
 }
 
 struct Compiler {

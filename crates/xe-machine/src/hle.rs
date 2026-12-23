@@ -150,7 +150,13 @@ pub fn trust_own_disk(m: &mut Machine) {
 /// run loop then resolves the physical address).
 #[inline]
 pub(crate) fn maybe_at(m: &Machine, pc: u64) -> bool {
-    m.hooks.iter().any(|h| (h.phys ^ pc) & 0xFFFF == 0)
+    m.hooks.iter().any(|h| h.near(pc))
+}
+
+impl Hook {
+    pub(crate) fn near(&self, pc: u64) -> bool {
+        (self.phys ^ pc) & 0xFFFF == 0
+    }
 }
 
 /// Return 1 to the caller instead of running the hooked routine.

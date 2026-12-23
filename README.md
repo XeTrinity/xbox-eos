@@ -60,6 +60,11 @@ keyboard. `--renderer software` draws without the graphics card.
 `--save FILE.state` and `--load FILE.state` skip the boot. A state
 holds the console's memory, keys included, so treat it like the NAND dump.
 
+`--parallel` runs the console's six CPU threads side by side on several host
+threads. It helps when several are busy at once, as in the later part of the
+boot; the dashboard at rest gains nothing. Such a run does not repeat exactly,
+so look for bugs without it.
+
 ### Sound
 
 The viewer plays the console's sound: M mutes, `-` and `=` change the volume,

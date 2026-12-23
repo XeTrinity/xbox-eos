@@ -116,6 +116,8 @@ pub struct Thread {
     pub tb: u64,
     /// Load-reserve address (real address, 128-byte granule) if held.
     pub reservation: Option<u64>,
+    /// What was there then, and the mark [`crate::Bus::reserve`] gave.
+    pub reserved: (u64, u64),
     /// Instructions retired, for traces and timing.
     pub icount: u64,
     /// Pending interrupt lines, see [`irq`].
@@ -288,6 +290,7 @@ impl Thread {
             sprs: Box::new([0; 1024]),
             tb: 0,
             reservation: None,
+            reserved: (0, 0),
             icount: 0,
             irq: 0,
             tlb: Vec::new(),
@@ -446,4 +449,4 @@ state!(TlbEntry { ea, size, pa, slot });
 state!(Thread {
     gpr, fpr, vr, cr, lr, ctr, xer, fpscr, vscr, msr, pc, sprs, tb, reservation, icount, irq, tlb, tlb_way, slb, fetch_hrmor,
     erat_i, erat_d, running, yield_hint, insn,
-} skip { event, fast, chain, chain_gen, chain_epoch });
+} skip { event, reserved, fast, chain, chain_gen, chain_epoch });

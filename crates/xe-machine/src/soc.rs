@@ -271,8 +271,14 @@ impl Soc {
         self.gpu_irq();
     }
 
+    /// Have the command processor do what it put off (see `gpu.defer`).
+    pub fn gpu_catch_up(&mut self) {
+        self.gpu.catch_up(&mut self.ram);
+        self.gpu_irq();
+    }
+
     #[inline]
-    fn before_access(&mut self, at: usize, len: usize, write: bool) {
+    pub(crate) fn before_access(&mut self, at: usize, len: usize, write: bool) {
         let g = &mut self.gpu.renderer;
         if write { g.before_write(at, len, &mut self.ram) } else { g.before_read(at, len, &mut self.ram) }
     }
@@ -663,6 +669,17 @@ pub fn unalias(addr: u64) -> u64 {
     }
 }
 
+/// See [`Bus::code_addr`].
+pub fn code_addr(addr: u64) -> Option<u32> {
+    let addr = unalias(addr);
+    if addr < phys::RAM_SIZE {
+        Some(addr as u32)
+    } else {
+        let o = addr.checked_sub(phys::SRAM).filter(|&o| o < phys::SRAM_SIZE)?;
+        Some((phys::RAM_SIZE + o) as u32)
+    }
+}
+
 impl Bus for Soc {
     fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
         let at = self.code_addr(addr)? & !0xFFF;
@@ -679,13 +696,7 @@ impl Bus for Soc {
     }
 
     fn code_addr(&self, addr: u64) -> Option<u32> {
-        let addr = unalias(addr);
-        if addr < phys::RAM_SIZE {
-            Some(addr as u32)
-        } else {
-            let o = addr.checked_sub(phys::SRAM).filter(|&o| o < phys::SRAM_SIZE)?;
-            Some((phys::RAM_SIZE + o) as u32)
-        }
+        code_addr(addr)
     }
 
     fn code_changed(&mut self, addr: u64) {

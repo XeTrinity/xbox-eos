@@ -1434,6 +1434,11 @@ impl Tr<'_, '_> {
                 let v = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
                 self.store(ea, plain(4), v);
             }
+            // Only the heavy sync orders a load after a store, which the host
+            // does not do by itself either.
+            598 if i.0 >> 21 & 3 == 0 => {
+                self.b.ins().fence();
+            }
             54 | 86 | 246 | 278 | 598 | 854 => {}
             1014 => {
                 let ea = indexed(self);

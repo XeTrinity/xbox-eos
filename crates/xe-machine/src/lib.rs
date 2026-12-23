@@ -23,7 +23,9 @@ pub mod smc;
 pub mod hle;
 pub mod iic;
 pub mod pad;
+mod parallel;
 pub mod pci;
+mod pool;
 pub mod sata;
 pub mod sfcx;
 pub mod soc;
@@ -74,7 +76,7 @@ const GPU_POLL: u64 = 5_000;
 /// instructions.
 ///
 /// Threads run round-robin in slices on one host thread, so runs are
-/// deterministic. Time is shared: after each slice every thread's time
+/// deterministic, unless [`Machine::parallel`] is set. Time is shared: after each slice every thread's time
 /// base and decrementers advance by the slice's share of machine time (the
 /// running threads work side by side on the real chip).
 pub struct Machine {
@@ -126,7 +128,14 @@ pub struct Machine {
     /// Run code that is used a lot as host code. The results are the same
     /// either way.
     pub recompile: bool,
+    /// Run the threads at the same time on several host threads, where no
+    /// tool has to see every instruction. Such a run does not repeat
+    /// exactly, and may go on past the limit for up to a round.
+    pub parallel: bool,
+    in_parallel: Option<parallel::Parallel>,
     pub jit: Option<Jit>,
+    /// Times recompiled code was entered from outside.
+    pub entered: u64,
     /// The code map's epoch and the number of hooks compiled code goes by.
     jit_for: (u64, usize),
     /// When recompiled code was last sampled for `stage`.
@@ -284,7 +293,10 @@ impl Machine {
             round_slices: 0,
             skipped_ticks: 0,
             recompile: true,
+            parallel: false,
+            in_parallel: None,
             jit: None,
+            entered: 0,
             jit_for: (0, 0),
             stage_at: 0,
         };
@@ -309,6 +321,7 @@ impl Machine {
 
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let end = self.icount.saturating_add(max);
+        let parallel = self.parallel && self.fast(breakpoints);
         while self.icount < end {
             let Some(t) = self.pick() else {
                 if !self.idle() {
@@ -316,11 +329,23 @@ impl Machine {
                 }
                 continue;
             };
+            if parallel && self.can_run_parallel() {
+                if let Some(stop) = self.round(end - self.icount) {
+                    return stop;
+                }
+                continue;
+            }
             if let Some(stop) = self.run_slice(t, end - self.icount, breakpoints) {
                 return stop;
             }
         }
         Stop::Limit
+    }
+
+    /// Whether recompiled code may run: tools that look at every
+    /// instruction need the interpreter.
+    fn fast(&self, breakpoints: &[u64]) -> bool {
+        self.recompile && self.trace_len == 0 && self.calls_len == 0 && breakpoints.is_empty() && self.soc.watch.is_none()
     }
 
     /// Execute exactly one instruction on thread `t` (debuggers).
@@ -358,12 +383,7 @@ impl Machine {
         // A slice cut short by the caller's limit instead resumes with the
         // same thread and its reservation.
         let mut stop = None;
-        // Tools that look at every instruction need the interpreter.
-        let recompile = self.recompile
-            && self.trace_len == 0
-            && self.calls_len == 0
-            && breakpoints.is_empty()
-            && self.soc.watch.is_none();
+        let recompile = self.fast(breakpoints);
         if recompile {
             if start.abs_diff(self.stage_at) >= STAGE_EVERY {
                 self.stage_at = start;
@@ -481,17 +501,58 @@ impl Machine {
         if !self.stages.iter().any(|s| s.1 == Stage::Hypervisor) {
             self.note_stage(t);
         }
-        if self.jit.is_none() {
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
-            match Jit::new(threads) {
-                Ok(j) => self.jit = Some(j),
-                Err(e) => {
-                    self.hle_log.push((self.icount, format!("no recompiler: {e}")));
-                    self.recompile = false;
-                    return None;
+        if self.jit.is_none() && !self.start_jit() {
+            return None;
+        }
+        self.tend_jit();
+        let c = &mut self.cpus[t];
+        let pa = c.code_phys()?;
+        let key = Key { ea: c.pc, at: self.soc.code_addr(pa)?, mode: Mode::of(c) };
+        let jit = self.jit.as_ref().unwrap();
+        match jit.find(c, key) {
+            Found::Code(code) => {
+                self.entered += 1;
+                Some(jit.run(code, c, &mut self.soc, limit))
+            }
+            Found::None { hot } => {
+                if hot {
+                    self.request_code(key, pa);
                 }
+                None
             }
         }
+    }
+
+    fn start_jit(&mut self) -> bool {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
+        match Jit::new(threads) {
+            Ok(j) => self.jit = Some(j),
+            Err(e) => {
+                self.hle_log.push((self.icount, format!("no recompiler: {e}")));
+                self.recompile = false;
+            }
+        }
+        self.jit.is_some()
+    }
+
+    /// Have the code at `key` compiled, which is at `pa`.
+    fn request_code(&mut self, key: Key, pa: u64) {
+        let page = soc::unalias(pa) & !0xFFF;
+        let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
+        let hooks = &self.hooks;
+        let jit = self.jit.as_mut().unwrap();
+        let Some(lines) = jit.request(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64)) else { return };
+        if self.soc.code.add(key.at, lines) {
+            // Stores to the page have to be seen from now on.
+            for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
+                f.write = 0;
+            }
+        }
+    }
+
+    /// Take code and pointers to memory away from the recompiler that are
+    /// no longer good.
+    fn tend_jit(&mut self) {
         let jit = self.jit.as_mut().unwrap();
         let now = (self.soc.code.epoch, self.hooks.len());
         if self.jit_for != now {
@@ -513,28 +574,6 @@ impl Machine {
                 }
             }
         }
-        let c = &mut self.cpus[t];
-        let pa = c.code_phys()?;
-        let key = Key { ea: c.pc, at: self.soc.code_addr(pa)?, mode: Mode::of(c) };
-        let code = match jit.find(key) {
-            Found::Code(code) => code,
-            Found::None { hot } => {
-                if hot {
-                    let page = soc::unalias(pa) & !0xFFF;
-                    let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
-                    let hooks = &self.hooks;
-                    let lines = jit.request(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64))?;
-                    if self.soc.code.add(key.at, lines) {
-                        // Stores to the page have to be seen from now on.
-                        for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
-                            f.write = 0;
-                        }
-                    }
-                }
-                return None;
-            }
-        };
-        Some(jit.run(code, &mut self.cpus[t], &mut self.soc, limit))
     }
 
     /// Idle fast-forward: when every running thread spends a whole round
@@ -552,9 +591,13 @@ impl Machine {
         let all = self.spin_slices >= self.round_slices;
         self.round_slices = 0;
         self.spin_slices = 0;
-        if !all {
-            return;
+        if all {
+            self.skip_ahead();
         }
+    }
+
+    /// Nothing can change until time passes, so let it.
+    fn skip_ahead(&mut self) {
         let mut ticks = self.next_deadline();
         if !self.soc.clock_enabled() {
             ticks = ticks.min(SPIN_SKIP);
@@ -929,4 +972,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, jit, jit_for, stage_at });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, parallel, in_parallel, entered, jit, jit_for, stage_at });

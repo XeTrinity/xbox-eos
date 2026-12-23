@@ -1,0 +1,469 @@
+//! Running the CPU threads at the same time, each on a host thread.
+//!
+//! Time goes in rounds of at most [`ROUND`] instructions a thread. During a
+//! round the threads share memory directly and take turns at the devices.
+//! Whatever reaches into other threads waits for the end of the round, when
+//! none of them runs: thread starts, TLB invalidations, interrupts, changed
+//! code, graphics commands and the passing of time. A thread that did such a
+//! thing itself stops there, so that others never see it go on without its
+//! effect.
+//!
+//! What the host happens to do decides who gets to memory first, so unlike
+//! the scheduler in `Machine::run_slice` this does not repeat exactly.
+//!
+//! Memory needs no lock where nothing watches the page. That can only become
+//! true during a round, never false: both the recompiler and the graphics
+//! card lay claim to pages between rounds.
+//!
+//! Tradeoff: a stwcx. succeeds although others have changed the line with
+//! plain stores, if the value it replaces is back to what lwarx saw. Other
+//! stwcx. are noticed.
+
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use xe_cpu::{Bus, BusFault, Halt, Thread, irq};
+use xe_gpu::host::Pages;
+use xe_jit::{Found, Jit, Key, Mode};
+
+use crate::hle::Hook;
+use crate::pool::Pool;
+use crate::soc::{self, Soc, phys};
+use crate::{INSNS_PER_TICK, Machine, SPIN_SLICE, STAGE_EVERY, Stage, Stop, THREADS};
+
+/// Longer rounds cost less, but interrupts and graphics commands wait for
+/// them. This is about 10 microseconds of the console's time.
+const ROUND: u64 = 8192;
+/// How often a thread looks again at what it spins on before it leaves that
+/// for the next round.
+const SPINS: u32 = 64;
+const MARKS: usize = 1 << 12;
+
+/// What only running in parallel needs.
+pub(crate) struct Parallel {
+    pool: Pool,
+    /// Per cache line, by a hash: changes with every stwcx. to it. Odd while
+    /// one is going on. Never 0, the mark of reservations from elsewhere.
+    marks: Vec<AtomicU64>,
+    /// Threads that did nothing but spin when they last ran.
+    spinning: [bool; THREADS],
+}
+
+impl Parallel {
+    fn new() -> std::io::Result<Parallel> {
+        let hosts = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Ok(Parallel { pool: Pool::new(hosts.min(THREADS) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS] })
+    }
+}
+
+struct Round<'a> {
+    devices: Mutex<&'a mut Soc>,
+    ram: usize,
+    marks: &'a [AtomicU64],
+    /// What the graphics card has, by page.
+    card: Option<Arc<[AtomicU8]>>,
+    /// Lines that recompiled code came from, by page.
+    code: Arc<[AtomicU32]>,
+    jit: &'a Jit,
+    hooks: &'a [Hook],
+    /// Threads on host threads that have not started to spin.
+    busy: AtomicUsize,
+}
+
+/// A thread's way to memory and devices during a round.
+struct Port<'r, 'a> {
+    round: &'r Round<'a>,
+    id: usize,
+    /// The thread's interrupt line.
+    line: bool,
+    /// Recompiled code has been overwritten.
+    stale: bool,
+    attention: bool,
+}
+
+impl<'r, 'a> Port<'r, 'a> {
+    fn devices(&self) -> MutexGuard<'r, &'a mut Soc> {
+        self.round.devices.lock().unwrap()
+    }
+
+    fn ram(&self, addr: u64, len: usize) -> Option<usize> {
+        let at = soc::unalias(addr);
+        (at + len as u64 <= phys::RAM_SIZE).then_some(at as usize)
+    }
+
+    /// Whether `len` bytes at `at`, inside one page, concern nobody else.
+    #[inline]
+    fn open(&self, at: usize, len: usize, write: bool) -> bool {
+        let card = self.round.card.as_ref().is_none_or(|c| Pages::open(c[at >> 12].load(Acquire), write));
+        card && (!write || {
+            let lines = self.round.code[at >> 12].load(Relaxed);
+            lines == 0 || len <= 128 && (lines >> ((at & 0xFFF) >> 7) | lines >> ((at + len - 1 & 0xFFF) >> 7)) & 1 == 0
+        })
+    }
+
+    /// Tell the recompiler about a store to a page it has code from.
+    fn written(&mut self, at: usize, len: usize) {
+        let mut d = self.devices();
+        d.code.written(at as u32, len);
+        let stale = !d.code.stale.is_empty();
+        drop(d);
+        self.note(self.line, stale);
+    }
+
+    fn mark(&self, addr: u64) -> &'r AtomicU64 {
+        &self.round.marks[(addr >> 7) as usize & (MARKS - 1)]
+    }
+
+    fn note(&mut self, line: bool, stale: bool) {
+        self.attention |= line != self.line || stale;
+        self.line = line;
+        self.stale |= stale;
+    }
+}
+
+/// The largest piece at `at` that memory hands over in one go.
+fn piece(at: usize, left: usize) -> usize {
+    (1 << at.trailing_zeros().min(3)).min(1 << left.ilog2())
+}
+
+impl Bus for Port<'_, '_> {
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        let Some(at) = self.ram(addr, buf.len()) else {
+            let mut d = self.devices();
+            let r = d.read(addr, buf);
+            let (line, stale) = (d.iic.line(self.id), !d.code.stale.is_empty());
+            drop(d);
+            self.note(line, stale);
+            return r;
+        };
+        if !self.open(at, buf.len(), false) {
+            self.devices().before_access(at, buf.len(), false);
+        }
+        let mut n = 0;
+        while n < buf.len() {
+            let p = self.round.ram + at + n;
+            let size = piece(p, buf.len() - n);
+            // SAFETY: in RAM and aligned. Everyone who may write there now
+            // does so in pieces the host keeps whole.
+            unsafe {
+                match size {
+                    8 => buf[n..n + 8].copy_from_slice(&AtomicU64::from_ptr(p as _).load(Relaxed).to_ne_bytes()),
+                    4 => buf[n..n + 4].copy_from_slice(&AtomicU32::from_ptr(p as _).load(Relaxed).to_ne_bytes()),
+                    2 => buf[n..n + 2].copy_from_slice(&AtomicU16::from_ptr(p as _).load(Relaxed).to_ne_bytes()),
+                    _ => buf[n] = (p as *const u8).read_volatile(),
+                }
+            }
+            n += size;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault> {
+        let Some(at) = self.ram(addr, data.len()) else {
+            let mut d = self.devices();
+            let r = d.write(addr, data);
+            let (line, stale) = (d.iic.line(self.id), !d.code.stale.is_empty());
+            drop(d);
+            self.note(line, stale);
+            return r;
+        };
+        let watched = !self.open(at, data.len(), true);
+        if watched {
+            self.devices().before_access(at, data.len(), true);
+        }
+        let mut n = 0;
+        while n < data.len() {
+            let p = self.round.ram + at + n;
+            let size = piece(p, data.len() - n);
+            // SAFETY: as in `read`.
+            unsafe {
+                match size {
+                    8 => AtomicU64::from_ptr(p as _).store(u64::from_ne_bytes(data[n..n + 8].try_into().unwrap()), Relaxed),
+                    4 => AtomicU32::from_ptr(p as _).store(u32::from_ne_bytes(data[n..n + 4].try_into().unwrap()), Relaxed),
+                    2 => AtomicU16::from_ptr(p as _).store(u16::from_ne_bytes(data[n..n + 2].try_into().unwrap()), Relaxed),
+                    _ => (p as *mut u8).write_volatile(data[n]),
+                }
+            }
+            n += size;
+        }
+        if watched {
+            self.written(at, data.len());
+        }
+        Ok(())
+    }
+
+    fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
+        match self.ram(addr & !0xFFF, 0x1000) {
+            Some(at) if self.open(at, 0x1000, write) => Some((self.round.ram + at) as *mut u8),
+            _ => self.devices().ram_page(addr, write),
+        }
+    }
+
+    fn code_addr(&self, addr: u64) -> Option<u32> {
+        soc::code_addr(addr)
+    }
+
+    fn code_changed(&mut self, addr: u64) {
+        let mut d = self.devices();
+        d.code_changed(addr);
+        let stale = !d.code.stale.is_empty();
+        drop(d);
+        self.note(self.line, stale);
+    }
+
+    fn reserve(&mut self, addr: u64) -> u64 {
+        loop {
+            let m = self.mark(addr).load(Acquire);
+            if m & 1 == 0 {
+                return m;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn store_reserved(&mut self, addr: u64, data: &[u8], old: u64, seen: u64) -> Result<bool, BusFault> {
+        let Some(at) = self.ram(addr, data.len()) else { return self.write(addr, data).map(|()| true) };
+        let watched = !self.open(at, data.len(), true);
+        if watched {
+            self.devices().before_access(at, data.len(), true);
+        }
+        let mark = self.mark(addr);
+        if mark.compare_exchange(seen, seen | 1, SeqCst, Relaxed).is_err() {
+            return Ok(false);
+        }
+        let p = self.round.ram + at;
+        // SAFETY: in RAM, and the caller has checked the alignment.
+        let done = unsafe {
+            if let Ok(new) = data.try_into() {
+                AtomicU64::from_ptr(p as _).compare_exchange(old.to_be(), u64::from_ne_bytes(new), SeqCst, Relaxed).is_ok()
+            } else {
+                let new = u32::from_ne_bytes(data.try_into().unwrap());
+                AtomicU32::from_ptr(p as _).compare_exchange((old as u32).to_be(), new, SeqCst, Relaxed).is_ok()
+            }
+        };
+        mark.store(seen + 2 * done as u64, Release);
+        if done && watched {
+            self.written(at, data.len());
+        }
+        Ok(done)
+    }
+
+    fn attention(&self) -> bool {
+        self.attention
+    }
+}
+
+/// What one thread does in a round.
+struct Slice<'a> {
+    id: usize,
+    t: &'a mut Thread,
+    /// Steps so far.
+    n: u64,
+    retired: u64,
+    /// Times recompiled code was entered.
+    runs: u64,
+    /// It only waits for something.
+    spinning: bool,
+    halt: Option<Halt>,
+    /// The next instruction may be one the machine stands in for.
+    hooked: bool,
+    /// Code to compile, with its physical address.
+    wanted: Vec<(Key, u64)>,
+}
+
+impl Slice<'_> {
+    /// Run up to `limit` steps in all. `alone`: no other thread runs now.
+    fn run(&mut self, round: &Round, limit: u64, alone: bool) {
+        let line = self.t.irq & irq::EXTERNAL != 0;
+        let mut port = Port { round, id: self.id, line, stale: false, attention: false };
+        self.spinning = false;
+        self.go(&mut port, limit, alone);
+        self.set_line(port.line);
+        if !alone && !self.spinning {
+            round.busy.fetch_sub(1, Relaxed);
+        }
+    }
+
+    fn set_line(&mut self, on: bool) {
+        if on { self.t.irq |= irq::EXTERNAL } else { self.t.irq &= !irq::EXTERNAL }
+    }
+
+    fn go(&mut self, port: &mut Port, limit: u64, alone: bool) {
+        let round = port.round;
+        let mut inside = false;
+        let mut looked = 0;
+        let mut worked_from = self.n;
+        while self.n < limit && self.t.running && self.t.event.is_none() {
+            if std::mem::take(&mut port.attention) {
+                self.set_line(port.line);
+                if port.stale {
+                    return;
+                }
+            }
+            if std::mem::take(&mut self.t.yield_hint) {
+                let spun = self.n - worked_from < SPIN_SLICE;
+                worked_from = self.n;
+                looked = if spun { looked + 1 } else { 0 };
+                if !self.spinning && !alone {
+                    round.busy.fetch_sub(1, Relaxed);
+                }
+                self.spinning = true;
+                if alone || looked > SPINS || round.busy.load(Relaxed) == 0 {
+                    return;
+                }
+                (0..16).for_each(|_| std::hint::spin_loop());
+            }
+            let mut stuck = false;
+            if !inside && !self.t.interrupt_due() && let Some((key, pa)) = self.place() {
+                match round.jit.find(self.t, key) {
+                    Found::Code(code) => {
+                        let ran = round.jit.run(code, self.t, port, limit - self.n);
+                        self.n += ran.insns;
+                        self.retired += ran.insns;
+                        self.runs += 1;
+                        if ran.halt.is_some() {
+                            self.halt = ran.halt;
+                            return;
+                        }
+                        stuck = ran.bail || ran.insns == 0;
+                        if !stuck || self.n >= limit {
+                            continue;
+                        }
+                    }
+                    Found::None { hot: true } => self.wanted.push((key, pa)),
+                    Found::None { hot: false } => {}
+                }
+            }
+            let pc = self.t.pc;
+            if round.hooks.iter().any(|h| h.near(pc)) {
+                self.hooked = true;
+                return;
+            }
+            let before = self.t.icount;
+            if let Err(h) = self.t.step(port) {
+                self.halt = Some(h);
+                return;
+            }
+            self.n += 1;
+            self.retired += self.t.icount - before;
+            inside = !stuck && self.t.pc == pc.wrapping_add(4);
+        }
+    }
+
+    fn place(&mut self) -> Option<(Key, u64)> {
+        let pa = self.t.code_phys()?;
+        Some((Key { ea: self.t.pc, at: soc::code_addr(pa)?, mode: Mode::of(self.t) }, pa))
+    }
+}
+
+/// What is left of a [`Slice`] after the round.
+struct Outcome {
+    id: usize,
+    halt: Option<Halt>,
+    hooked: bool,
+    wanted: Vec<(Key, u64)>,
+}
+
+impl Machine {
+    /// Whether the threads can run in parallel now. The stand-ins in `hle`
+    /// are set up when the scheduler finds the kernel running.
+    pub(crate) fn can_run_parallel(&self) -> bool {
+        self.parallel && self.stages.iter().any(|s| s.1 == Stage::Hypervisor) && self.stages.iter().any(|s| s.1 == Stage::Kernel)
+    }
+
+    /// Run every running thread for up to `limit` instructions.
+    pub(crate) fn round(&mut self, limit: u64) -> Option<Stop> {
+        if self.jit.is_none() && !self.start_jit() || self.in_parallel.is_none() && !self.start_parallel() {
+            self.parallel = false;
+            return None;
+        }
+        if self.icount.abs_diff(self.stage_at) >= STAGE_EVERY {
+            self.stage_at = self.icount;
+            self.note_stage(self.cur);
+        }
+        self.tend_jit();
+        let limit = limit.min(ROUND);
+        self.soc.gpu.defer = true;
+        let state = self.in_parallel.as_mut().unwrap();
+        let ram = self.soc.ram.as_mut_ptr() as usize;
+        let round = Round {
+            card: self.soc.gpu.renderer.pages().map(Pages::shared),
+            code: self.soc.code.shared(),
+            devices: Mutex::new(&mut self.soc),
+            ram,
+            marks: &state.marks,
+            jit: self.jit.as_ref().unwrap(),
+            hooks: &self.hooks,
+            busy: AtomicUsize::new(0),
+        };
+        let mut slices = Vec::with_capacity(THREADS);
+        for (id, t) in self.cpus.iter_mut().enumerate().filter(|(_, t)| t.running) {
+            let mut s = Slice { id, t, n: 0, retired: 0, runs: 0, spinning: false, halt: None, hooked: false, wanted: Vec::new() };
+            // Most threads that spin will go on doing so, which is not worth
+            // a host thread.
+            if state.spinning[id] {
+                s.run(&round, SPIN_SLICE.min(limit), true);
+            }
+            slices.push(Mutex::new(s));
+        }
+        let ready = |s: &mut Slice| !s.spinning && s.halt.is_none() && !s.hooked && s.t.event.is_none() && s.t.running;
+        let work: Vec<_> = slices.iter_mut().filter_map(|s| ready(s.get_mut().unwrap()).then_some(&*s)).collect();
+        for part in work.chunks(state.pool.hosts()) {
+            round.busy.store(part.len(), Relaxed);
+            state.pool.run(part.len(), &|k| part[k].lock().unwrap().run(&round, limit, false));
+        }
+        drop(work);
+        drop(round);
+        let (mut longest, mut idle, mut runs) = (0, true, 0);
+        let mut outcomes = Vec::with_capacity(THREADS);
+        for s in slices {
+            let s = s.into_inner().unwrap();
+            state.spinning[s.id] = s.spinning;
+            idle &= s.spinning && s.n < SPIN_SLICE;
+            longest = longest.max(s.n);
+            self.icount += s.retired;
+            runs += s.runs;
+            outcomes.push(Outcome { id: s.id, halt: s.halt, hooked: s.hooked, wanted: s.wanted });
+        }
+        self.entered += runs;
+        self.soc.gpu.defer = false;
+        self.soc.gpu_catch_up();
+        let mut stop = None;
+        for o in outcomes {
+            self.cur = o.id;
+            if let Some(h) = o.halt {
+                stop = Some(Stop::Halt(h));
+                break;
+            }
+            self.after_step(o.id);
+            for (key, pa) in o.wanted {
+                self.request_code(key, pa);
+            }
+            if o.hooked {
+                stop = self.run_slice(o.id, 1, &[]);
+                if stop.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(j) = &mut self.jit {
+            j.poll(false);
+        }
+        self.time_acc += longest;
+        let ticks = self.time_acc / INSNS_PER_TICK;
+        self.time_acc %= INSNS_PER_TICK;
+        self.elapse(ticks);
+        if idle && stop.is_none() {
+            self.skip_ahead();
+        }
+        stop
+    }
+
+    fn start_parallel(&mut self) -> bool {
+        match Parallel::new() {
+            Ok(p) => self.in_parallel = Some(p),
+            Err(e) => self.hle_log.push((self.icount, format!("no threads to run in parallel: {e}"))),
+        }
+        self.in_parallel.is_some()
+    }
+}

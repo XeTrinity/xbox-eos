@@ -215,6 +215,10 @@ pub struct Gpu {
     pub draws: u64,
     pub last_draws: VecDeque<Draw>,
     pub renderer: Graphics,
+    /// Leave new commands until [`Gpu::catch_up`]: they may take pages of
+    /// memory away from CPU threads that are running.
+    pub defer: bool,
+    kicked: bool,
     link: Link,
     /// Leave draws and resolves out: much faster, and nothing on screen
     /// changes. For looking at what the CPUs do later on.
@@ -253,6 +257,8 @@ impl Default for Gpu {
             draws: 0,
             last_draws: VecDeque::new(),
             renderer: Graphics::default(),
+            defer: false,
+            kicked: false,
             link: Link::default(),
             blind: false,
             capture: None,
@@ -469,7 +475,10 @@ impl Gpu {
             }
             reg::CP_RB_WPTR | reg::CP_ME_CNTL => {
                 self.regs[r as usize] = v;
-                self.run(ram);
+                self.kicked = true;
+                if !self.defer {
+                    self.catch_up(ram);
+                }
             }
             reg::CP_RB_BASE | reg::CP_RB_CNTL => {
                 self.regs[r as usize] = v;
@@ -539,6 +548,13 @@ impl Gpu {
             0 | 3 => ((h >> 16) & 0x3FFF) + 2,
             1 => 3,
             _ => 1,
+        }
+    }
+
+    /// Carry out the commands the CPUs have announced, if any.
+    pub fn catch_up(&mut self, ram: &mut [u8]) {
+        if std::mem::take(&mut self.kicked) {
+            self.run(ram);
         }
     }
 
@@ -864,7 +880,7 @@ xe_state::state!(Frame { base, size, pos, ring });
 xe_state::state!(Gpu {
     regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
     cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
-} skip { last_draws, blind, capture, capture_images });
+} skip { last_draws, blind, capture, capture_images, defer, kicked });
 
 #[cfg(test)]
 mod tests {

@@ -170,6 +170,8 @@ pub struct Config {
     pub boot: BootConfig,
     /// The graphics card to draw with; none to draw in software.
     pub card: Option<Card>,
+    /// Run the CPU threads at the same time.
+    pub parallel: bool,
 }
 
 pub struct Worker {
@@ -213,6 +215,7 @@ struct Session {
 fn start(cfg: &Config) -> Result<Session, String> {
     let mut p = xe_boot::prepare(&cfg.boot)?;
     p.machine.soc.plug_pad(true);
+    p.machine.parallel = cfg.parallel;
     if let Some(c) = &cfg.card {
         p.machine.soc.gpu.renderer.use_card(c.clone());
     }

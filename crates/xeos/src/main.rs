@@ -16,7 +16,7 @@ USAGE:
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
                       [--steps N] [--break ADDR] [--trace N] [--lax]
-                      [--interpret]
+                      [--interpret] [--parallel]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--wav FILE.wav] [--draws FILE.txt [--draw-images DIR]]
@@ -39,6 +39,8 @@ Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch, --break and --interpret run every instruction in the
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
+--parallel runs the CPU threads side by side on several host threads. That is
+faster when many are busy, but does not repeat exactly.
 --renderer software (the default) is the reference; gpu draws on the graphics
 card. --compare plays the draws of the run back through both, and writes the
 last frame of each to DIR; --stray also names every draw after which EDRAM
@@ -66,7 +68,7 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--lax" | "--interpret" | "--hdd-scratch" | "--stray") {
+            if matches!(a.as_str(), "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--stray") {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -328,6 +330,7 @@ fn boot(o: &Opts) -> Result<(), String> {
     }
     m.calls_len = o.num("calls", 0)? as usize;
     m.recompile = o.get("interpret").is_none();
+    m.parallel = o.get("parallel").is_some();
     if o.get("draws").is_some() {
         m.soc.gpu.capture = Some(Vec::new());
         m.soc.gpu.capture_images = o.get("draw-images").is_some();
@@ -362,6 +365,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         println!("resumed {p} at instruction {}", m.icount);
     }
     let resumed_at = m.icount;
+    let clock = m.cpus[0].tb;
 
     let steps = o.num("steps", 10_000_000)?;
     let bps: Vec<u64> = o.get("break").map(parse_num).transpose()?.into_iter().collect();
@@ -426,9 +430,10 @@ fn boot(o: &Opts) -> Result<(), String> {
     let dt = t0.elapsed();
     let ran = m.icount - resumed_at;
     println!(
-        "ran {ran} instructions in {:.2?} ({:.1} MIPS)",
+        "ran {ran} instructions in {:.2?} ({:.1} MIPS), {:.2} s for the console",
         dt,
-        ran as f64 / dt.as_secs_f64().max(1e-9) / 1e6
+        ran as f64 / dt.as_secs_f64().max(1e-9) / 1e6,
+        m.cpus[0].tb.saturating_sub(clock) as f64 / 50e6
     );
     if let Some(j) = &m.jit {
         let s = &j.stats;
@@ -439,7 +444,7 @@ fn boot(o: &Opts) -> Result<(), String> {
             s.host_bytes / 1024,
             s.nanos as f64 / 1e6,
             s.dropped,
-            s.runs
+            m.entered
         );
     }
     match &stop {

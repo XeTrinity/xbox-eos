@@ -326,12 +326,13 @@ impl Host {
 
     /// Get everything resolves wrote to `ram`.
     pub fn settle(&mut self, ram: &mut [u8]) {
-        let ranges = self.core.pages.take_pending();
+        let ranges = self.core.pages.all_pending();
         if ranges.is_empty() {
             return;
         }
         let mem = self.core.mem.clone();
         self.core.read(&mem, &ranges, |r, b| ram[r.clone()].copy_from_slice(b));
+        self.core.pages.settled(&ranges);
     }
 
     /// Get the content of EDRAM.

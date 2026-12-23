@@ -3,7 +3,7 @@
 //! leaves the graphics card.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use wgpu::*;
 
@@ -30,7 +30,7 @@ pub struct Decoded {
 }
 
 struct Entry {
-    image: Rc<Decoded>,
+    image: Arc<Decoded>,
     /// The page clock when it was decoded and when that was last checked.
     made: u32,
     checked: u32,
@@ -93,7 +93,7 @@ impl Textures {
     }
 
     /// The host texture for a fetch constant, after [`Textures::upload`].
-    pub fn get(&mut self, f: &mut Frame, constant: &[u32]) -> Option<(Rc<Decoded>, Texture)> {
+    pub fn get(&mut self, f: &mut Frame, constant: &[u32]) -> Option<(Arc<Decoded>, Texture)> {
         let guest = Texture::new(constant)?;
         let key = identity(constant);
         let batch = f.batch;
@@ -109,7 +109,7 @@ impl Textures {
             }
             return Some((self.images[&key].image.clone(), guest));
         }
-        let image = Rc::new(self.create(f, &guest));
+        let image = Arc::new(self.create(f, &guest));
         self.decode(f, &image, false);
         self.bytes += image.bytes;
         self.images.insert(key, Entry { image: image.clone(), made: f.pages.clock, checked: f.pages.clock, used: batch });

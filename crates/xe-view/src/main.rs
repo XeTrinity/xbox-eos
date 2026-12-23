@@ -2,7 +2,7 @@
 //!
 //! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax]
 //!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
-//!                [--renderer gpu|software]
+//!                [--renderer gpu|software] [--parallel]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
 //!
 //! `--hdd` attaches a hard drive made by `xeos disk create`; with
@@ -66,6 +66,7 @@ fn main() -> eframe::Result {
     let mut nand_given = false;
     let mut resume = None;
     let mut software = false;
+    let mut parallel = false;
     let mut i = 0;
     while i < args.len() {
         let val = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
@@ -107,6 +108,7 @@ fn main() -> eframe::Result {
             "--paused" => autorun = false,
             "--mute" => mute = true,
             "--lax" => cfg.strict = false,
+            "--parallel" => parallel = true,
             "--renderer" => {
                 software = match val(i).as_str() {
                     "gpu" => false,
@@ -119,7 +121,7 @@ fn main() -> eframe::Result {
                 i += 1;
             }
             other => {
-                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--load FILE.state]");
+                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--parallel] [--load FILE.state]");
                 std::process::exit(2);
             }
         }
@@ -163,7 +165,7 @@ fn main() -> eframe::Result {
                     None
                 }
             });
-            let cfg = worker::Config { boot: cfg, card };
+            let cfg = worker::Config { boot: cfg, card, parallel };
             let sound = sound::Sound::new(mute);
             let worker = worker::spawn(cfg, resume, autorun, sound.queue.clone(), move || ctx.request_repaint());
             Ok(Box::new(Viewer { worker, sound, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))

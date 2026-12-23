@@ -42,6 +42,16 @@ pub trait Bus {
     /// The CPU may be about to fetch new code from the cache line at
     /// `addr` (icbi).
     fn code_changed(&mut self, _addr: u64) {}
+    /// Start watching the cache line at `addr` for [`Bus::store_reserved`].
+    /// Buses that only one thread uses at a time need not do anything.
+    fn reserve(&mut self, _addr: u64) -> u64 {
+        0
+    }
+    /// The store of a stwcx. or stdcx. False if another thread has changed
+    /// the line since `mark` came from `reserve`, when `old` was there.
+    fn store_reserved(&mut self, addr: u64, data: &[u8], _old: u64, _mark: u64) -> Result<bool, BusFault> {
+        self.write(addr, data).map(|()| true)
+    }
     /// Something happened that the machine must look at before the thread
     /// goes on.
     fn attention(&self) -> bool {

@@ -1250,15 +1250,21 @@ impl Thread {
                 // lwarx / ldarx
                 let size = if x == 20 { 4 } else { 8 };
                 let pa = self.translate(self.ea(ea_x), Access::Read)?;
-                self.gpr[rt] = self.load(bus, ea_x, size, false)?;
+                let mark = bus.reserve(pa);
+                let v = self.load(bus, ea_x, size, false)?;
+                self.gpr[rt] = v;
                 self.reservation = Some(pa & !127);
+                self.reserved = (v, mark);
             }
             150 | 214 => {
                 // stwcx. / stdcx.
                 let size = if x == 150 { 4 } else { 8 };
                 let pa = self.translate(self.ea(ea_x), Access::Write)?;
-                let ok = self.reservation == Some(pa & !127);
-                if ok {
+                let mut ok = self.reservation == Some(pa & !127);
+                if ok && pa & (size as u64 - 1) == 0 {
+                    let (old, mark) = self.reserved;
+                    ok = bus.store_reserved(pa, &self.gpr[rt].to_be_bytes()[8 - size..], old, mark).map_err(|f| self.bus_err(f))?;
+                } else if ok {
                     self.store(bus, ea_x, size, self.gpr[rt])?;
                 }
                 self.reservation = None;
@@ -1290,7 +1296,8 @@ impl Thread {
             }
             // ---- cache and sync: no cache model yet, so these are no-ops
             // except dcbz which zeroes memory.
-            54 | 86 | 246 | 278 | 598 | 854 => {} // dcbst dcbf dcbtst dcbt sync eieio
+            598 if i.0 >> 21 & 3 == 0 => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst), // sync
+            54 | 86 | 246 | 278 | 598 | 854 => {} // dcbst dcbf dcbtst dcbt lwsync eieio
             982 => {
                 // icbi
                 if let Ok(pa) = self.translate(self.ea(ea_x), Access::Read) {

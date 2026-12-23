@@ -273,7 +273,7 @@ fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut FlatRam, max: u64, budg
         if let Some(at) = t.code_phys().and_then(|pa| ram.code_addr(pa)) {
             let key = Key { ea: t.pc, at, mode: Mode::of(t) };
             let code = loop {
-                if let Found::Code(c) = jit.find(key) {
+                if let Found::Code(c) = jit.find(t, key) {
                     break Some(c);
                 }
                 let page = at as usize & !0xFFF;

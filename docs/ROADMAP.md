@@ -13,7 +13,8 @@
 ## Next steps
 
 1. Game discs, which need a dump that includes the security sector.
-2. Run the six hardware threads on several host threads. One host core runs
-   roughly 300 million instructions a second, too few for a game that keeps
-   all six busy. This gives up runs that repeat exactly, so the current
-   scheduler has to stay as an option.
+2. Try a game with `--parallel`, and make that the viewer's default if it
+   holds up. Only the boot, the dashboard and small test programs have run
+   with it so far (`xe-machine/src/parallel.rs`).
+3. Give the graphics processor a host thread of its own. All CPU threads now
+   stand still while it takes in commands.

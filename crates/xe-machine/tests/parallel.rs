@@ -1,0 +1,189 @@
+//! Threads that work on the same memory at the same time.
+
+use xe_cpu::Bus;
+use xe_cpu::asm::*;
+use xe_machine::{Machine, Soc, Stage, Stop, THREADS};
+
+const CODE: u64 = 0x1000;
+const LOCK: u64 = 0x8000;
+const COUNT: u64 = 0x9000;
+const EACH: i16 = 20_000;
+
+const LWSYNC: u32 = 0x7C20_04AC;
+const PAUSE: u32 = 0x7FFF_FB78;
+
+/// `threads` threads at `prog` with r3 = LOCK, r4 = COUNT and r5 their
+/// number, run until r31 of each is 1.
+fn run(threads: usize, prog: &[u32]) -> Machine {
+    let mut soc = Soc::new(vec![], [0; 12]);
+    for (i, w) in prog.iter().enumerate() {
+        soc.write(CODE + 4 * i as u64, &w.to_be_bytes()).unwrap();
+    }
+    let mut m = Machine::new(soc);
+    m.trace_len = 0;
+    m.parallel = true;
+    m.stages = vec![(0, Stage::Hypervisor), (0, Stage::Kernel)];
+    for (n, c) in m.cpus.iter_mut().enumerate().take(threads) {
+        c.running = true;
+        c.pc = CODE;
+        (c.gpr[3], c.gpr[4], c.gpr[5]) = (LOCK, COUNT, n as u64);
+    }
+    while m.cpus[..threads].iter().any(|c| c.gpr[31] != 1) {
+        assert!(m.icount < 2_000_000_000, "stuck: {:x?}", m.cpus.iter().map(|c| c.pc).collect::<Vec<_>>());
+        assert!(matches!(m.run(1_000_000, &[]), Stop::Limit));
+    }
+    m
+}
+
+
+#[test]
+fn no_reserved_store_gets_lost() {
+    let prog = [
+        li(6, EACH),
+        mtctr(6),
+        lwarx(7, 0, 4),
+        addi(7, 7, 1),
+        stwcx_(7, 0, 4),
+        bne(0, -12),
+        bdnz(-16),
+        li(31, 1),
+        b(0),
+    ];
+    let m = run(THREADS, &prog);
+    assert_eq!(m.soc.peek_u32(COUNT), Some(THREADS as u32 * EACH as u32));
+}
+
+#[test]
+fn a_spinlock_keeps_others_out() {
+    let prog = [
+        li(6, EACH),
+        mtctr(6),
+        li(8, 1),
+        // Take the lock.
+        lwarx(7, 0, 3),
+        cmpwi(0, 7, 0),
+        beq(0, 12),
+        PAUSE,
+        b(-16),
+        stwcx_(8, 0, 3),
+        bne(0, -24),
+        isync(),
+        // Two counters that must agree.
+        lwz(7, 4, 0),
+        addi(7, 7, 1),
+        stw(7, 4, 0),
+        lwz(7, 4, 0x80),
+        addi(7, 7, 1),
+        stw(7, 4, 0x80),
+        LWSYNC,
+        li(7, 0),
+        stw(7, 3, 0),
+        bdnz(-68),
+        li(31, 1),
+        b(0),
+    ];
+    let m = run(THREADS, &prog);
+    let want = Some(THREADS as u32 * EACH as u32);
+    assert_eq!((m.soc.peek_u32(COUNT), m.soc.peek_u32(COUNT + 0x80)), (want, want));
+}
+
+#[test]
+fn sync_orders_a_load_after_a_store() {
+    // Each of two threads stores to its own word and reads the other's. At
+    // least one must see the other's store. They meet before every turn.
+    let meet = |at: i16| {
+        [
+            // My turn number to LOCK + at + 0x100 * me, then wait for the
+            // other's.
+            addi(9, 10, at),
+            stwx(12, 9, 3),
+            sync(),
+            addi(9, 11, at),
+            lwzx(7, 9, 3),
+            cmpw(0, 7, 12),
+            blt(0, -8),
+        ]
+    };
+    let mut prog = vec![
+        li(6, EACH),
+        mtctr(6),
+        li(12, 0),
+        slwi(10, 5, 8),
+        xori(11, 10, 0x100),
+        // Loop.
+        addi(12, 12, 1),
+        li(7, 0),
+        stwx(7, 10, 4),
+    ];
+    let top = prog.len() as i32 - 3;
+    prog.extend(meet(0));
+    prog.extend([li(8, 1), stwx(8, 10, 4), sync(), lwzx(13, 11, 4)]);
+    // Leave what was seen for the other, meet, and count turns where
+    // neither saw anything.
+    prog.extend([addi(9, 10, 0x40), stwx(13, 9, 4)]);
+    prog.extend(meet(0x40));
+    prog.extend([addi(9, 11, 0x40), lwzx(7, 9, 4), add(7, 7, 13), cmpwi(0, 7, 0), bne(0, 8), addi(14, 14, 1)]);
+    prog.extend(meet(0x80));
+    prog.push(bdnz((top - prog.len() as i32) as i16 * 4));
+    prog.extend([li(31, 1), b(0)]);
+    let m = run(2, &prog);
+    assert_eq!((m.cpus[0].gpr[14], m.cpus[1].gpr[14]), (0, 0));
+}
+
+#[test]
+fn others_call_new_code_once_it_is_announced() {
+    const FUNCTION: i16 = 0x3000;
+    // Thread 0 patches `li r7, n` into the function, flushes it and
+    // announces n; the others wait for n, call and compare. Each reports
+    // back before the next one.
+    let turns = 800;
+    let icbi = |ra, rb| x(31, 0, ra, rb, 982, false);
+    let dcbst = |ra, rb| x(31, 0, ra, rb, 54, false);
+    let mut prog = vec![
+        li(20, FUNCTION),
+        mtctr(20),
+        li(12, 0),
+        addis(13, 0, 0x38E0u16 as i16),
+        slwi(10, 5, 7),
+        cmpwi(1, 5, 0),
+        // Loop.
+        addi(12, 12, 1),
+        cmpwi(0, 12, turns),
+    ];
+    let top = prog.len() as i32 - 2;
+    let end = prog.len();
+    prog.push(0);
+    let other = prog.len();
+    prog.push(0);
+    // Thread 0.
+    prog.extend([or(8, 13, 12), stw(8, 20, 0), dcbst(0, 20), sync(), icbi(0, 20), sync(), isync(), stw(12, 3, 0)]);
+    for n in 1..THREADS as i16 {
+        prog.extend([lwz(7, 4, 0x80 * n), cmpw(0, 7, 12), blt(0, -8)]);
+    }
+    prog.push(b((top - prog.len() as i32) * 4));
+    prog[other] = bne(1, 4 * (prog.len() - other) as i16);
+    // The others.
+    prog.extend([
+        lwz(7, 3, 0),
+        cmpw(0, 7, 12),
+        blt(0, -8),
+        isync(),
+        // Often enough for it to be compiled again before the next patch.
+        li(15, 200),
+        bcctr(20, 0, true),
+        cmpw(0, 7, 12),
+        beq(0, 8),
+        addi(14, 14, 1),
+        addic_(15, 15, -1),
+        bne(0, -20),
+        stwx(12, 10, 4),
+    ]);
+    prog.push(b((top - prog.len() as i32) * 4));
+    prog[end] = bgt(0, 4 * (prog.len() - end) as i16);
+    prog.extend([li(31, 1), b(0)]);
+    prog.resize((FUNCTION as usize - CODE as usize) / 4, 0);
+    prog.extend([li(7, 0), blr()]);
+    let m = run(THREADS, &prog);
+    assert!(m.cpus.iter().all(|c| c.gpr[14] == 0), "called old code");
+    assert!(m.jit.unwrap().stats.dropped > 50, "the function was hardly ever compiled");
+}
