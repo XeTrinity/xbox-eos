@@ -58,6 +58,7 @@ pub const CLOCK_PERIOD: u64 = 50_000;
 pub const INSNS_PER_TICK: u64 = 16;
 /// A slice this short that ends in a spin-wait hint counts as idle.
 const SPIN_SLICE: u64 = 64;
+const STAGE_EVERY: u64 = 1 << 16;
 /// Most ticks to skip when every thread spins and the clock is off.
 const SPIN_SKIP: u64 = 10_000;
 /// The PCI bridge interrupt the clock uses.
@@ -125,6 +126,8 @@ pub struct Machine {
     pub jit: Option<Jit>,
     /// The code map's epoch and the number of hooks compiled code goes by.
     jit_for: (u64, usize),
+    /// When recompiled code was last sampled for `stage`.
+    stage_at: u64,
 }
 
 /// One recorded call.
@@ -280,6 +283,7 @@ impl Machine {
             recompile: true,
             jit: None,
             jit_for: (0, 0),
+            stage_at: 0,
         };
         for core in 0..THREADS / 2 {
             m.update_ctrl(core);
@@ -358,7 +362,13 @@ impl Machine {
             && breakpoints.is_empty()
             && self.soc.watch.is_none();
         if recompile {
-            self.note_stage(t);
+            if start.abs_diff(self.stage_at) >= STAGE_EVERY {
+                self.stage_at = start;
+                self.note_stage(t);
+            }
+            if let Some(j) = &mut self.jit {
+                j.poll(false);
+            }
         }
         // Compiled code starts where straight-line code does.
         let mut inside = false;
@@ -398,7 +408,7 @@ impl Machine {
             if !self.hooks.is_empty() && hle::maybe_at(self, pc) && hle::fire(self, t, pc) {
                 continue;
             }
-            if self.icount & 0xFF == 0 || self.stages.is_empty() {
+            if (!recompile && self.icount & 0xFF == 0) || self.stages.is_empty() {
                 self.note_stage(t);
             }
             let before = self.cpus[t].icount;
@@ -469,7 +479,8 @@ impl Machine {
             self.note_stage(t);
         }
         if self.jit.is_none() {
-            match Jit::new() {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
+            match Jit::new(threads) {
                 Ok(j) => self.jit = Some(j),
                 Err(e) => {
                     self.hle_log.push((self.icount, format!("no recompiler: {e}")));
@@ -494,22 +505,20 @@ impl Machine {
         let key = Key { ea: c.pc, at: self.soc.code_addr(pa)?, mode: Mode::of(c) };
         let code = match jit.find(key) {
             Found::Code(code) => code,
-            Found::None { hot: false } => return None,
-            Found::None { hot: true } => {
-                let page = soc::unalias(pa) & !0xFFF;
-                let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
-                let hooks = &self.hooks;
-                let lines = jit.compile(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64))?;
-                if self.soc.code.add(key.at, lines) {
-                    // Stores to the page have to be seen from now on.
-                    for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
-                        f.write = 0;
+            Found::None { hot } => {
+                if hot {
+                    let page = soc::unalias(pa) & !0xFFF;
+                    let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
+                    let hooks = &self.hooks;
+                    let lines = jit.request(key, &words, |i| hooks.iter().any(|h| h.phys == page + 4 * i as u64))?;
+                    if self.soc.code.add(key.at, lines) {
+                        // Stores to the page have to be seen from now on.
+                        for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
+                            f.write = 0;
+                        }
                     }
                 }
-                match jit.find(key) {
-                    Found::Code(code) => code,
-                    Found::None { .. } => return None,
-                }
+                return None;
             }
         };
         Some(jit.run(code, &mut self.cpus[t], &mut self.soc, limit))
@@ -905,4 +914,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, jit, jit_for });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, jit, jit_for, stage_at });

@@ -276,9 +276,10 @@ fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut FlatRam, max: u64, budg
                 let page = at as usize & !0xFFF;
                 let words: [u32; PAGE] =
                     std::array::from_fn(|i| u32::from_be_bytes(ram.mem[page + 4 * i..page + 4 * i + 4].try_into().unwrap()));
-                if jit.compile(key, &words, |_| false).is_none() {
+                if jit.request(key, &words, |_| false).is_none() {
                     break None;
                 }
+                jit.poll(true);
             };
             if let Some(c) = code {
                 let ran = jit.run(c, t, ram, limit);
@@ -357,7 +358,7 @@ fn random_programs() {
     std::thread::scope(|s| {
         for part in 0..8 {
             s.spawn(move || {
-                let mut jit = Jit::new().unwrap();
+                let mut jit = Jit::new(1).unwrap();
                 for seed in (part..programs).step_by(8) {
                     check(seed, &mut jit);
                 }

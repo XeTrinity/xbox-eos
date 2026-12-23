@@ -290,7 +290,14 @@ impl Thread {
         }
         let pa = self.translate_slow(ea, access)?;
         let ent = crate::state::Erat { tag, pa: pa & !0xFFF };
-        if fetch { self.erat_i[idx] = ent } else { self.erat_d[idx] = ent }
+        if fetch {
+            self.erat_i[idx] = ent;
+            if e.tag != 0 {
+                self.chain_flush();
+            }
+        } else {
+            self.erat_d[idx] = ent
+        }
         Ok(pa)
     }
 
