@@ -101,6 +101,11 @@ impl Scene {
     /// Draw vertices of x, y, u, v.
     fn draw(&mut self, prim: u32, verts: &[[f32; 4]]) {
         self.vertices(verts);
+        self.draw_again(prim, verts.len() as u32);
+    }
+
+    /// Draw what is in memory.
+    fn draw_again(&mut self, prim: u32, count: u32) {
         // Position goes out as x, y, 0, 1 and texture coordinates as u, v, 0, 1.
         // The third float can take the place of the 0.
         let position = if self.z {
@@ -118,7 +123,7 @@ impl Scene {
         .concat();
         self.regs[0x2208] = if self.regs[0x2208] == 6 { 6 } else { 4 };
         let code = [vs, self.ps.clone()];
-        self.r.draw(&self.regs, &code, prim, Indices::Auto(verts.len() as u32), &mut self.ram);
+        self.r.draw(&self.regs, &code, prim, Indices::Auto(count), &mut self.ram);
     }
 
     /// Resolve the target and read it back as dwords.
@@ -128,6 +133,14 @@ impl Scene {
 
     /// The same with a copy command and a texture format of 32 bits.
     fn copy(&mut self, w: u32, h: u32, control: u32, format: u32) -> Vec<u32> {
+        self.store(w, h, control, format);
+        self.r.before_read(DEST as usize, (w * h * 4) as usize, &mut self.ram);
+        let at = |x, y| (DEST + tiled_2d(x, y, w, 2)) as usize;
+        (0..w * h).map(|n| u32::from_le_bytes(self.ram[at(n % w, n / w)..][..4].try_into().unwrap())).collect()
+    }
+
+    /// Resolve without looking at the result.
+    fn store(&mut self, w: u32, h: u32, control: u32, format: u32) {
         let set = [(0x2208, 6), (0x2318, control), (0x2319, DEST), (0x231A, h << 16 | w), (0x231B, format << 7)];
         for (r, v) in set {
             self.regs[r] = v;
@@ -135,9 +148,6 @@ impl Scene {
         let (r, b) = (w as f32 - 0.5, h as f32 - 0.5);
         self.draw(8, &[[-0.5, -0.5, 0.0, 0.0], [r, -0.5, 0.0, 0.0], [r, b, 0.0, 0.0]]);
         self.regs[0x2208] = 4;
-        self.r.before_read(DEST as usize, (w * h * 4) as usize, &mut self.ram);
-        let at = |x, y| (DEST + tiled_2d(x, y, w, 2)) as usize;
-        (0..w * h).map(|n| u32::from_le_bytes(self.ram[at(n % w, n / w)..][..4].try_into().unwrap())).collect()
     }
 
     /// A tiled 8888 texture of noise in slot 0; returns its texels.
@@ -305,6 +315,38 @@ fn samples_that_pass_the_depth_test_are_counted() {
             s.r.exact = false;
             s.draw(6, &quad(2.0, 1.0));
             assert_eq!(passed(&mut s).wrapping_sub(all), 5 * samples);
+        }
+    });
+}
+
+#[test]
+fn counts_arrive_on_their_own() {
+    both(|new| {
+        const AT: usize = 0x8_0040;
+        let mut s = new(64, 32);
+        s.regs[0x2002] = 100;
+        s.regs[0x2200] = 2 | 7 << 4;
+        s.regs[0x2104] = 0;
+        // The vertices are in the page the counts go to.
+        s.verts = 0x8_0800;
+        s.regs[0x4800] = s.verts | 3;
+        s.vertices(&quad(16.0, 8.0));
+        s.ram[AT..AT + 128].fill(0xEE);
+        for n in 0..3 {
+            s.r.report_passed(AT + 32 * n, &mut s.ram);
+            s.draw_again(6, 4);
+        }
+        s.verts = VERTS;
+        s.regs[0x4800] = s.verts | 3;
+        s.store(64, 32, 1 << 20 | 6 << 4, 6);
+        s.r.before_read(AT, 4, &mut s.ram);
+        let words: Vec<u32> = s.ram[AT..AT + 128].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let report = |passed| [0, 0, 0, 0, passed, 0, 0, 0];
+        let first = words[4];
+        let want = [report(first), report(first + 128), report(first + 256), [0xEEEE_EEEE; 8]].concat();
+        assert_eq!(words, want, "software {}", s.software);
+        if let Some(p) = s.r.pages() {
+            assert!(p.pending(DEST as usize, 4), "the picture came along");
         }
     });
 }

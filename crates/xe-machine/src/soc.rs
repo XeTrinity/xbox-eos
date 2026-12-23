@@ -300,7 +300,7 @@ impl Soc {
     pub fn claim(&self, host: u64) -> u8 {
         let at = host.wrapping_sub(self.ram.as_ptr() as u64) as usize;
         match self.gpu.renderer.pages() {
-            Some(p) if at < self.ram.len() => p.pending(at, 1) as u8 + p.watched(at, 1) as u8,
+            Some(p) if at < self.ram.len() => (p.pending(at, 1) || p.reported(at, 1)) as u8 + p.watched(at, 1) as u8,
             _ => 0,
         }
     }

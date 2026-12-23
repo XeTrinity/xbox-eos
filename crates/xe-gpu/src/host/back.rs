@@ -6,12 +6,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use rustc_hash::FxHashMap;
 use wgpu::*;
 
-use super::pages::{Copies, PAGE};
+use super::pages::Copies;
 use super::pipeline::{self, Pipeline, Shape};
 use super::target::{self, Targets};
 use super::texture::Textures;
@@ -53,8 +53,8 @@ pub enum Work {
     /// Samples count from here on.
     Count,
     CountFrom(u32),
-    /// Write how many samples have passed to memory.
-    Report { at: usize },
+    /// Reply how many samples have passed, without waiting for it.
+    Report(Sender<Count>),
     LoadEdram(Vec<u8>),
     Show { from: (usize, usize), words: Range<usize>, groups: (u32, u32), picture: TextureView, done: Box<dyn FnOnce() + Send> },
     /// Do not sit on what has been recorded.
@@ -64,6 +64,14 @@ pub enum Work {
     Wait(Sender<Vec<u8>>),
     #[cfg(test)]
     Touch(target::Key, (u32, u32)),
+}
+
+/// A number of samples that will be in `buffer` after a submission.
+pub struct Count {
+    pub buffer: Buffer,
+    pub submission: SubmissionIndex,
+    /// Says when it can be read.
+    pub mapped: Receiver<()>,
 }
 
 /// What to read back from the card.
@@ -120,6 +128,8 @@ pub(crate) struct Core {
     pub resolved: Vec<Range<usize>>,
     /// There once a game has asked how many samples passed.
     counter: Option<Counter>,
+    /// Counts asked for since the last submission.
+    reports: Vec<(Buffer, Sender<Count>)>,
     /// What to count from when there is no counter yet.
     count_from: u32,
 }
@@ -153,6 +163,7 @@ impl Core {
             batch: 1,
             resolved: Vec::new(),
             counter: None,
+            reports: Vec::new(),
             count_from: 0,
             card,
         }
@@ -190,21 +201,22 @@ impl Core {
         }
     }
 
-    /// Add up what has been counted, and report it at a place in memory.
-    fn tally(&mut self, at: Option<usize>) {
+    /// Add up what has been counted.
+    fn tally(&mut self) {
         self.end_pass();
         self.room(0);
         let Some(used) = self.counter.as_mut().map(|c| std::mem::take(&mut c.used)) else { return };
-        let offset = self.uniform(&[used, at.map_or(!0, |at| at as u32 / 4)]);
+        if used == 0 {
+            return;
+        }
+        let offset = self.uniform(&[used]);
         self.main();
         let c = self.counter.as_ref().unwrap();
         let (layout, pipeline) = &c.tally;
-        let resources = [c.counts.as_entire_binding(), self.window(), c.total.as_entire_binding(), self.mem.as_entire_binding()];
+        let resources = [c.counts.as_entire_binding(), self.window(), c.total.as_entire_binding()];
         let bind = group(&self.card.device, layout, &resources);
         let e = self.main.as_mut().unwrap();
-        if used > 0 {
-            e.resolve_query_set(&c.queries, 0..used, &c.counts, 0);
-        }
+        e.resolve_query_set(&c.queries, 0..used, &c.counts, 0);
         let mut pass = e.begin_compute_pass(&Default::default());
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[offset]);
@@ -221,7 +233,7 @@ impl Core {
         let c = ShaderStages::COMPUTE;
         let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
-            entries: &[storage_entry(0, c, true), target::uniform_entry(1, c), storage_entry(2, c, false), storage_entry(3, c, false)],
+            entries: &[storage_entry(0, c, true), target::uniform_entry(1, c), storage_entry(2, c, false)],
         });
         let pipeline = compute(d, &layout, include_str!("tally.wgsl"), "tally");
         let buffer = |label, size, usage| d.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
@@ -236,8 +248,23 @@ impl Core {
         });
     }
 
+    /// Have the card send the number of samples so far with the next
+    /// submission.
+    fn report(&mut self, reply: Sender<Count>) {
+        self.tally();
+        let buffer = self.card.device.create_buffer(&BufferDescriptor {
+            label: Some("samples"),
+            size: 4,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let total = self.counter.as_ref().unwrap().total.clone();
+        self.main().copy_buffer_to_buffer(&total, 0, &buffer, 0, Some(4));
+        self.reports.push((buffer, reply));
+    }
+
     fn passed(&mut self) -> Vec<u8> {
-        self.tally(None);
+        self.tally();
         match self.counter.as_ref().map(|c| c.total.clone()) {
             Some(total) => self.read(&total, &[0..4]),
             None => self.count_from.to_le_bytes().to_vec(),
@@ -287,7 +314,15 @@ impl Core {
                 data.clear();
             }
         }
-        self.card.queue.submit([early, main].into_iter().flatten().map(CommandEncoder::finish));
+        let submission = self.card.queue.submit([early, main].into_iter().flatten().map(CommandEncoder::finish));
+        for (buffer, reply) in self.reports.drain(..) {
+            let (done, mapped) = channel();
+            buffer.map_async(MapMode::Read, .., move |r| {
+                r.expect("reading a count back from the graphics card");
+                let _ = done.send(());
+            });
+            let _ = reply.send(Count { buffer, submission: submission.clone(), mapped });
+        }
         self.batch += 1;
         self.resolved.clear();
     }
@@ -447,11 +482,7 @@ impl Back {
                     f.card.queue.write_buffer(&c.total, 0, &n.to_le_bytes());
                 }
             }
-            Work::Report { at } => {
-                f.tally(Some(at & !3));
-                let page = at & !(PAGE - 1);
-                f.writing(page..page + PAGE);
-            }
+            Work::Report(reply) => f.report(reply),
             Work::LoadEdram(data) => {
                 f.submit();
                 self.targets.forget();
@@ -493,7 +524,7 @@ impl Back {
     fn draw(&mut self, d: &Draw, b: &mut Batch) {
         let f = &mut self.core;
         if f.counter.as_ref().is_some_and(|c| c.used == QUERIES) {
-            f.tally(None);
+            f.tally();
         }
         f.room(d.indices.len());
         for &(at, len) in &b.spans[d.vertices.clone()] {

@@ -835,7 +835,8 @@ impl Gpu {
                 }
                 if init >> 6 & 3 == 0 {
                     let base = args.get(1).copied().unwrap_or(0);
-                    self.before_read(base, (init >> 16) + 1, ram);
+                    let halves = (init >> 16) << (init >> 11 & 1);
+                    self.before_read(base, halves.div_ceil(2) + 1, ram);
                 }
                 let indices = draw_indices(args, ram);
                 self.renderer.exact = self.testing();

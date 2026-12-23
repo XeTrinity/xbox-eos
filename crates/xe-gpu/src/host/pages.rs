@@ -13,10 +13,13 @@ pub const PAGE: usize = 1 << SHIFT;
 const CURRENT: u8 = 1;
 /// The host GPU wrote the page and memory does not have it yet.
 const PENDING: u8 = 2;
+/// Counts of samples are on their way there. The host GPU's copy is not
+/// CURRENT and never gets them.
+const REPORT: u8 = 4;
 
 pub struct Pages {
     /// Shared with CPU threads, which use memory directly where they see 0,
-    /// or read it where they see no PENDING.
+    /// or read it where they see neither PENDING nor REPORT.
     state: Arc<[AtomicU8]>,
     /// Counts changes to memory.
     pub clock: u32,
@@ -43,7 +46,7 @@ impl Pages {
     /// Whether memory can be used directly, given the state of its page.
     #[inline]
     pub fn open(state: u8, write: bool) -> bool {
-        state == 0 || !write && state & PENDING == 0
+        state == 0 || !write && state & (PENDING | REPORT) == 0
     }
 
     fn clip(&self, at: usize, len: usize) -> Range<usize> {
@@ -63,6 +66,20 @@ impl Pages {
         self.pending != 0 && self.state[self.clip(at, len)].iter().any(|s| s.load(Relaxed) & PENDING != 0)
     }
 
+    /// Whether counts are on their way to somewhere in this range.
+    #[inline]
+    pub fn reported(&self, at: usize, len: usize) -> bool {
+        self.state[self.clip(at, len)].iter().any(|s| s.load(Relaxed) & REPORT != 0)
+    }
+
+    /// Counts are on their way to this range. Nothing in it may be pending.
+    pub fn report(&mut self, at: usize, len: usize) {
+        self.claimed = true;
+        let r = self.clip(at, len);
+        self.state[r].iter().for_each(|s| s.store(REPORT, Relaxed));
+        self.clock += 1;
+    }
+
     /// Memory has changed. Nothing in the range may be pending.
     pub fn written(&mut self, at: usize, len: usize) {
         let r = self.clip(at, len);
@@ -71,18 +88,20 @@ impl Pages {
     }
 
     /// The ranges in here whose copy is out of date, as bytes. They count
-    /// as copied afterwards.
+    /// as copied afterwards, except where counts are on their way.
     pub fn stale(&mut self, at: usize, len: usize, mut copy: impl FnMut(Range<usize>)) {
         let r = self.clip(at, len);
-        if self.state[r.clone()].iter().all(|s| s.load(Relaxed) != 0) {
+        if self.state[r.clone()].iter().all(|s| s.load(Relaxed) & CURRENT != 0) {
             return;
         }
         self.claimed = true;
         let mut n = r.start;
         while n < r.end {
             let from = n;
-            while n < r.end && self.state[n].load(Relaxed) == 0 {
-                self.state[n].store(CURRENT, Relaxed);
+            while n < r.end && self.state[n].load(Relaxed) & CURRENT == 0 {
+                if self.state[n].load(Relaxed) == 0 {
+                    self.state[n].store(CURRENT, Relaxed);
+                }
                 n += 1;
             }
             if n > from {

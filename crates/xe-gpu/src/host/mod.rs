@@ -34,7 +34,7 @@ use wgpu::*;
 pub use device::{Card, descriptor, rank, suits};
 pub use pages::Pages;
 
-use back::{Back, Batch, Slot, What, Work};
+use back::{Back, Batch, Count, Slot, What, Work};
 use crate::draw::{self, Indices, Resolve, Window, bits, reg, sbits};
 use crate::edram::Edram;
 use crate::fetch::Texture;
@@ -45,6 +45,8 @@ use crate::shader::{Env, Kind, Shader};
 use pipeline::{Pixels, Shape};
 
 pub const MEMORY: u64 = 512 << 20;
+/// Bytes of a report of samples counted.
+const REPORT: usize = 32;
 /// Batches that may wait for the drawing thread.
 const WAITING: usize = 16;
 
@@ -92,6 +94,8 @@ pub struct Host {
     pipelines: FxHashMap<pipeline::Key, usize>,
     /// Whether the card counts samples.
     counting: bool,
+    /// Counts on their way to places in memory, oldest first.
+    reports: Vec<(usize, Receiver<Count>)>,
     batch: Batch,
     batches: Option<SyncSender<Batch>>,
     spare: Receiver<Batch>,
@@ -117,6 +121,7 @@ impl Host {
             known: Default::default(),
             pipelines: Default::default(),
             counting: false,
+            reports: Vec::new(),
             batch: Batch::default(),
             batches: Some(batches),
             spare,
@@ -249,12 +254,41 @@ impl Host {
         }
     }
 
-    /// See [`crate::Graphics::report_passed`].
-    pub fn report_passed(&mut self, at: usize, ram: &[u8]) {
-        let page = at & !(pages::PAGE - 1);
-        self.upload(page, pages::PAGE, ram);
-        self.pages.resolved(page, pages::PAGE);
-        self.push(Work::Report { at });
+    /// Have a count sent to `at`; see [`crate::Graphics::report_passed`].
+    pub fn report_passed(&mut self, at: usize, ram: &mut [u8]) {
+        if self.pages.pending(at, REPORT) {
+            self.settle(ram);
+        }
+        self.pages.report(at, REPORT);
+        let (reply, count) = channel();
+        self.reports.push((at, count));
+        self.push(Work::Report(reply));
+    }
+
+    /// Get the counts that go to somewhere in the pages of this range.
+    /// Waits only for the draws they are about.
+    pub fn collect(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        if self.reports.is_empty() || !self.pages.reported(at, len) {
+            return;
+        }
+        let pages = at / pages::PAGE..(at + len).div_ceil(pages::PAGE);
+        let (now, later) = std::mem::take(&mut self.reports).into_iter().partition(|r| pages.contains(&(r.0 / pages::PAGE)));
+        self.reports = later;
+        self.submit();
+        for (at, count) in now {
+            let c = count.recv().expect("the drawing thread has stopped");
+            let _ = self.card.device.poll(PollType::Wait { submission_index: Some(c.submission), timeout: None });
+            c.mapped.recv().expect("reading a count back from the graphics card");
+            let report = &mut ram[at..at + REPORT];
+            report.fill(0);
+            report[16..20].copy_from_slice(&c.buffer.get_mapped_range(..).expect("reading a count back from the graphics card"));
+            self.pages.written(at, REPORT);
+        }
+    }
+
+    /// Get all of them.
+    pub fn collect_all(&mut self, ram: &mut [u8]) {
+        self.collect(0, ram.len(), ram);
     }
 
     /// Replace the content of EDRAM.
@@ -270,6 +304,7 @@ impl Host {
 
     /// Memory is no longer what it was, all of it.
     pub fn forget_memory(&mut self) {
+        self.reports.clear();
         self.pages.reset();
     }
 
@@ -444,6 +479,7 @@ impl Host {
             };
             let at = (d.base & 0x1FFF_FFFF) as usize;
             let (at, end) = (at + (from << log2) & !(pages::PAGE - 1), (at + (from + len << log2)).next_multiple_of(pages::PAGE));
+            self.collect(at, end - at, ram);
             self.upload(at, end - at, ram);
             let mut w = target::surface_words(&key).to_vec();
             if color.is_none() {

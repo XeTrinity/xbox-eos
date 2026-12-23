@@ -56,6 +56,7 @@ impl Graphics {
     fn enter_software(&mut self, ram: &mut [u8]) {
         if let Some(h) = self.host.as_mut().filter(|_| self.on_host) {
             h.settle(ram);
+            h.collect_all(ram);
             h.save_edram(&self.soft.edram);
             *self.soft.passed.get_mut() = h.passed();
             self.soft.memory_changed(ram);
@@ -140,10 +141,11 @@ impl Graphics {
     /// Call before looking at memory that the guest may have drawn to.
     #[inline]
     pub fn before_read(&mut self, at: usize, len: usize, ram: &mut [u8]) {
-        if let Some(h) = &mut self.host
-            && h.pages().pending(at, len)
-        {
-            h.settle(ram);
+        if let Some(h) = &mut self.host {
+            h.collect(at, len, ram);
+            if h.pages().pending(at, len) {
+                h.settle(ram);
+            }
         }
     }
 
@@ -153,6 +155,7 @@ impl Graphics {
         if let Some(h) = &mut self.host
             && h.pages().watched(at, len)
         {
+            h.collect(at, len, ram);
             if h.pages().pending(at, len) {
                 h.settle(ram);
             }
@@ -178,6 +181,7 @@ impl Graphics {
     pub fn sync(&mut self, ram: &mut [u8]) {
         if let Some(h) = self.host.as_mut().filter(|_| self.on_host) {
             h.settle(ram);
+            h.collect_all(ram);
             h.save_edram(&self.soft.edram);
             *self.soft.passed.get_mut() = h.passed();
         } else {
