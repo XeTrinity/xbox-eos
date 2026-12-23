@@ -12,7 +12,11 @@ xe-cpu = { path = "../xe-cpu" }
 xe-jit = { path = "../xe-jit" }
 xe-gpu = { path = "../xe-gpu" }
 xe-xma = { path = "../xe-xma" }
+aes = "0.9"
 des = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }
 
 [dev-dependencies]
 xe-xma = { path = "../xe-xma", features = ["encode"] }

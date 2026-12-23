@@ -145,6 +145,8 @@ pub struct Soc {
     pub enet: crate::enet::Enet,
     pub audio: crate::audio::Audio,
     pub xma: crate::xma::Xma,
+    pub hdd: crate::ata::Port<crate::disk::Disk>,
+    pub dvd: crate::ata::Port<crate::dvd::Dvd>,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
     pub code: crate::code::CodeMap,
@@ -188,6 +190,8 @@ impl Soc {
             enet: Default::default(),
             audio: Default::default(),
             xma: Default::default(),
+            hdd: crate::ata::Port::new(Default::default()),
+            dvd: crate::ata::Port::new(Default::default()),
             nand_spare: Vec::new(),
             code: Default::default(),
         };
@@ -238,6 +242,12 @@ impl Soc {
             }
         }
         true
+    }
+
+    pub(crate) fn smc_irq(&mut self) {
+        if std::mem::take(&mut self.smc.irq_request) {
+            self.bridge_irq(crate::smc::IRQ);
+        }
     }
 
     /// Deliver pending GPU interrupts: the command processor's to each
@@ -338,7 +348,7 @@ impl Soc {
 
     pub const MMIO_LOG_LEN: usize = 4096;
 
-    fn log_access(&mut self, a: MmioAccess) {
+    pub(crate) fn log_access(&mut self, a: MmioAccess) {
         if self.watch.is_some() {
             self.check_watch(a.addr, &a.value.to_be_bytes()[8 - a.size.min(8)..]);
         }
@@ -372,10 +382,7 @@ impl Soc {
                 v
             };
             self.log_access(MmioAccess { addr, size, write, value: value as u64 });
-            if self.smc.irq_request {
-                self.smc.irq_request = false;
-                self.bridge_irq(crate::smc::IRQ);
-            }
+            self.smc_irq();
             return Ok(());
         }
         if crate::sfcx::Sfcx::handles(addr) && size == 4 {
@@ -437,6 +444,10 @@ impl Soc {
                 v
             };
             self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            return Ok(());
+        }
+        if crate::sata::handles(addr) {
+            self.sata_access(addr, buf, write, data);
             return Ok(());
         }
         if addr == crate::enet::MDIO && size == 4 {
@@ -732,5 +743,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, xma, nand_spare, code,
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, code,
 } skip { strict, stub_regs, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

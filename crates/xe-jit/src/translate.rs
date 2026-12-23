@@ -23,7 +23,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use xe_cpu::insn::{Insn, mask64};
-use xe_cpu::state::{FAST_SIZE, Xer};
+use xe_cpu::state::{CHAIN_SIZE, Chain, ERAT_SIZE, FAST_SIZE, Xer};
 use xe_cpu::{Fast, Thread, msr, spr};
 
 use crate::region::{Block, Flow, PAGE, Region, displacement, flow};
@@ -121,19 +121,39 @@ pub fn translate(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, inp
     let mut guess = vec![0 as Set; input.region.blocks.len()];
     loop {
         func.clear();
-        func.signature = region_signature(input.call_conv);
+        func.signature = region_signature();
         if !build(func, fctx, input, &mut guess) {
             return;
         }
     }
 }
 
-fn region_signature(cc: CallConv) -> Signature {
-    let mut s = Signature::new(cc);
-    // thread, context, budget -> instructions executed.
-    s.params.extend([AbiParam::new(I64); 3]);
+/// Thread, context, instructions executed so far, budget -> instructions
+/// executed. Regions go on to each other by tail calls.
+fn region_signature() -> Signature {
+    let mut s = Signature::new(CallConv::Tail);
+    s.params.extend([AbiParam::new(I64); 4]);
     s.returns.push(AbiParam::new(I64));
     s
+}
+
+/// The way in from Rust: [`region_signature`] with the region in front.
+pub fn enter(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, call_conv: CallConv, frontend: TargetFrontendConfig) {
+    func.signature = Signature::new(call_conv);
+    func.signature.params.extend([AbiParam::new(I64); 4]);
+    func.signature.returns.push(AbiParam::new(I64));
+    let mut b = FunctionBuilder::new(func, fctx);
+    let start = b.create_block();
+    b.append_block_params_for_function_params(start);
+    b.switch_to_block(start);
+    let [code, thread, ctx, limit] = *b.block_params(start) else { unreachable!() };
+    let sig = b.import_signature(region_signature());
+    let zero = b.ins().iconst(I64, 0);
+    let call = b.ins().call_indirect(sig, code, &[thread, ctx, zero, limit]);
+    let n = b.inst_results(call)[0];
+    b.ins().return_(&[n]);
+    b.seal_all_blocks();
+    b.finalize(frontend);
 }
 
 pub(crate) struct Tr<'a, 'b> {
@@ -157,6 +177,7 @@ pub(crate) struct Tr<'a, 'b> {
     pub vectors: AliasRegion,
     sig_mem: ir::SigRef,
     sig_interp: ir::SigRef,
+    sig_region: ir::SigRef,
 }
 
 /// Returns whether `guess` was too small (it has been enlarged).
@@ -172,13 +193,14 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
     sig.params.extend([AbiParam::new(I64), AbiParam::new(I32)]);
     sig.returns.push(AbiParam::new(I32));
     let sig_interp = b.import_signature(sig);
+    let sig_region = b.import_signature(region_signature());
 
     let vars = std::array::from_fn(|v| b.declare_var(var_type(v)));
     let count = b.declare_var(I64);
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let [thread, ctx, limit] = *b.block_params(start) else { unreachable!() };
+    let [thread, ctx, before, limit] = *b.block_params(start) else { unreachable!() };
     let fast = b.ins().load(
         I64,
         MemFlagsData::trusted().with_readonly(true).with_alias_region(Some(state)),
@@ -207,6 +229,7 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
         vectors,
         sig_mem,
         sig_interp,
+        sig_region,
     };
     let blocks: Vec<ir::Block> = input.region.blocks.iter().map(|_| t.b.create_block()).collect();
     let mut again = false;
@@ -230,8 +253,7 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
             t.b.def_var(vars[v], x);
         }
     }
-    let zero = t.b.ins().iconst(I64, 0);
-    t.b.def_var(count, zero);
+    t.b.def_var(count, before);
     t.b.ins().jump(blocks[0], &[]);
     t.b.seal_all_blocks();
     t.b.finalize(input.frontend);
@@ -381,8 +403,7 @@ impl Tr<'_, '_> {
     fn leave(&mut self, pc: Value, done: u64, flags: u64) {
         self.write_back(self.dirty);
         self.store_pc(pc);
-        let n = self.b.use_var(self.count);
-        let n = self.b.ins().iadd_imm_u(n, done as i64);
+        let n = self.count_with(done);
         let n = if flags != 0 {
             let f = self.imm(flags as i64);
             self.b.ins().bor(n, f)
@@ -390,6 +411,42 @@ impl Tr<'_, '_> {
             n
         };
         self.b.ins().return_(&[n]);
+    }
+
+    fn count_with(&mut self, done: u64) -> Value {
+        let n = self.b.use_var(self.count);
+        self.b.ins().iadd_imm_u(n, done as i64)
+    }
+
+    /// Go on at `pc` outside the region: straight to its code if that is
+    /// known, back to the caller otherwise.
+    fn chain(&mut self, pc: Value, done: u64) {
+        self.write_back(self.dirty);
+        self.store_pc(pc);
+        let n = self.count_with(done);
+        let f = self.state_flags();
+        let table = self.b.ins().load(I64, f.with_readonly(true), self.thread, offset_of!(Thread, chain) as i32);
+        let slot = self.b.ins().ishl_imm_u(pc, 3);
+        let slot = self.b.ins().band_imm_u(slot, ((CHAIN_SIZE - 1) << 5) as i64);
+        let entry = self.b.ins().iadd(table, slot);
+        let page = self.b.ins().ushr_imm_u(pc, 12 - 3);
+        let page = self.b.ins().band_imm_u(page, ((ERAT_SIZE - 1) << 3) as i64);
+        let generation = self.b.ins().iadd(self.thread, page);
+        let tag = self.b.ins().load(I64, f, generation, offset_of!(Thread, chain_gen) as i32);
+        let tag = self.b.ins().bor_imm_u(tag, self.input.mode.0 as i64);
+        let its_tag = self.b.ins().load(I64, f, entry, offset_of!(Chain, tag) as i32);
+        let its_pc = self.b.ins().load(I64, f, entry, offset_of!(Chain, pc) as i32);
+        let a = self.b.ins().bxor(tag, its_tag);
+        let b = self.b.ins().bxor(pc, its_pc);
+        let miss = self.b.ins().bor(a, b);
+        let (out, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(out);
+        self.b.ins().brif(miss, out, &[], on, &[]);
+        self.b.switch_to_block(out);
+        self.b.ins().return_(&[n]);
+        self.b.switch_to_block(on);
+        let code = self.b.ins().load(I64, f, entry, offset_of!(Chain, code) as i32);
+        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, self.limit]);
     }
 
     /// Leave before the current instruction, which the interpreter must do.
@@ -479,7 +536,7 @@ impl Tr<'_, '_> {
                     });
                     let to = self.b.ins().band_imm_s(to, -4);
                     let to = self.ea_mask(to);
-                    self.leave(to, len, 0);
+                    self.chain(to, len);
                     if let Some(no) = no {
                         self.b.switch_to_block(no);
                         self.go(Ok(self.at as i64 + 1), len, blocks, edges);
@@ -528,7 +585,7 @@ impl Tr<'_, '_> {
             Err(a) => a & 0xFFFF_FFFF,
         };
         let pc = self.imm(pc as i64);
-        self.leave(pc, len, 0);
+        self.chain(pc, len);
     }
 
     /// Whether a conditional branch is taken; counts CTR down.

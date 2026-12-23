@@ -181,3 +181,30 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   waits silently: nothing reports an error. Programs drive the XMA decoder's
   registers themselves, with a library of their own; the kernel only hands
   out contexts and acknowledges the interrupt.
+
+## Drives (kernel 17502)
+
+- **SATA.** The DVD drive is at 0xEA00_1200 (bridge interrupt 1), the hard
+  drive at 0xEA00_1300 (interrupt 2).
+- **Hard drive signature.** Sector 16 describes the drive and is signed by
+  Microsoft; the kernel checks it at 0x8010_ACE0. **Stand-in:** drives made
+  here carry a note in place of the signature, and `hle.rs` reports the check
+  as passed only when it finds that note. The report lists it each time.
+- **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
+  event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
+- **Drive recognition.** The hypervisor makes a mode page (0x28 on this
+  console, 0x3B on older ones) at 0x2_50B8 and checks the drive's answer at
+  0x2_68A0, with the DVD key from the keyvault. See `dvd_auth.rs`. **Tradeoff:** the emulated
+  drive does not check the console's signature on that page.
+- **Questions (page 0x29).** The console asks the drive something it has the
+  answer to in its NAND (`fcrt.bin`, encrypted with the CPU key).
+  **Stand-in:** a real drive computes the answer with a secret in its
+  firmware; the emulated one looks it up in the console's own table.
+- **Speed (page 0x20).** The first byte is the disc's speed. While it is 0 the
+  kernel asks again without end.
+- **Game discs, not emulated yet.** The kernel (0x8009_B4B0) recognises the
+  drive again, reads page 0x3E, then the disc's security sector with READ DVD
+  STRUCTURE. The hypervisor decrypts the sector with the session key,
+  checks Microsoft's signature on it, and only then sends challenges from its
+  table through page 0x3E (made at 0x2_7CF0). The drive refuses with sense
+  5/6F, and the kernel goes on to treat the disc as a data disc.

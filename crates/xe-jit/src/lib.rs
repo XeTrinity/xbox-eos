@@ -6,20 +6,24 @@
 //! run may switch between the two at any instruction.
 //!
 //! Host code is position-dependent only through absolute helper addresses
-//! and is never freed on its own: when the arena is full, or the guest has
-//! rewritten code, blocks are forgotten, and the arena starts over when
-//! nothing in it is running.
+//! and is never freed on its own: when the guest has rewritten code its
+//! blocks are forgotten, and when the arena is full it starts over.
+//!
+//! Compiling happens on other threads. When its results arrive depends on
+//! the host, and changes nothing but speed.
 
 mod region;
 mod translate;
 mod vmx;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
+use xe_cpu::state::{CHAIN_SIZE, Chain};
 use xe_cpu::{Bus, Halt, Thread, msr};
 
 pub use region::PAGE;
@@ -79,7 +83,9 @@ struct Ctx<'a> {
     halt: Option<Halt>,
 }
 
-type Code = unsafe extern "C" fn(*mut Thread, *mut Ctx, u64) -> u64;
+/// Host code of a region; called through [`Enter`] only.
+type Code = u64;
+type Enter = unsafe extern "C" fn(Code, *mut Thread, *mut Ctx, u64) -> u64;
 
 /// How a run of compiled code ended.
 #[derive(Debug)]
@@ -90,24 +96,17 @@ pub struct Ran {
     pub halt: Option<Halt>,
 }
 
-/// Runs between a block's first sight and its translation.
-const HOT: u32 = 40;
+/// Runs of a piece of code before it is compiled.
+const HOT: u8 = 100;
+const HEAT: usize = 1 << 16;
 const FRONT: usize = 1 << 14;
 const ARENA: usize = 64 << 20;
 
-#[derive(Clone, Copy)]
-struct Front {
-    key: Key,
-    code: Option<Code>,
-    heat: u32,
-}
-
 const NO_KEY: Key = Key { ea: u64::MAX, at: u32::MAX, mode: Mode(0) };
-const EMPTY: Front = Front { key: NO_KEY, code: None, heat: 0 };
 
 pub enum Found {
     Code(Compiled),
-    /// Not compiled; `hot` says it is worth it by now.
+    /// Not compiled; `hot` says it is time to ask for it.
     None { hot: bool },
 }
 
@@ -119,16 +118,44 @@ struct Entry {
     lines: u32,
 }
 
+/// Code on its way through a compiler thread.
+struct Pending {
+    id: u64,
+    lines: u32,
+}
+
+struct Job {
+    id: u64,
+    key: Key,
+    words: [u32; PAGE],
+    region: Region,
+}
+
+struct Done {
+    id: u64,
+    key: Key,
+    code: Vec<u8>,
+    insns: u64,
+    nanos: u64,
+}
+
 pub struct Jit {
-    isa: OwnedTargetIsa,
-    fctx: FunctionBuilderContext,
-    cctx: cranelift_codegen::Context,
     arena: region_alloc::Allocation,
     used: usize,
+    enter: Enter,
+    enter_len: usize,
+    /// Changes when code has been forgotten.
+    epoch: u64,
     blocks: HashMap<Key, Entry>,
     /// Keys of the blocks in each page of code.
     pages: HashMap<u32, Vec<Key>>,
-    front: Box<[Front]>,
+    front: Box<[(Key, Code)]>,
+    /// How often code that is not compiled was wanted, by a hash of its key.
+    heat: Box<[u8]>,
+    pending: HashMap<Key, Pending>,
+    last_id: u64,
+    jobs: mpsc::Sender<Box<Job>>,
+    done: mpsc::Receiver<Done>,
     pub stats: Stats,
 }
 
@@ -138,56 +165,101 @@ pub struct Stats {
     pub insns: u64,
     pub host_bytes: u64,
     pub dropped: u64,
+    /// Time spent on all compiler threads together.
     pub nanos: u64,
+    /// Times compiled code was entered from outside.
+    pub runs: u64,
 }
 
 // The arena and the function pointers into it belong to the Jit.
 unsafe impl Send for Jit {}
 
 impl Jit {
-    pub fn new() -> Result<Self, String> {
+    /// With `threads` threads that compile.
+    pub fn new(threads: usize) -> Result<Self, String> {
         let mut flags = settings::builder();
-        // Optimizing takes longer to compile and the result is no faster.
-        for (k, v) in [("opt_level", "none"), ("enable_probestack", "false"), ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })] {
+        for (k, v) in [
+            // Optimizing takes longer to compile and the result is no faster.
+            ("opt_level", "none"),
+            ("enable_probestack", "false"),
+            // Tail calls need them.
+            ("preserve_frame_pointers", "true"),
+            ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }),
+        ] {
             flags.set(k, v).map_err(|e| e.to_string())?;
         }
         let isa = cranelift_native::builder()?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
-        let arena = region_alloc::alloc(ARENA, region_alloc::Protection::READ_WRITE_EXECUTE).map_err(|e| e.to_string())?;
+        let mut arena = region_alloc::alloc(ARENA, region_alloc::Protection::READ_WRITE_EXECUTE).map_err(|e| e.to_string())?;
+        let mut c = Compiler::new(isa.clone());
+        translate::enter(&mut c.cctx.func, &mut c.fctx, isa.default_call_conv(), isa.frontend_config());
+        let code = c.finish();
+        // SAFETY: the arena is larger, and this is a function of this type.
+        let enter = unsafe {
+            let p = arena.as_mut_ptr::<u8>();
+            std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+            std::mem::transmute::<*mut u8, Enter>(p)
+        };
+        let (jobs, queue) = mpsc::channel::<Box<Job>>();
+        let queue = Arc::new(Mutex::new(queue));
+        let (finished, done) = mpsc::channel();
+        for _ in 0..threads {
+            let (queue, finished, mut c) = (queue.clone(), finished.clone(), Compiler::new(isa.clone()));
+            let work = move || {
+                loop {
+                    let next = queue.lock().unwrap().recv();
+                    let Ok(job) = next else { return };
+                    if finished.send(c.compile(&job)).is_err() {
+                        return;
+                    }
+                }
+            };
+            std::thread::Builder::new().name("recompiler".into()).spawn(work).map_err(|e| e.to_string())?;
+        }
         Ok(Jit {
-            isa,
-            fctx: FunctionBuilderContext::new(),
-            cctx: cranelift_codegen::Context::new(),
             arena,
-            used: 0,
+            used: code.len(),
+            enter,
+            enter_len: code.len(),
+            epoch: 0,
             blocks: HashMap::new(),
             pages: HashMap::new(),
-            front: vec![EMPTY; FRONT].into(),
+            front: vec![(NO_KEY, 0); FRONT].into(),
+            heat: vec![0; HEAT].into(),
+            pending: HashMap::new(),
+            last_id: 0,
+            jobs,
+            done,
             stats: Stats::default(),
         })
     }
 
     /// Forget everything.
     pub fn clear(&mut self) {
-        self.used = 0;
+        self.used = self.enter_len;
+        self.epoch += 1;
         self.blocks.clear();
         self.pages.clear();
-        self.front.fill(EMPTY);
+        self.front.fill((NO_KEY, 0));
+        self.heat.fill(0);
+        self.pending.clear();
     }
 
     /// Forget the blocks that hold code from the 128-byte line at `at`.
     pub fn invalidate(&mut self, at: u32) {
         let page = at >> 12;
         let line = 1u32 << ((at & 0xFFF) >> 7);
+        self.pending.retain(|k, p| k.at >> 12 != page || p.lines & line == 0);
         let Some(keys) = self.pages.get_mut(&page) else { return };
+        self.epoch += 1;
         let (blocks, front, stats) = (&mut self.blocks, &mut self.front, &mut self.stats);
         keys.retain(|k| {
             if blocks.get(k).is_none_or(|e| e.lines & line == 0) {
                 return true;
             }
             blocks.remove(k);
-            let f = &mut front[slot(k)];
-            if f.key == *k {
-                *f = EMPTY;
+            let f = &mut front[hash(k) & (FRONT - 1)];
+            if f.0 == *k {
+                f.0 = NO_KEY;
             }
             stats.dropped += 1;
             false
@@ -196,30 +268,117 @@ impl Jit {
 
     #[inline]
     pub fn find(&mut self, key: Key) -> Found {
-        let f = &mut self.front[slot(&key)];
-        if f.key != key {
-            *f = Front { key, code: self.blocks.get(&key).map(|e| e.code), heat: 0 };
+        let h = hash(&key);
+        let f = &mut self.front[h & (FRONT - 1)];
+        if f.0 == key {
+            return Found::Code(Compiled(f.1));
         }
-        match f.code {
-            Some(c) => Found::Code(Compiled(c)),
-            None => {
-                f.heat += 1;
-                Found::None { hot: f.heat == HOT }
-            }
+        if let Some(e) = self.blocks.get(&key) {
+            *f = (key, e.code);
+            return Found::Code(Compiled(e.code));
         }
+        let heat = &mut self.heat[h & (HEAT - 1)];
+        *heat += 1;
+        let hot = *heat == HOT;
+        if hot {
+            *heat = 0;
+        }
+        Found::None { hot }
     }
 
-    /// Compile the code at `key` out of its page. `stop` names words of the
-    /// page that must not be compiled. Returns the 128-byte lines of the
-    /// page now compiled, or None if there is nothing to compile.
-    pub fn compile(&mut self, key: Key, words: &[u32; PAGE], stop: impl Fn(usize) -> bool) -> Option<u32> {
-        let start = std::time::Instant::now();
+    /// Have the code at `key` compiled out of its page. `stop` names words
+    /// of the page that must not be compiled. Returns the 128-byte lines of
+    /// the page the code comes from: [`Jit::invalidate`] has to hear of
+    /// changes to them from now on. None if there is nothing to do.
+    pub fn request(&mut self, key: Key, words: &[u32; PAGE], stop: impl Fn(usize) -> bool) -> Option<u32> {
+        if self.pending.contains_key(&key) {
+            return None;
+        }
         let entry = (key.ea & 0xFFF) as usize / 4;
         let region = Region::find(words, entry, key.mode.real_mode_fetch(), stop);
         if region.blocks.is_empty() {
             return None;
         }
-        self.cctx.clear();
+        let lines = region.lines;
+        self.last_id += 1;
+        let id = self.last_id;
+        self.jobs.send(Box::new(Job { id, key, words: *words, region })).ok()?;
+        self.pending.insert(key, Pending { id, lines });
+        Some(lines)
+    }
+
+    /// Take in what the compiler threads have finished; with `wait`,
+    /// everything asked for.
+    pub fn poll(&mut self, wait: bool) {
+        while !self.pending.is_empty() {
+            let next = if wait { self.done.recv().ok() } else { self.done.try_recv().ok() };
+            let Some(d) = next else { return };
+            self.stats.nanos += d.nanos;
+            // Its code may have changed since.
+            if self.pending.get(&d.key).is_none_or(|p| p.id != d.id) {
+                continue;
+            }
+            let lines = self.pending.remove(&d.key).unwrap().lines;
+            let at = self.used.next_multiple_of(64);
+            if at + d.code.len() > ARENA {
+                self.clear();
+                return;
+            }
+            // SAFETY: in the arena, behind all code in use.
+            let code = unsafe {
+                let p = self.arena.as_mut_ptr::<u8>().add(at);
+                std::ptr::copy_nonoverlapping(d.code.as_ptr(), p, d.code.len());
+                p as Code
+            };
+            self.used = at + d.code.len();
+            self.stats.compiled += 1;
+            self.stats.insns += d.insns;
+            self.stats.host_bytes += d.code.len() as u64;
+            self.blocks.insert(d.key, Entry { code, lines });
+            self.pages.entry(d.key.at >> 12).or_default().push(d.key);
+        }
+    }
+
+    /// Run compiled code for at most `limit` instructions. The thread's
+    /// `icount` includes them afterwards.
+    pub fn run(&mut self, code: Compiled, t: &mut Thread, bus: &mut dyn Bus, limit: u64) -> Ran {
+        let before = t.icount;
+        let mode = Mode::of(t);
+        if t.chain_epoch != self.epoch {
+            t.chain_epoch = self.epoch;
+            t.chain_flush();
+        }
+        t.chain[(t.pc >> 2) as usize & (CHAIN_SIZE - 1)] = Chain { pc: t.pc, tag: t.chain_tag(mode.0), code: code.0 };
+        let thread: *mut Thread = t;
+        let mut ctx = Ctx { value: [0; 2], thread, bus, mode, halt: None };
+        // SAFETY: the code came from `compile`, for this thread's current
+        // mode, and only touches the thread, the context and pages the bus
+        // gave out through `ram_page`.
+        let n = unsafe { (self.enter)(code.0, thread, &mut ctx, limit) };
+        let insns = n & !BAIL;
+        t.icount = before + insns;
+        self.stats.runs += 1;
+        Ran { insns, bail: n & BAIL != 0, halt: ctx.halt }
+    }
+}
+
+fn hash(k: &Key) -> usize {
+    ((k.ea >> 2) ^ (k.ea >> 16)) as usize
+}
+
+struct Compiler {
+    isa: OwnedTargetIsa,
+    fctx: FunctionBuilderContext,
+    cctx: cranelift_codegen::Context,
+}
+
+impl Compiler {
+    fn new(isa: OwnedTargetIsa) -> Self {
+        Compiler { isa, fctx: FunctionBuilderContext::new(), cctx: cranelift_codegen::Context::new() }
+    }
+
+    fn compile(&mut self, job: &Job) -> Done {
+        let start = std::time::Instant::now();
         let helpers = Helpers {
             read: slow_read as *const () as usize,
             write: slow_write as *const () as usize,
@@ -229,62 +388,31 @@ impl Jit {
             &mut self.cctx.func,
             &mut self.fctx,
             &Input {
-                words,
-                region: &region,
-                page: key.ea & !0xFFF,
-                mode: key.mode,
+                words: &job.words,
+                region: &job.region,
+                page: job.key.ea & !0xFFF,
+                mode: job.key.mode,
                 helpers: &helpers,
                 call_conv: self.isa.default_call_conv(),
                 frontend: self.isa.frontend_config(),
             },
         );
+        let code = self.finish();
+        let insns = job.region.blocks.iter().map(|b| b.len as u64).sum();
+        Done { id: job.id, key: job.key, code, insns, nanos: start.elapsed().as_nanos() as u64 }
+    }
+
+    /// The host code of the function in `cctx`, which is empty afterwards.
+    fn finish(&mut self) -> Vec<u8> {
         let code = match self.cctx.compile(&*self.isa, &mut ControlPlane::default()) {
             Ok(c) => c,
-            Err(e) => panic!("compiling {key:x?}: {:?}\n{}", e.inner, e.func.display()),
+            Err(e) => panic!("{:?}\n{}", e.inner, e.func.display()),
         };
         assert!(code.buffer.relocs().is_empty(), "compiled code must stand alone");
-        let bytes = code.code_buffer();
-        let at = self.used.next_multiple_of(64);
-        if at + bytes.len() > ARENA {
-            // The caller finds the block gone and compiles it again later.
-            self.clear();
-            return None;
-        }
-        let host = unsafe {
-            let p = self.arena.as_mut_ptr::<u8>().add(at);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-            std::mem::transmute::<*mut u8, Code>(p)
-        };
-        self.used = at + bytes.len();
-        self.stats.compiled += 1;
-        self.stats.insns += region.blocks.iter().map(|b| b.len as u64).sum::<u64>();
-        self.stats.host_bytes += bytes.len() as u64;
-        self.blocks.insert(key, Entry { code: host, lines: region.lines });
-        self.pages.entry(key.at >> 12).or_default().push(key);
-        self.front[slot(&key)] = Front { key, code: Some(host), heat: 0 };
-        self.stats.nanos += start.elapsed().as_nanos() as u64;
-        Some(region.lines)
+        let bytes = code.code_buffer().to_vec();
+        self.cctx.clear();
+        bytes
     }
-
-    /// Run compiled code for at most `limit` instructions. The thread's
-    /// `icount` includes them afterwards.
-    pub fn run(&self, code: Compiled, t: &mut Thread, bus: &mut dyn Bus, limit: u64) -> Ran {
-        let before = t.icount;
-        let mode = Mode::of(t);
-        let thread: *mut Thread = t;
-        let mut ctx = Ctx { value: [0; 2], thread, bus, mode, halt: None };
-        // SAFETY: the code came from `compile`, for this thread's current
-        // mode, and only touches the thread, the context and pages the bus
-        // gave out through `ram_page`.
-        let n = unsafe { (code.0)(thread, &mut ctx, limit) };
-        let insns = n & !BAIL;
-        t.icount = before + insns;
-        Ran { insns, bail: n & BAIL != 0, halt: ctx.halt }
-    }
-}
-
-fn slot(k: &Key) -> usize {
-    ((k.ea >> 2) ^ (k.ea >> 16)) as usize & (FRONT - 1)
 }
 
 /// `how`: size, and 0x100 for little-endian. Nonzero if the interpreter
@@ -330,6 +458,9 @@ unsafe extern "C" fn slow_write(ctx: *mut Ctx, ea: u64, how: u64, v: u64) -> u32
     } else {
         bus.write(pa, &v.to_be_bytes()[8 - size..])
     };
+    if bus.attention() {
+        t.chain_flush();
+    }
     r.is_err() as u32
 }
 
