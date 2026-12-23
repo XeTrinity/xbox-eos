@@ -176,6 +176,12 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - GPU register 0x281C bit 1 follows bit 24 of 0x6028. Registers 0x7950 and
   0x7954 are the video encoder's address and data; the kernel waits for the
   address to change after a write. Both are inferred from its polling loops.
+- **Clock.** The answer to SMC command 0x04 is five bytes of milliseconds
+  since 2001-11-15 UTC, lowest first, then a byte whose bit 0 says the clock
+  is set. Without that bit the kernel ignores the time and starts at
+  2005-11-22 12:00 (0x8006_95E8, 0x8006_1124). Command 0x85 sets the clock in
+  the same format. The emulated clock starts at the host's time or `--rtc`,
+  and then runs with the machine, not with the host.
 
 ## Drives (kernel 17502)
 
