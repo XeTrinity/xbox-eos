@@ -187,9 +187,9 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   as passed only when it finds that note. The report lists it each time.
 - **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
   event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
-- **Drive recognition.** Hypercalls 0x25 and 0x26 make a mode page (0x28 on
-  this console, 0x3B on older ones) and check the drive's answer, with the
-  DVD key from the keyvault. See `dvd_auth.rs`. **Tradeoff:** the emulated
+- **Drive recognition.** The hypervisor makes a mode page (0x28 on this
+  console, 0x3B on older ones) at 0x2_50B8 and checks the drive's answer at
+  0x2_68A0, with the DVD key from the keyvault. See `dvd_auth.rs`. **Tradeoff:** the emulated
   drive does not check the console's signature on that page.
 - **Questions (page 0x29).** The console asks the drive something it has the
   answer to in its NAND (`fcrt.bin`, encrypted with the CPU key).
@@ -199,7 +199,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   kernel asks again without end.
 - **Game discs, not emulated yet.** The kernel (0x8009_B4B0) recognises the
   drive again, reads page 0x3E, then the disc's security sector with READ DVD
-  STRUCTURE. The hypervisor (hypercalls 0x27 to 0x2A) decrypts the sector with
-  the session key, checks Microsoft's signature on it, and only then sends
-  challenges from its table through page 0x3E. The drive refuses with sense
+  STRUCTURE. The hypervisor decrypts the sector with the session key,
+  checks Microsoft's signature on it, and only then sends challenges from its
+  table through page 0x3E (made at 0x2_7CF0). The drive refuses with sense
   5/6F, and the kernel goes on to treat the disc as a data disc.
