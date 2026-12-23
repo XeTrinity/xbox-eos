@@ -1,6 +1,6 @@
 //! xe-view: watch the emulated console boot from the user's own NAND.
 //!
-//! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax]
+//! Usage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax]
 //!                [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
 //!                [--renderer gpu|software]
 //!                [--load FILE.state] [--snap FILE.png --after SECONDS]
@@ -18,11 +18,13 @@
 //!
 //! A gamepad on this computer works as the console's controller. So do the
 //! keys listed under the picture; P pulls the controller out or plugs it in.
+//! M mutes the sound, - and = change its volume.
 //!
 //! E presses the console's eject button. Drop an .iso on the window to put
 //! that disc in the drive.
 
 mod input;
+mod sound;
 mod worker;
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, vec2};
@@ -58,6 +60,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = xe_boot::BootConfig::default();
     let mut autorun = true;
+    let mut mute = false;
     let mut snap: Option<(String, f32)> = None;
     let mut after = 20.0f32;
     let mut nand_given = false;
@@ -102,6 +105,7 @@ fn main() -> eframe::Result {
                 i += 1;
             }
             "--paused" => autorun = false,
+            "--mute" => mute = true,
             "--lax" => cfg.strict = false,
             "--renderer" => {
                 software = match val(i).as_str() {
@@ -115,7 +119,7 @@ fn main() -> eframe::Result {
                 i += 1;
             }
             other => {
-                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--load FILE.state]");
+                eprintln!("unknown option {other}\nusage: xe-view [--nand FILE] [--keys FILE] [--fuses FILE] [--paused] [--mute] [--lax] [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--renderer gpu|software] [--load FILE.state]");
                 std::process::exit(2);
             }
         }
@@ -160,8 +164,9 @@ fn main() -> eframe::Result {
                 }
             });
             let cfg = worker::Config { boot: cfg, card };
-            let worker = worker::spawn(cfg, resume, autorun, move || ctx.request_repaint());
-            Ok(Box::new(Viewer { worker, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))
+            let sound = sound::Sound::new(mute);
+            let worker = worker::spawn(cfg, resume, autorun, sound.queue.clone(), move || ctx.request_repaint());
+            Ok(Box::new(Viewer { worker, sound, nand_name, t0: std::time::Instant::now(), snap, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default() }))
         }),
     )
 }
@@ -192,6 +197,7 @@ const QUICK: &str = "user/out/quick.state";
 
 struct Viewer {
     worker: Worker,
+    sound: sound::Sound,
     nand_name: String,
     t0: std::time::Instant,
     /// Screenshot path and when to take it (seconds after start).
@@ -258,6 +264,13 @@ impl eframe::App for Viewer {
         if let Some(p) = ui.input(|i| i.raw.dropped_files.last().map(|f| f.path().to_path_buf())) {
             self.send(Cmd::Disc(Some(p)));
         }
+
+        let (mute, quieter, louder) = ui.input(|i| {
+            (i.key_pressed(egui::Key::M), i.key_pressed(egui::Key::Minus), i.key_pressed(egui::Key::Equals))
+        });
+        self.sound.mute ^= mute;
+        self.sound.volume = (self.sound.volume + 0.05 * (louder as i32 - quieter as i32) as f32).clamp(0.0, 1.0);
+        self.sound.update();
 
         // Keyboard.
         let (space, step, step_k, reset) = ui.input(|i| {
@@ -345,11 +358,12 @@ impl eframe::App for Viewer {
             });
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(12)).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Screen, "Screen");
                 ui.selectable_value(&mut self.tab, Tab::Machine, "Machine");
                 let (word, col) = if s.plugged { ("controller plugged in", TEAL) } else { ("no controller", DIM) };
                 ui.label(RichText::new(format!("{word} (P)")).size(11.0).color(col));
+                self.volume(ui);
                 self.drives(ui, &s.drives);
                 ui.label(RichText::new("Tab switches, F shows only the screen").size(11.0).color(DIM));
             });
@@ -422,6 +436,21 @@ impl Viewer {
             let note = format!("{}x{}  {:.1} frames per second", f.width, f.height, s.fps);
             p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, note, FontId::monospace(11.0), DIM);
         }
+    }
+
+    fn volume(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.sound.trouble {
+            ui.label(RichText::new("no sound").size(11.0).color(RED)).on_hover_text(e);
+            return;
+        }
+        let word = if self.sound.mute { "Unmute (M)" } else { "Mute (M)" };
+        if ui.small_button(word).clicked() {
+            self.sound.mute ^= true;
+        }
+        let show = |v: f64, _| format!("{:.0}%", 100.0 * v);
+        ui.spacing_mut().slider_width = 80.0;
+        ui.add_enabled(!self.sound.mute, egui::Slider::new(&mut self.sound.volume, 0.0..=1.0).custom_formatter(show))
+            .on_hover_text("Volume (- and =)");
     }
 
     fn drives(&self, ui: &mut egui::Ui, d: &worker::Drives) {

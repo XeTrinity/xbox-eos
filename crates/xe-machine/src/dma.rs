@@ -9,6 +9,9 @@ use xe_gpu::Graphics;
 pub trait Dma {
     fn get(&mut self, r: Range<usize>) -> Option<&[u8]>;
     fn get_mut(&mut self, r: Range<usize>) -> Option<&mut [u8]>;
+    /// All of memory, for a device that has first asked for each range it
+    /// uses with `get` or `get_mut`.
+    fn raw(&mut self) -> &mut [u8];
 }
 
 /// Plain memory, for tests.
@@ -18,6 +21,9 @@ impl Dma for Vec<u8> {
     }
     fn get_mut(&mut self, r: Range<usize>) -> Option<&mut [u8]> {
         self.as_mut_slice().get_mut(r)
+    }
+    fn raw(&mut self) -> &mut [u8] {
+        self
     }
 }
 
@@ -39,5 +45,8 @@ impl Dma for Shared<'_> {
             self.graphics.before_write(r.start, r.len(), self.ram);
         }
         self.ram.get_mut(r)
+    }
+    fn raw(&mut self) -> &mut [u8] {
+        self.ram
     }
 }

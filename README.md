@@ -18,7 +18,7 @@ which can be used with a controller. A hard drive can be formatted and holds
 profiles. PowerPC code is recompiled to host code, and drawing is done on the
 computer's graphics card or in software ([docs/GRAPHICS.md](docs/GRAPHICS.md)).
 
-Games do not run yet, and there is no sound.
+Sound plays. Games do not run yet.
 
 ## Layout
 
@@ -31,6 +31,7 @@ Games do not run yet, and there is no sound.
 | `xe-gpu` | Xenos GPU: shaders, textures, EDRAM and resolves, in software and on the graphics card |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
 | `xe-boot` | Builds a ready-to-boot machine from the user's files |
+| `xe-xma` | XMA audio decoder |
 | `xe-view` | The console in a window, with controller input and a look inside (egui) |
 | `xeos` | Command line |
 
@@ -58,6 +59,13 @@ A gamepad on the computer works as the console's controller, and so does the
 keyboard. `--renderer software` draws without the graphics card.
 `--save FILE.state` and `--load FILE.state` skip the boot. A state
 holds the console's memory, keys included, so treat it like the NAND dump.
+
+### Sound
+
+The viewer plays the console's sound: M mutes, `-` and `=` change the volume,
+`--mute` starts it silent. When the emulator runs slower than the console,
+sound comes late and long pieces have gaps. `xeos boot --wav FILE.wav` writes
+the same sound without either.
 
 ### Hard drive and discs
 

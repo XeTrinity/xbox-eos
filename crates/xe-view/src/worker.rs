@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::input::Controls;
+use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
 use xe_gpu::scanout::Front;
@@ -176,13 +177,19 @@ pub struct Worker {
     pub snap: Arc<Mutex<Snapshot>>,
 }
 
-pub fn spawn(cfg: Config, resume: Option<PathBuf>, autorun: bool, repaint: impl Fn() + Send + 'static) -> Worker {
+pub fn spawn(
+    cfg: Config,
+    resume: Option<PathBuf>,
+    autorun: bool,
+    sound: Arc<Mutex<Queue>>,
+    repaint: impl Fn() + Send + 'static,
+) -> Worker {
     let (tx, rx) = channel();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
     std::thread::Builder::new()
         .name("emulator".into())
-        .spawn(move || run(cfg, resume, autorun, rx, shared, repaint))
+        .spawn(move || run(cfg, resume, autorun, rx, shared, sound, repaint))
         .expect("spawn emulator thread");
     Worker { tx, snap }
 }
@@ -299,7 +306,15 @@ fn start_or_wait(
     }
 }
 
-fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
+fn run(
+    cfg: Config,
+    resume: Option<PathBuf>,
+    autorun: bool,
+    rx: Receiver<Cmd>,
+    shared: Arc<Mutex<Snapshot>>,
+    sound: Arc<Mutex<Queue>>,
+    repaint: impl Fn(),
+) {
     let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
     let cfg = Config { boot: BootConfig { hdd: None, disc: None, ..cfg.boot }, ..cfg };
     if let Some(p) = resume
@@ -318,7 +333,10 @@ fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, s
 
     loop {
         // Commands: block while idle, poll while running.
-        let cmd = if running && s.stop.is_none() {
+        let ahead = running && s.stop.is_none() && sound.lock().unwrap().full();
+        let cmd = if ahead {
+            rx.recv_timeout(Duration::from_millis(3)).ok()
+        } else if running && s.stop.is_none() {
             match rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -351,6 +369,7 @@ fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, s
                     swap_drives(&mut s, &mut new);
                     new.m.soc.dvd.unit.next = s.m.soc.dvd.unit.next.take();
                     s = new;
+                    sound.lock().unwrap().clear();
                     running = autorun;
                     window = (Instant::now(), 0);
                     frames = (Instant::now(), 0);
@@ -365,6 +384,8 @@ fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, s
                 Cmd::Load(p) => {
                     if let Err(e) = resume_from(&mut s, &cfg, &p) {
                         s.message = e;
+                    } else {
+                        sound.lock().unwrap().clear();
                     }
                     frames = (Instant::now(), s.m.soc.gpu.swaps);
                 }
@@ -382,10 +403,12 @@ fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, s
             }
         }
 
-        if running && s.stop.is_none() {
+        if running && !ahead && s.stop.is_none() {
             let t0 = Instant::now();
             let before = s.m.icount;
+            s.m.soc.audio.out.get_or_insert_default();
             let stop = s.m.run(slice, &[]);
+            sound.lock().unwrap().push(&s.m.soc.audio.out.take().unwrap_or_default());
             let ran = s.m.icount - before;
             let dt = t0.elapsed().as_secs_f64().max(1e-6);
             slice = ((slice as f64) * (0.025 / dt)).clamp(10_000.0, 5_000_000.0) as u64;
