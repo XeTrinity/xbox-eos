@@ -4990,15 +4990,12 @@ name = "xe-view"
 version = "0.1.0"
 dependencies = [
  "cpal",
- "dirs",
  "eframe",
  "gilrs",
  "image",
  "lucide-icons",
  "pollster 0.4.0",
  "rfd",
- "serde",
- "toml",
  "wgpu",
  "windows-sys 0.61.2",
  "xe-boot",

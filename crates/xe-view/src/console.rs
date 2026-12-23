@@ -89,11 +89,6 @@ impl Console {
         }
     }
 
-    /// Whether the drives' files are still in the hands of a machine.
-    pub fn holds_drives(&self) -> bool {
-        self.on() || self.leaving.is_some()
-    }
-
     pub fn send(&self, c: Cmd) {
         if let Some(w) = &self.worker {
             let _ = w.tx.send(c);

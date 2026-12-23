@@ -2,7 +2,9 @@
 //! their console's files.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,17 +16,6 @@ const FILE: &str = "settings.toml";
 pub struct Accent(pub [u8; 3]);
 
 impl Accent {
-    pub const ALL: [(&str, Accent); 8] = [
-        ("Blue", Accent([0x52, 0xA8, 0xFF])),
-        ("Violet", Accent([0xA7, 0x8B, 0xFA])),
-        ("Pink", Accent([0xF4, 0x72, 0xB6])),
-        ("Red", Accent([0xFF, 0x6B, 0x6B])),
-        ("Orange", Accent([0xFF, 0x98, 0x4A])),
-        ("Green", Accent([0x5C, 0xCB, 0x74])),
-        ("Teal", Accent([0x2D, 0xD4, 0xBF])),
-        ("White", Accent([0xED, 0xED, 0xED])),
-    ];
-
     /// The colour for text on it: near black or white, whichever stands out
     /// more.
     pub fn text(self) -> Accent {
@@ -36,7 +27,7 @@ impl Accent {
 
 impl Default for Accent {
     fn default() -> Self {
-        Self::ALL[0].1
+        Accent([0x52, 0xA8, 0xFF])
     }
 }
 
@@ -113,31 +104,39 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The settings in `home`. A file that cannot be understood is put aside,
-    /// so that the next change does not wipe it out.
+    /// The settings in `home`, and what went wrong with them.
     pub fn load(home: &Path) -> (Self, Option<String>) {
+        Self::read(home).unwrap_or_else(|e| (Default::default(), Some(e)))
+    }
+
+    /// A file that cannot be understood is put aside, so that the next change
+    /// does not wipe it out. One that cannot be opened is an error.
+    fn read(home: &Path) -> Result<(Self, Option<String>), String> {
         let path = home.join(FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            // Where the drive was before there were settings.
-            let old = Path::new("hdd.img");
-            let drive = home.join(old).exists().then(|| old.into());
-            return (Settings { drive, ..Default::default() }, None);
-        };
-        match toml::from_str(&text) {
-            Ok(s) => (s, None),
-            Err(e) => {
-                let aside = home.join("settings-unreadable.toml");
-                let _ = std::fs::rename(&path, &aside);
-                let what = format!("The settings could not be read and start afresh. The old file is {}. {}", aside.display(), e.message());
-                (Default::default(), Some(what))
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Where the drive was before there were settings.
+                let old = Path::new("hdd.img");
+                let drive = home.join(old).exists().then(|| old.into());
+                return Ok((Settings { drive, ..Default::default() }, None));
             }
-        }
+            Err(e) => return Err(format!("{} cannot be opened: {e}", path.display())),
+        };
+        toml::from_slice(&bytes).map(|s| (s, None)).or_else(|e| {
+            let aside = home.join("settings-unreadable.toml");
+            std::fs::rename(&path, &aside).map_err(|e| format!("{} cannot be read, nor put aside: {e}", path.display()))?;
+            let what = format!("The settings could not be read and start afresh. The old file is {}. {}", aside.display(), e.message());
+            Ok((Default::default(), Some(what)))
+        })
     }
 
     /// Change what is kept in `home` now. Another program of ours may have
     /// changed it since this one read it.
     pub fn change(home: &Path, with: impl FnOnce(&mut Self)) -> Result<Self, String> {
-        let (mut s, _) = Self::load(home);
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut s, _) = Self::read(home)?;
         with(&mut s);
         s.save(home).map(|()| s)
     }
@@ -148,6 +147,23 @@ impl Settings {
         self.folders.dedup();
     }
 
+    /// The hard drive in the console.
+    pub fn attached(&self, home: &Path) -> Option<PathBuf> {
+        self.drive.as_ref().map(|d| home.join(d))
+    }
+
+    /// Put this hard drive into the console, or none.
+    pub fn attach(&mut self, home: &Path, drive: Option<&Path>) {
+        self.drive = drive.map(|d| within(home, d));
+    }
+
+    /// List hard drives from anywhere.
+    pub fn add_drives(&mut self, home: &Path, drives: &[PathBuf]) {
+        self.drives.extend(drives.iter().map(|d| within(home, d)));
+        self.drives.sort();
+        self.drives.dedup();
+    }
+
     pub fn save(&self, home: &Path) -> Result<(), String> {
         let (path, part) = (home.join(FILE), home.join("settings.toml.part"));
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
@@ -156,6 +172,12 @@ impl Settings {
             .and_then(|()| std::fs::rename(&part, &path))
             .map_err(|e| format!("{}: {e}", path.display()))
     }
+}
+
+/// A path as the settings have it: from `home` if it is in there, so that the
+/// folder can be moved.
+fn within(home: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(home).unwrap_or(path).to_path_buf()
 }
 
 /// The user's folder: `user` next to the program, which makes it portable, or
@@ -177,6 +199,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changes_at_the_same_time_are_all_kept() {
+        let home = std::env::temp_dir().join(format!("xe-view-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let home = &home;
+                s.spawn(move || (0..10).for_each(|n| drop(Settings::change(home, |s| s.add_folders(vec![format!("{t}-{n}").into()])).unwrap())));
+            }
+        });
+        assert_eq!(Settings::load(&home).0.folders.len(), 40);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn settings_survive_and_unreadable_ones_are_kept() {
         let home = std::env::temp_dir().join(format!("xe-view-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -195,9 +231,15 @@ mod tests {
         std::fs::write(home.join(FILE), "volume = 0.5\nfrom_a_later_version = 1\n").unwrap();
         assert_eq!(Settings::load(&home).0.volume, 0.5);
 
-        std::fs::write(home.join(FILE), "volume = [").unwrap();
-        assert!(Settings::load(&home).1.is_some());
-        assert_eq!(std::fs::read_to_string(home.join("settings-unreadable.toml")).unwrap(), "volume = [");
+        for broken in [&b"volume = ["[..], b"volume = 0.5 # \xFF"] {
+            std::fs::write(home.join(FILE), broken).unwrap();
+            assert!(Settings::load(&home).1.is_some());
+            assert_eq!(std::fs::read(home.join("settings-unreadable.toml")).unwrap(), broken);
+        }
+
+        std::fs::create_dir(home.join(FILE)).unwrap();
+        assert!(Settings::load(&home).1.is_some(), "it is there, but cannot be opened");
+        assert!(Settings::change(&home, |_| panic!("would lose what is in it")).is_err());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

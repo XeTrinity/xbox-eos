@@ -1,10 +1,9 @@
 //! The console's bar: what is in it, how it does, and everything that can be
-//! done with it. It lies over the top of the picture, and at the foot of the
-//! app's other pages.
+//! done with it.
 
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use crate::app::{Act, Page};
+use crate::app::Act;
 use crate::console::Console;
 use crate::sound::Sound;
 use crate::theme::{self, BAD, GOOD, GROUND, INK, Icon, LINE, MUTED, WARN};
@@ -14,15 +13,9 @@ pub const HEIGHT: f32 = 44.0;
 
 pub struct Facts<'a> {
     pub console: &'a Console,
-    /// The disc that is in, or goes in when the console starts.
     pub disc: Option<&'a str>,
     pub drive: Option<&'a str>,
     pub gamepad: Option<&'a str>,
-    /// Whether the picture is what the window shows now.
-    pub watching: bool,
-    /// Whether the window has nothing but the console.
-    pub alone: bool,
-    pub ready: bool,
     pub fullscreen: bool,
 }
 
@@ -30,19 +23,13 @@ pub fn show(ui: &mut Ui, f: &Facts, sound: &mut Sound) -> Vec<Act> {
     let mut acts = Vec::new();
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0.0, GROUND);
-    let edge = if f.watching { rect.bottom() - 0.5 } else { rect.top() + 0.5 };
-    ui.painter().hline(rect.x_range(), edge, egui::Stroke::new(1.0, LINE));
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, LINE));
     let inner = rect.shrink2(vec2(8.0, 0.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         tools(ui, f, sound, rect.width() > 900.0, &mut acts);
         let left = Rect::from_min_max(inner.min, pos2(ui.min_rect().left() - 12.0, inner.bottom()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            if f.watching && !f.alone && theme::tool(ui, Icon::ArrowLeft, "Back to the library", true).clicked() {
-                acts.push(Act::Go(Page::Library));
-            }
-            state(ui, f);
-        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| state(ui, f));
     });
     acts
 }
@@ -57,7 +44,6 @@ fn state(ui: &mut Ui, f: &Facts) {
     let c = f.console;
     let (word, color): (String, Color32) = match c.snap.state {
         _ if c.trouble().is_some() => ("Stopped".into(), BAD),
-        _ if !c.on() => (if f.ready { "Off".into() } else { "Not set up".into() }, MUTED),
         RunState::Paused => ("Paused".into(), WARN),
         RunState::Running if c.has_picture() => (format!("{:.0}%", 100.0 * c.snap.speed), GOOD),
         _ => ("Starting".into(), WARN),
@@ -80,23 +66,14 @@ fn tool(ui: &mut Ui, acts: &mut Vec<Act>, icon: Icon, name: &str, enabled: bool,
 /// From the right to the left.
 fn tools(ui: &mut Ui, f: &Facts, sound: &mut Sound, wide: bool, acts: &mut Vec<Act>) {
     let c = f.console;
-    let on = c.on();
-    let alive = on && c.trouble().is_none();
+    let alive = c.trouble().is_none();
 
-    if on {
-        tool(ui, acts, Icon::Power, "Turn the console off", true, Act::AskStop);
-    } else {
-        tool(ui, acts, Icon::Power, "Turn the console on", f.ready, Act::StartTray);
-    }
+    tool(ui, acts, Icon::Power, "Turn the console off", true, Act::AskStop);
     divide(ui);
     more(ui, f, acts);
-    if f.watching {
-        let (icon, name) = if f.fullscreen { (Icon::Minimize, "Leave full screen (F11)") } else { (Icon::Maximize, "Full screen (F11)") };
-        tool(ui, acts, icon, name, true, Act::Fullscreen);
-        tool(ui, acts, Icon::Gauge, "Frame times (F3)", on, Act::Stats);
-    } else if on {
-        tool(ui, acts, Icon::Maximize, "Back to the picture", true, Act::Watch);
-    }
+    let (icon, name) = if f.fullscreen { (Icon::Minimize, "Leave full screen (F11)") } else { (Icon::Maximize, "Full screen (F11)") };
+    tool(ui, acts, icon, name, true, Act::Fullscreen);
+    tool(ui, acts, Icon::Gauge, "Frame times (F3)", true, Act::Stats);
     divide(ui);
     if wide {
         ui.add_space(4.0);
@@ -115,14 +92,11 @@ fn tools(ui: &mut Ui, f: &Facts, sound: &mut Sound, wide: bool, acts: &mut Vec<A
         acts.push(Act::Keep);
     }
     disc(ui, f, acts);
-    if !f.watching {
-        return;
-    }
     divide(ui);
-    tool(ui, acts, Icon::History, "Quick load (F9)", on, Act::Load);
+    tool(ui, acts, Icon::History, "Quick load (F9)", true, Act::Load);
     tool(ui, acts, Icon::Save, "Quick save (F5)", alive, Act::Save);
     divide(ui);
-    tool(ui, acts, Icon::RotateCcw, "Restart the console", on, Act::AskRestart);
+    tool(ui, acts, Icon::RotateCcw, "Restart the console", true, Act::AskRestart);
     let paused = c.snap.state == RunState::Paused;
     tool(ui, acts, if paused { Icon::Play } else { Icon::Pause }, if paused { "Go on (F8)" } else { "Pause (F8)" }, alive, Act::TogglePause);
 }
@@ -154,7 +128,7 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
         ui.separator();
         for (enabled, text, key, act) in [
             (f.console.has_picture(), "Use this picture in the library", "", Act::Cover),
-            (f.console.on(), "Developer view", "F12", Act::Developer),
+            (true, "Developer view", "F12", Act::Developer),
         ] {
             if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(RichText::new(key).color(MUTED))).clicked() {
                 acts.push(act);
@@ -164,7 +138,7 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
 }
 
 fn disc(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
-    let open = f.console.on() && f.console.snap.drives.tray_open;
+    let open = f.console.snap.drives.tray_open;
     let r = theme::tool(ui, Icon::Disc3, "Disc", true);
     if open {
         ui.painter().hline(r.rect.shrink(8.0).x_range(), r.rect.bottom() - 3.0, egui::Stroke::new(2.0, WARN));
@@ -179,7 +153,7 @@ fn disc(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
         if ui.add_enabled(f.disc.is_some(), egui::Button::new("Take the disc out")).clicked() {
             acts.push(Act::TakeOut);
         }
-        if f.console.on() && ui.button(if open { "Close the tray" } else { "Open the tray" }).clicked() {
+        if ui.button(if open { "Close the tray" } else { "Open the tray" }).clicked() {
             acts.push(Act::Eject);
         }
     });

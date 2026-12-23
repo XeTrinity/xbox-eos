@@ -3,10 +3,13 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
+
+use crate::drives::Drives;
+use crate::{Home, lock};
 
 /// Told to the page when the console goes on or off. With it goes what the
 /// console said last, if it broke down.
@@ -30,28 +33,18 @@ fn program() -> Result<PathBuf, String> {
     beside.into_iter().chain(built).find(|p| p.is_file()).ok_or_else(|| format!("{name} is missing. It belongs next to the launcher."))
 }
 
-pub fn command(home: &Path) -> Result<Command, String> {
-    let mut c = Command::new(program()?);
-    c.arg("--user").arg(home);
-    Ok(c)
-}
-
 impl Console {
-    fn lock(&self) -> MutexGuard<'_, Option<Running>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn on(&self) -> bool {
+        lock(&self.0).is_some()
     }
 
-    pub fn running(&self) -> Option<Running> {
-        self.lock().clone()
-    }
-
-    pub fn start(&self, app: AppHandle, home: &Path, disc: Option<PathBuf>) -> Result<(), String> {
-        let mut running = self.lock();
+    fn start(&self, app: AppHandle, home: &Path, disc: Option<PathBuf>) -> Result<(), String> {
+        let mut running = lock(&self.0);
         if running.is_some() {
             return Err("The console is on already. Turn it off to start another game.".into());
         }
-        let mut c = command(home)?;
-        c.arg("--console").stderr(Stdio::piped());
+        let mut c = Command::new(program()?);
+        c.arg("--user").arg(home).stderr(Stdio::piped());
         if let Some(d) = &disc {
             c.arg("--disc").arg(d);
         }
@@ -71,9 +64,27 @@ impl Console {
                 }
             }
             let well = child.wait().is_ok_and(|s| s.success());
-            *me.lock() = None;
+            *lock(&me.0) = None;
             let _ = app.emit(CHANGED, (!well).then(|| String::from_utf8_lossy(&said).trim().to_string()));
         });
         Ok(())
     }
+}
+
+/// Start the console, with a disc or without.
+#[tauri::command(async)]
+pub fn play(app: AppHandle, home: State<'_, Home>, console: State<'_, Console>, drives: State<'_, Drives>, disc: Option<PathBuf>) -> Result<(), String> {
+    if drives.busy() {
+        return Err("Wait until the work on the hard drive is done.".into());
+    }
+    // The console cannot open its drive while this program has it open. Once the
+    // console is on, nothing here touches that drive.
+    let _looking = lock(&drives.looking);
+    console.start(app, &home.0, disc)
+}
+
+/// The disc the console was started with, if it is on.
+#[tauri::command]
+pub fn running(console: State<'_, Console>) -> Option<Running> {
+    lock(&console.0).clone()
 }

@@ -29,12 +29,12 @@ This makes two programs: the console, `target/release/xe-view`, and the launcher
 `launcher/src-tauri/target/release/xbox-eos` (both `.exe` on Windows). Open the
 launcher with a double click. To keep them somewhere else, put both in one folder.
 
-The launcher has your games. The console runs in a window of its own. Hard
-drives, console files and settings still open in a separate window too.
+The launcher has your games, hard drives, console files and settings. The console
+runs in a window of its own.
 
 ### 1. Set up your console
 
-"Set up your console" asks for your console's files. Drop the folder with your
+"Set up your console" opens the console files page. Drop the folder with your
 backups on it. Every file is looked at, and the page says what is right, what is wrong
 and what is still missing.
 
@@ -62,8 +62,8 @@ plugged in. On the keyboard:
 | D-pad | Arrow keys | | Triggers | E, U |
 
 The settings page has a controller that shows what you press, and changes any of
-these before you start the console. It also has the accent colour of
-the launcher and the console's window.
+these before you start the console. It also has the accent colour, full screen,
+and what to turn off if a game misbehaves.
 
 Move the mouse, or press Esc, for the bar at the top of the console's window. It
 pauses, restarts, saves and loads, changes the disc, sets the volume and turns the
@@ -140,13 +140,13 @@ to host code, and drawing is done on the graphics card or in software.
 | `xe-nand` | NAND images: spare/EDC, header, keyvault, boot chain decryption |
 | `xe-gpu` | Xenos GPU: shaders, textures, EDRAM and resolves, in software and on the graphics card |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
-| `xe-boot` | Builds a ready-to-boot machine from the user's files; the library and the settings |
+| `xe-boot` | Builds a ready-to-boot machine from the user's files; the library, hard drives, controls and settings |
 | `xe-xma` | XMA audio decoder |
-| `xe-view` | The console in a window, and the pages for its files, drives and settings (egui) |
+| `xe-view` | The console in a window (egui) |
 | `xeos` | Command line |
 
 `launcher/` is the launcher: Tauri, React and Base UI. It is a workspace of its
-own, so the rest builds without web tools. It starts `xe-view --console`. Build it
+own, so the rest builds without web tools. It starts `xe-view`. Build it
 with `bun tauri build`; what a plain `cargo build` makes looks for a development
 server. `bun tauri dev` runs it with changes shown at once.
 
@@ -168,8 +168,8 @@ target/release/xeos disk install user/hdd.img PACKAGE
 target/release/xe-view --hdd user/hdd.img --disc FILE.iso   # straight into the console
 ```
 
-`xe-view --help` lists its options. With one about the console (`--disc`, `--hdd`,
-`--load`, `--boot` and so on) it starts the console at once.
+`xe-view` starts the console with what the launcher has set up; `--help` lists
+options that change that for once.
 
 `xeos boot` stops at the first access to hardware that is not emulated and names
 the device, unless `--lax` is given. The app goes on by default, and stops with

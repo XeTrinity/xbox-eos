@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui::Context;
-use rfd::{AsyncFileDialog, FileHandle};
+use rfd::AsyncFileDialog;
 
 pub struct Job<T>(Receiver<T>);
 
@@ -37,25 +37,11 @@ pub fn take<T: Send + 'static>(slot: &mut Option<Job<T>>) -> Option<T> {
     done
 }
 
-pub type Picked = Job<Vec<PathBuf>>;
+pub type Picked = Job<Option<PathBuf>>;
 
-fn paths(all: Option<Vec<FileHandle>>) -> Vec<PathBuf> {
-    all.unwrap_or_default().iter().map(|f| f.path().to_path_buf()).collect()
-}
-
-// The dialogs are made on the window's thread, as macOS wants, and waited for
-// on another.
-
-pub fn pick_folder(ctx: &Context, frame: &eframe::Frame, title: &str) -> Picked {
-    let picked = AsyncFileDialog::new().set_parent(frame).set_title(title).pick_folder();
-    Job::new(ctx, move || paths(pollster::block_on(picked).map(|f| vec![f])))
-}
-
-pub fn pick_files(ctx: &Context, frame: &eframe::Frame, title: &str, kinds: &[(&str, &[&str])]) -> Picked {
-    let mut dialog = AsyncFileDialog::new().set_parent(frame).set_title(title);
-    for (name, endings) in kinds {
-        dialog = dialog.add_filter(*name, endings);
-    }
-    let picked = dialog.pick_files();
-    Job::new(ctx, move || paths(pollster::block_on(picked)))
+pub fn pick_file(ctx: &Context, frame: &eframe::Frame, title: &str, (name, endings): (&str, &[&str])) -> Picked {
+    // The dialog is made on the window's thread, as macOS wants, and waited for
+    // on another.
+    let picked = AsyncFileDialog::new().set_parent(frame).set_title(title).add_filter(name, endings).pick_file();
+    Job::new(ctx, move || pollster::block_on(picked).map(|f| f.path().to_path_buf()))
 }

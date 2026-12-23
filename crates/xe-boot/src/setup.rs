@@ -1,6 +1,7 @@
 //! Works out what the files and typed keys a user brings are, whether they
 //! belong together, and what is still missing to start their console.
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 use xe_crypto::parse_hex;
@@ -46,6 +47,8 @@ pub struct Collection {
     fuses: Vec<[u64; 12]>,
     security_values: Vec<u64>,
     rom_pubkey: Option<Vec<u8>>,
+    /// How many of the backups and security values are of the console in use.
+    settled: (usize, usize),
     /// What each file that was of use is, in the order they came.
     pub found: Vec<(PathBuf, String)>,
     /// Files that look right and are not, with the reason.
@@ -288,7 +291,11 @@ impl Collection {
         if !what.is_empty() {
             return Ok(what.join(", "));
         }
-        let digits = parse_hex(text).map_err(|_| "A key has only the digits 0 to 9 and the letters A to F.".to_string())?.len() * 2;
+        let written = text.trim().trim_start_matches("0x").chars().filter(|c| !c.is_whitespace());
+        if written.clone().any(|c| !c.is_ascii_hexdigit()) {
+            return Err("A key has only the digits 0 to 9 and the letters A to F.".into());
+        }
+        let digits = written.count();
         self.bare(text, Label::Typed).map(str::to_string).ok_or_else(|| {
             format!("That has {digits} digits. The CPU key and the 1BL key have 32, the security value has 16.")
         })
@@ -311,6 +318,13 @@ impl Collection {
         if self.backups.iter().any(|b| opens_loader(&b.nand, &key)) { Some("1BL key") } else { Some("key") }
     }
 
+    /// What is here so far is the console in use. What comes next may be about
+    /// another.
+    pub fn settle(&mut self) {
+        self.settled = (self.backups.len(), self.security_values.len());
+        self.found.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.backups.is_empty() && self.keys.is_empty() && self.fuses.is_empty() && self.security_values.is_empty()
     }
@@ -327,7 +341,7 @@ impl Collection {
         let opens = |b: &Backup| cpu_keys.iter().any(|k| opens_keyvault(&b.nand.image, &b.nand.header, k));
         let backup = (0..self.backups.len()).min_by_key(|&i| {
             let b = &self.backups[i];
-            (!opens(b), b.odd_size, made(b), b.damaged, i)
+            (!opens(b), b.odd_size, made(b), b.damaged, Reverse(i))
         });
         let b = backup.map(|i| &self.backups[i]);
         let cpu = b.and_then(|b| cpu_keys.iter().find(|k| opens_keyvault(&b.nand.image, &b.nand.header, k)));
@@ -373,7 +387,10 @@ impl Collection {
             }
             _ => State::Missing,
         };
-        let security = self.security_values.last().copied();
+        // A console's own value is of no use to another.
+        let (backups, values) = self.settled;
+        let another = cpu.is_some_and(|k| backups > 0 && !self.backups[..backups].iter().any(|b| opens_keyvault(&b.nand.image, &b.nand.header, k)));
+        let security = self.security_values[if another { values } else { 0 }..].last().copied();
         Verdict {
             nand,
             fuses,
@@ -473,8 +490,45 @@ mod tests {
         assert_eq!(c.text(&format!("cpu_key = \"{hex}\"\nonebl_key = \"{hex}\"\nsecurity_value = \"0011223344556677\"")).len(), 3);
         assert_eq!(c.text(&format!("Your DVD key : {hex} Your 1BL key : {hex}")), ["1BL key"]);
         assert!(c.typed("0011").is_err());
+        assert!(c.typed(&"1".repeat(31)).unwrap_err().contains("31 digits"), "a digit was missed");
         assert!(c.typed("not a key").is_err());
         assert_eq!(c.typed("00 11 22 33 44 55 66 77").unwrap(), "security value");
+    }
+
+    /// A backup with nothing in it but what tells one console from another.
+    fn backup(cpu: &Key, made: u8) -> Vec<u8> {
+        let mut img = vec![0; 0x4_0000];
+        img[..4].copy_from_slice(&[0xFF, 0x4F, 7, made]);
+        img[8..12].copy_from_slice(&0x8000u32.to_be_bytes());
+        for at in [0x60, 0x6C] {
+            img[at..at + 4].copy_from_slice(&0x4000u32.to_be_bytes());
+        }
+        img[0x4000..0x8000].copy_from_slice(&xe_nand::kv::encrypt(&[0; 0x4000], cpu));
+        img[0x8000..0x8004].copy_from_slice(b"CB\x04\xD2");
+        img[0x8008..0x800C].copy_from_slice(&0x40u32.to_be_bytes());
+        img[0x800C..0x8010].copy_from_slice(&0x400u32.to_be_bytes());
+        img
+    }
+
+    #[test]
+    fn another_console_takes_the_place_of_the_one_in_use() {
+        let (old, new) = ([0x11; 16], [0x22; 16]);
+        let bring = |c: &mut Collection, cpu: &Key, made: u8| {
+            c.backup(Path::new("nand.bin"), backup(cpu, made)).unwrap();
+            c.keys.push((Label::Cpu, *cpu));
+        };
+        let mut c = Collection::default();
+        bring(&mut c, &old, 1);
+        c.security_values.push(5);
+        c.settle();
+
+        bring(&mut c, &old, 2);
+        assert_eq!(c.verdict().keys.security_value, Some(5), "the same console, read again");
+        bring(&mut c, &new, 1);
+        let v = c.verdict();
+        assert_eq!((v.keys.cpu, v.keys.security_value), (Some(new), None), "that value was the old console's");
+        c.security_values.push(6);
+        assert_eq!(c.verdict().keys.security_value, Some(6));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
+pub mod controls;
+pub mod drives;
 pub mod games;
 pub mod settings;
 pub mod setup;
@@ -61,6 +63,11 @@ impl Default for BootConfig {
 }
 
 impl BootConfig {
+    /// Whether the console's files are there.
+    pub fn complete(&self) -> bool {
+        self.nand.exists() && self.keys.exists() && self.fuses.exists()
+    }
+
     /// The console whose files are in `dir`.
     pub fn in_folder(dir: &Path) -> Self {
         BootConfig {

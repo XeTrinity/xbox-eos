@@ -1,4 +1,4 @@
-//! How the app looks: black, white and greys, square corners and thin lines.
+//! How the console's window looks: black, white and greys, square corners and thin lines.
 //! A colour always means something. The launcher has the same values in
 //! `launcher/src/app.css`.
 
@@ -16,7 +16,6 @@ pub const RAISED: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
 pub const LINE: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A);
 pub const INK: Color32 = Color32::from_rgb(0xED, 0xED, 0xED);
 pub const MUTED: Color32 = Color32::from_rgb(0x9A, 0x9A, 0x9A);
-pub const BLUE: Color32 = Color32::from_rgb(0x52, 0xA8, 0xFF);
 pub const GOOD: Color32 = Color32::from_rgb(0x62, 0xC0, 0x73);
 pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xB2, 0x24);
 pub const BAD: Color32 = Color32::from_rgb(0xFF, 0x61, 0x66);
@@ -135,20 +134,6 @@ pub fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).font(bold(14.0)).color(on_accent())).fill(accent()).min_size(vec2(0.0, 32.0))
 }
 
-/// A part of a page that stands out from its ground.
-pub fn sheet<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(CORNER)
-        .inner_margin(egui::Margin::symmetric(18, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
-}
-
 /// The icon in the middle of `at`, as wide as that is.
 pub fn icon(p: &Painter, at: Rect, icon: Icon, color: Color32) {
     let font = FontId::new(at.width().min(at.height()), FontFamily::Name("icons".into()));
@@ -208,17 +193,6 @@ pub fn menu_note(ui: &mut Ui, which: Icon, text: &str) {
 /// on hover then.
 pub fn clipped(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
     ui.add(egui::Label::new(text).truncate())
-}
-
-/// A size as drives and files have it on the box.
-pub fn bytes(n: u64) -> String {
-    match n as f64 {
-        n if n >= 99.5e9 => format!("{:.0} GB", n / 1e9),
-        n if n >= 1e9 => format!("{:.1} GB", n / 1e9),
-        n if n >= 1e6 => format!("{:.0} MB", n / 1e6),
-        n if n >= 1e3 => format!("{:.0} KB", n / 1e3),
-        n => format!("{n} bytes"),
-    }
 }
 
 /// Text painted into a place, cut to `width`. Returns where it ended up.

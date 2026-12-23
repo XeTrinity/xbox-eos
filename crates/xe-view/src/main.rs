@@ -1,22 +1,17 @@
-//! xe-view: the app. Without arguments it opens on the user's library; see
-//! [`USAGE`] for the rest.
+//! xe-view: the console in a window. The launcher starts it, or the command
+//! line does; see [`USAGE`].
 
-// A release build opened from the desktop has no terminal.
+// The launcher has no terminal to give it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod bar;
+mod bench;
 mod console;
-mod drives;
 mod input;
 mod job;
-mod library;
-mod bench;
 mod machine;
-mod options;
-mod pad_view;
 mod perf;
-mod setup;
 mod sound;
 mod theme;
 mod worker;
@@ -29,15 +24,13 @@ use xe_gpu::host;
 const USAGE: &str = "\
 xe-view: the console in a window
 
-Without options it opens on your library. These start the console at once:
+It starts your console as the launcher has set it up. Options for this once:
   FILE.iso             with this disc in the drive (or: --disc FILE.iso)
   --hdd FILE           with this hard drive; --hdd-scratch leaves its file as it
                        is, and keeps what the console writes in saved states
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
-  --boot               as it is
-  --console            in a window of its own, without the other pages
   --paused             but do not let it run yet
   --one-thread         with the CPU threads taking turns, so that runs repeat
   --strict             and stop at the first access to missing hardware
@@ -50,14 +43,11 @@ Without options it opens on your library. These start the console at once:
   --renderer software  draw without the graphics card (or: gpu)
   --mute               no sound this time
   --stats small|full   show frame times over the picture, as F3 does
-  --look PATH          (again and again) give the console page these files
   --user DIR           keep settings and console files there
   --cache DIR          keep translated code and shaders there instead of in the user's folder
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
-  --page library|drives|console|settings  --size WIDTHxHEIGHT
-                       open the window there and like that; with a page, the console
-                       waits to be started";
+  --size WIDTHxHEIGHT  open the window like that";
 
 /// What the command line asks for.
 #[derive(Default)]
@@ -71,10 +61,6 @@ pub struct Options {
     pub hdd_scratch: bool,
     pub disc: Option<PathBuf>,
     pub resume: Option<PathBuf>,
-    /// Start the console at once.
-    pub start: bool,
-    /// Be nothing but the console; the launcher has the rest.
-    pub alone: bool,
     pub paused: bool,
     pub mute: bool,
     pub software: bool,
@@ -84,9 +70,6 @@ pub struct Options {
     pub stats: perf::Panel,
     pub script: Vec<(f64, String, i32)>,
     pub bench: Option<bench::Bench>,
-    /// Files to look at on the console page.
-    pub look: Vec<PathBuf>,
-    pub page: Option<app::Page>,
     pub size: Option<[f32; 2]>,
     pub snap: Option<(String, f32)>,
 }
@@ -99,7 +82,6 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let seconds = |s: String| s.parse::<f32>().map_err(|_| format!("{s} is not a number of seconds"));
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
-        let mut starts = true;
         match a.as_str() {
             "--nand" => o.nand = Some(value()?.into()),
             "--keys" => o.keys = Some(value()?.into()),
@@ -108,12 +90,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--hdd-scratch" => o.hdd_scratch = true,
             "--disc" => o.disc = Some(value()?.into()),
             "--load" => o.resume = Some(value()?.into()),
-            "--boot" => {}
-            "--console" => o.alone = true,
             "--paused" => o.paused = true,
             "--one-thread" => o.one_thread = true,
-            // What used to be asked for with --lax is the rule now.
-            "--lax" => {}
+            // What used to be asked for with these is the rule now.
+            "--lax" | "--boot" => {}
             "--strict" => o.strict = true,
             "--dev" => o.developer = true,
             "--bench" => length = Some(seconds(value()?)?),
@@ -128,44 +108,25 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 o.script = value()?.split(',').map(event).collect::<Option<_>>().ok_or("--pad needs SECONDS:NAME=TO,...")?;
             }
             iso if !iso.starts_with('-') && iso.to_lowercase().ends_with(".iso") => o.disc = Some(iso.into()),
-            other => {
-                starts = false;
-                match other {
-                    "--mute" => o.mute = true,
-                    "--stats" => o.stats = if value()? == "small" { perf::Panel::Small } else { perf::Panel::Full },
-                    "--renderer" => match value()?.as_str() {
-                        "gpu" => {}
-                        "software" => o.software = true,
-                        other => return Err(format!("--renderer {other}: gpu or software")),
-                    },
-                    "--look" => o.look.push(value()?.into()),
-                    "--user" => o.home = value()?.into(),
-                    "--cache" => o.cache = Some(value()?.into()),
-                    "--snap" => o.snap = Some((value()?, 0.0)),
-                    "--after" => after = seconds(value()?)?,
-                    "--page" => {
-                        o.page = Some(match value()?.as_str() {
-                            "library" => app::Page::Library,
-                            "console" => app::Page::Setup,
-                            "drives" => app::Page::Drives,
-                            "settings" => app::Page::Settings,
-                            other => return Err(format!("there is no page {other}")),
-                        })
-                    }
-                    "--size" => {
-                        let size = value()?;
-                        let numbers = size.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
-                        o.size = Some(numbers.ok_or("--size needs WIDTHxHEIGHT")?);
-                    }
-                    _ => return Err(format!("unknown option {other}\n\n{USAGE}")),
-                }
+            "--mute" => o.mute = true,
+            "--stats" => o.stats = if value()? == "small" { perf::Panel::Small } else { perf::Panel::Full },
+            "--renderer" => match value()?.as_str() {
+                "gpu" => {}
+                "software" => o.software = true,
+                other => return Err(format!("--renderer {other}: gpu or software")),
+            },
+            "--user" => o.home = value()?.into(),
+            "--cache" => o.cache = Some(value()?.into()),
+            "--snap" => o.snap = Some((value()?, 0.0)),
+            "--after" => after = seconds(value()?)?,
+            "--size" => {
+                let size = value()?;
+                let numbers = size.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
+                o.size = Some(numbers.ok_or("--size needs WIDTHxHEIGHT")?);
             }
+            other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
-        o.start |= starts;
     }
-    // Then the console is started from there, by hand.
-    o.start &= o.page.is_none();
-    o.alone &= o.start;
     o.bench = length.map(|l| bench::Bench::new(l, warm, out));
     if let Some(s) = &mut o.snap {
         s.1 = after;
@@ -264,18 +225,11 @@ mod tests {
     }
 
     #[test]
-    fn only_options_about_the_console_start_it() {
-        assert!(!options("").unwrap().start);
-        assert!(!options("--mute --renderer software --stats small").unwrap().start);
-        let dropped = options("D:/Games/One.ISO").unwrap();
-        assert!(dropped.start && dropped.disc == Some("D:/Games/One.ISO".into()));
-        assert!(!options("--page library --snap a.png --after 2").unwrap().start);
-        let o = options("--lax --hdd a.img --disc b.iso --after 3 --snap c.png").unwrap();
-        assert!(o.start);
+    fn the_command_line_is_understood() {
+        assert_eq!(options("D:/Games/One.ISO").unwrap().disc, Some("D:/Games/One.ISO".into()));
+        let o = options("--lax --hdd a.img --disc b.iso --after 3 --snap c.png --size 800x600").unwrap();
         assert_eq!((o.hdd, o.disc, o.snap), (Some("a.img".into()), Some("b.iso".into()), Some(("c.png".into(), 3.0))));
-        assert!(!options("--disc b.iso --page library").unwrap().start);
-        assert!(options("--console").unwrap().alone);
-        assert!(!options("--console --page drives").unwrap().alone);
+        assert_eq!(o.size, Some([800.0, 600.0]));
         assert!(options("--disc").is_err());
         assert!(options("--bogus").is_err());
     }

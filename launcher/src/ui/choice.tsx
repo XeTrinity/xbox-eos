@@ -1,15 +1,16 @@
 import { Toggle } from "@base-ui/react/toggle";
 import { ToggleGroup } from "@base-ui/react/toggle-group";
+import clsx from "clsx";
 import type { LucideIcon } from "lucide-react";
 
 type Props<T extends string> = {
   name: string;
   value: T;
-  options: { value: T; name: string; icon: LucideIcon }[];
+  options: { value: T; name: string; icon?: LucideIcon }[];
   onChange: (value: T) => void;
 };
 
-/** One of a few, each an icon. */
+/** One of a few, each an icon or else its name. */
 export function Choice<T extends string>({ name, value, options, onChange }: Props<T>) {
   return (
     <ToggleGroup
@@ -24,10 +25,13 @@ export function Choice<T extends string>({ name, value, options, onChange }: Pro
           key={value}
           value={value}
           aria-label={name}
-          title={name}
-          className="flex w-7 items-center justify-center rounded-ui text-muted hover:text-ink data-pressed:bg-raised data-pressed:text-accent"
+          title={Icon && name}
+          className={clsx(
+            "flex items-center justify-center rounded-ui text-[13px] text-muted hover:text-ink data-pressed:bg-raised",
+            Icon ? "w-7 data-pressed:text-accent" : "px-2.5 data-pressed:text-ink",
+          )}
         >
-          <Icon className="size-3.5" />
+          {Icon ? <Icon className="size-3.5" /> : name}
         </Toggle>
       ))}
     </ToggleGroup>
