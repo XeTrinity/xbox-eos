@@ -32,7 +32,7 @@ use rustc_hash::FxHashMap;
 use wgpu::*;
 
 pub use device::{Card, descriptor, rank, suits};
-pub use pages::Pages;
+pub use pages::{Claims, Held, Pages, Slots};
 
 use back::{Back, Batch, Count, Slot, What, Work};
 use crate::draw::{self, Indices, Offset, Resolve, Window, bits, reg, sbits};
@@ -96,6 +96,8 @@ pub struct Host {
     counting: bool,
     /// Counts on their way to places in memory, oldest first.
     reports: Vec<(usize, Receiver<Count>)>,
+    /// What was copied since [`Host::begin_beside`], and as what.
+    beside: Option<(Vec<Range<usize>>, Vec<u8>)>,
     batch: Batch,
     batches: Option<SyncSender<Batch>>,
     spare: Receiver<Batch>,
@@ -122,6 +124,7 @@ impl Host {
             pipelines: Default::default(),
             counting: false,
             reports: Vec::new(),
+            beside: None,
             batch: Batch::default(),
             batches: Some(batches),
             spare,
@@ -192,8 +195,28 @@ impl Host {
         self.pages.stale(at, len, |r| {
             let from = b.bytes.len();
             b.bytes.extend_from_slice(&ram[r.clone()]);
+            if let Some((ranges, bytes)) = &mut self.beside {
+                ranges.push(r.clone());
+                bytes.extend_from_slice(&b.bytes[from..]);
+            }
             b.work.push(Work::Write { at: r.start, data: from..b.bytes.len() });
         });
+    }
+
+    /// See [`crate::Graphics::begin_beside`].
+    pub fn begin_beside(&mut self) {
+        self.beside.get_or_insert_default();
+    }
+
+    /// Whoever had a pointer to a page before it was copied could write there
+    /// unnoticed until now. Such a copy does not count.
+    pub fn end_beside(&mut self, ram: &[u8]) {
+        let Some((ranges, bytes)) = self.beside.take() else { return };
+        for (at, copy) in ranges.into_iter().flat_map(|r| r.step_by(pages::PAGE)).zip(bytes.chunks(pages::PAGE)) {
+            if ram[at..at + pages::PAGE] != *copy {
+                self.pages.outdated(at);
+            }
+        }
     }
 
     fn upload_texture(&mut self, constant: &[u32; 6], t: &Texture, ram: &[u8]) {

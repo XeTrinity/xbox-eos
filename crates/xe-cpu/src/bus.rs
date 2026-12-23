@@ -31,8 +31,10 @@ pub trait Bus {
 
     /// The host address of the 4 KB page of plain memory at `addr`, for
     /// recompiled code to use directly. None sends every access to `read`
-    /// and `write`.
-    fn ram_page(&mut self, _addr: u64, _write: bool) -> Option<*mut u8> {
+    /// and `write`. The pointer goes into this slot of [`Thread::fast`].
+    ///
+    /// [`Thread::fast`]: crate::Thread::fast
+    fn ram_page(&mut self, _addr: u64, _write: bool, _slot: usize) -> Option<*mut u8> {
         None
     }
     /// Where in RAM code fetched from `addr` lives, if it does.
@@ -132,7 +134,7 @@ impl Bus for FlatRam {
         self.mem[r].copy_from_slice(data);
         Ok(())
     }
-    fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
+    fn ram_page(&mut self, addr: u64, write: bool, _slot: usize) -> Option<*mut u8> {
         let r = self.range(addr & !0xFFF, 0x1000, write).ok()?;
         Some(self.mem[r].as_mut_ptr())
     }

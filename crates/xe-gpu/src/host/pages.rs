@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering::*};
 
 const SHIFT: u32 = 12;
 pub const PAGE: usize = 1 << SHIFT;
@@ -25,9 +25,50 @@ pub struct Pages {
     pub clock: u32,
     /// Pages that memory does not have yet.
     pub pending: u32,
-    /// Pages got a state since this was last cleared, so the CPU must not
-    /// keep pointers to them.
-    pub claimed: bool,
+    claims: Claims,
+    slots: Arc<Slots>,
+}
+
+/// Pages that got a state, so that CPU threads must not keep pointers to
+/// them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Claims {
+    /// Pages that are no longer to be written.
+    pub pages: Vec<u32>,
+    /// There are also some, not told which, that are not even to be read.
+    pub reads: bool,
+}
+
+/// For each page, where CPU threads keep pointers they write through. The
+/// number of a slot, which all threads have, is that of the page in their
+/// address space, so there is mostly one.
+pub struct Slots(Box<[AtomicU16]>);
+
+pub enum Held {
+    No,
+    In(usize),
+    Anywhere,
+}
+
+impl Slots {
+    const ANYWHERE: u16 = u16::MAX;
+
+    #[inline]
+    pub fn hold(&self, page: usize, slot: usize) {
+        let new = slot as u16 + 1;
+        if self.0[page].compare_exchange(0, new, Relaxed, Relaxed).is_err_and(|old| old != new) {
+            self.0[page].store(Slots::ANYWHERE, Relaxed);
+        }
+    }
+
+    /// Where the pointers to a page are, which are about to go.
+    pub fn release(&self, page: usize) -> Held {
+        match self.0[page].swap(0, Relaxed) {
+            0 => Held::No,
+            Slots::ANYWHERE => Held::Anywhere,
+            n => Held::In(n as usize - 1),
+        }
+    }
 }
 
 fn pages(at: usize, len: usize) -> Range<usize> {
@@ -36,7 +77,26 @@ fn pages(at: usize, len: usize) -> Range<usize> {
 
 impl Pages {
     pub fn new(memory: usize) -> Pages {
-        Pages { state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(), clock: 1, pending: 0, claimed: false }
+        Pages {
+            state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(),
+            clock: 1,
+            pending: 0,
+            claims: Claims::default(),
+            slots: Arc::new(Slots((0..memory >> SHIFT).map(|_| AtomicU16::new(0)).collect())),
+        }
+    }
+
+    pub fn slots(&self) -> &Arc<Slots> {
+        &self.slots
+    }
+
+    pub fn claims(&self) -> &Claims {
+        &self.claims
+    }
+
+    /// The claims since the last call.
+    pub fn claimed(&mut self) -> Claims {
+        std::mem::take(&mut self.claims)
     }
 
     pub fn shared(&self) -> Arc<[AtomicU8]> {
@@ -74,7 +134,7 @@ impl Pages {
 
     /// Counts are on their way to this range. Nothing in it may be pending.
     pub fn report(&mut self, at: usize, len: usize) {
-        self.claimed = true;
+        self.claims.reads = true;
         let r = self.clip(at, len);
         self.state[r].iter().for_each(|s| s.store(REPORT, Relaxed));
         self.clock += 1;
@@ -87,6 +147,12 @@ impl Pages {
         self.clock += 1;
     }
 
+    /// The copy of the page at `at` turned out not to be as new as memory.
+    pub fn outdated(&mut self, at: usize) {
+        let _ = self.state[at >> SHIFT].compare_exchange(CURRENT, 0, Release, Relaxed);
+        self.clock += 1;
+    }
+
     /// The ranges in here whose copy is out of date, as bytes. They count
     /// as copied afterwards, except where counts are on their way.
     pub fn stale(&mut self, at: usize, len: usize, mut copy: impl FnMut(Range<usize>)) {
@@ -94,13 +160,13 @@ impl Pages {
         if self.state[r.clone()].iter().all(|s| s.load(Relaxed) & CURRENT != 0) {
             return;
         }
-        self.claimed = true;
         let mut n = r.start;
         while n < r.end {
             let from = n;
             while n < r.end && self.state[n].load(Relaxed) & CURRENT == 0 {
                 if self.state[n].load(Relaxed) == 0 {
                     self.state[n].store(CURRENT, Relaxed);
+                    self.claims.pages.push(n as u32);
                 }
                 n += 1;
             }
@@ -113,7 +179,7 @@ impl Pages {
 
     /// The host GPU is writing this range, whose copy is current.
     pub fn resolved(&mut self, at: usize, len: usize) {
-        self.claimed = true;
+        self.claims.reads = true;
         for n in self.clip(at, len) {
             self.pending += (self.state[n].load(Relaxed) & PENDING == 0) as u32;
             self.state[n].store(CURRENT | PENDING, Relaxed);

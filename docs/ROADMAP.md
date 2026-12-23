@@ -12,7 +12,6 @@
 
 ## Next steps
 
-1. Play Call of Duty 4 beyond the first mission, and its multiplayer mode.
+1. Bring multiplayer matches of Call of Duty 4 up to full speed, and play
+   beyond the first mission.
 2. Try other games.
-3. Give the graphics processor's command stream a host thread of its own. All
-   CPU threads now stand still while it takes in commands.

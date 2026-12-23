@@ -39,7 +39,8 @@ pub mod xsm3;
 
 use std::collections::VecDeque;
 
-use xe_cpu::{Bus, Event, Halt, Thread, ctrl, irq, msr, spr, tscr};
+use xe_cpu::{Bus, Event, Fast, Halt, Thread, ctrl, irq, msr, spr, tscr};
+use xe_gpu::host::{Claims, Held};
 use xe_jit::{Found, Jit, Key, Mode};
 
 pub use soc::{Soc, Watch, phys};
@@ -326,6 +327,19 @@ impl Machine {
     }
 
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
+        let stop = self.run_on(max, breakpoints);
+        self.finish_graphics();
+        stop
+    }
+
+    /// Carry out commands that were left for the next round.
+    fn finish_graphics(&mut self) {
+        if self.soc.gpu.behind() {
+            self.soc.gpu_catch_up(false);
+        }
+    }
+
+    fn run_on(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let end = self.icount.saturating_add(max);
         let parallel = self.parallel && self.fast() && breakpoints.is_empty();
         if self.jit_stops != breakpoints {
@@ -336,6 +350,7 @@ impl Machine {
         }
         while self.icount < end {
             let Some(t) = self.pick() else {
+                self.finish_graphics();
                 if !self.idle() {
                     return Stop::AllSuspended;
                 }
@@ -581,14 +596,26 @@ impl Machine {
         while let Some(line) = self.soc.code.stale.pop() {
             jit.invalidate(line);
         }
-        if self.soc.gpu.renderer.claimed() {
-            for f in self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()) {
+        let claims = self.soc.gpu.renderer.claimed();
+        if claims != Claims::default() {
+            let revoke = |f: &mut Fast| {
                 let host = (f.read | f.write) & !0xFFF;
                 match self.soc.claim(host.wrapping_add(f.add)) {
                     0 => {}
                     1 => f.write = 0,
                     _ => *f = Default::default(),
                 }
+            };
+            let mut all = claims.reads;
+            for held in claims.pages.iter().map(|&p| self.soc.gpu.renderer.pages().unwrap().slots().release(p as usize)) {
+                match held {
+                    Held::No => {}
+                    Held::In(slot) => self.cpus.iter_mut().for_each(|c| revoke(&mut c.fast[slot])),
+                    Held::Anywhere => all = true,
+                }
+            }
+            if all {
+                self.cpus.iter_mut().flat_map(|c| c.fast.iter_mut()).for_each(revoke);
             }
         }
     }

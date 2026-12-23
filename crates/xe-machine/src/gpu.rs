@@ -56,6 +56,7 @@ pub mod reg {
     /// Status word polled during display bring-up (meaning of the other
     /// bits unknown).
     pub const DISPLAY_STATUS: u32 = 0x0A07;
+    pub const RB_MODECONTROL: u32 = 0x2208;
     pub const RB_SAMPLE_COUNT_ADDR: u32 = 0x2325;
     pub const D1CRTC_6028: u32 = 0x6028 / 4;
     pub const LUT_AUTOFILL: u32 = 0x64A0 / 4;
@@ -187,6 +188,16 @@ pub struct Draw {
     pub indexed: bool,
 }
 
+/// What the next packet is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Draw,
+    /// Only the command processor knows.
+    Quiet,
+    /// CPUs could notice.
+    Loud,
+}
+
 /// Everything a draw depends on besides memory, kept for `--draws`.
 #[derive(Debug, Clone)]
 pub struct DrawState {
@@ -220,6 +231,12 @@ pub struct Gpu {
     /// memory away from CPU threads that are running.
     pub defer: bool,
     kicked: bool,
+    /// Commands were left for [`Gpu::step_beside`].
+    behind: bool,
+    /// Whether to leave any.
+    beside: bool,
+    /// How far into the ring the CPUs had put commands when it last looked.
+    announced: u32,
     link: Link,
     /// Leave draws and resolves out: much faster, and nothing on screen
     /// changes. For looking at what the CPUs do later on.
@@ -260,6 +277,9 @@ impl Default for Gpu {
             renderer: Graphics::default(),
             defer: false,
             kicked: false,
+            behind: false,
+            beside: false,
+            announced: 0,
             link: Link::default(),
             blind: false,
             capture: None,
@@ -353,8 +373,8 @@ impl Gpu {
         *self.reg_reads.entry(r).or_default() += 1;
         match r {
             reg::RBBM_STATUS => {
-                // Idle unless a wait packet holds the command processor.
-                if self.stalled { 0x8000_0000 } else { 0 }
+                // Busy while a wait packet holds the command processor too.
+                if self.stalled || self.kicked || self.behind { 0x8000_0000 } else { 0 }
             }
             reg::DISPLAY_STATUS => {
                 // Bit 1 follows the display enable the kernel sets in
@@ -478,7 +498,7 @@ impl Gpu {
                 self.regs[r as usize] = v;
                 self.kicked = true;
                 if !self.defer {
-                    self.catch_up(ram);
+                    self.catch_up(false, ram);
                 }
             }
             reg::CP_RB_BASE | reg::CP_RB_CNTL => {
@@ -534,7 +554,7 @@ impl Gpu {
         let f = self.stack.last().unwrap();
         if f.ring {
             let size = self.ring_size();
-            let w = self.regs[reg::CP_RB_WPTR as usize] % size;
+            let w = self.announced % size;
             (w + size - f.pos) % size
         } else {
             f.size - f.pos
@@ -552,24 +572,41 @@ impl Gpu {
         }
     }
 
-    /// Carry out the commands the CPUs have announced, if any.
-    pub fn catch_up(&mut self, ram: &mut [u8]) {
-        if std::mem::take(&mut self.kicked) {
+    /// Carry out the commands the CPUs have announced, if any. With `beside`,
+    /// only up to the next draw: CPU threads are about to run, and
+    /// [`Gpu::step_beside`] can go on next to them.
+    pub fn catch_up(&mut self, beside: bool, ram: &mut [u8]) {
+        self.beside = beside;
+        if std::mem::take(&mut self.kicked) || self.behind {
             self.run(ram);
         }
     }
 
-    /// Run packets until the ring is drained or a wait blocks.
+    /// Whether commands can be carried out while CPU threads run. The
+    /// software renderer reads memory when it gets to it.
+    pub fn can_go_beside(&self) -> bool {
+        self.renderer.can_go_beside() && !self.testing() && self.capture.is_none()
+    }
+
+    /// Whether there are commands for [`Gpu::step_beside`].
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+
+    /// Run packets until the ring is drained or a wait blocks, or as far as
+    /// [`Gpu::catch_up`] was told.
     pub fn run(&mut self, ram: &mut [u8]) {
-        self.packets(ram);
-        self.renderer.flush(ram);
+        self.behind = false;
+        // The micro engine is halted while the driver loads its microcode.
+        if self.regs[reg::CP_ME_CNTL as usize] & ME_HALT == 0 {
+            self.packets(ram);
+        }
+        if !self.behind {
+            self.renderer.flush(ram);
+        }
     }
 
     fn packets(&mut self, ram: &mut [u8]) {
-        // The micro engine is halted while the driver loads its microcode.
-        if self.regs[reg::CP_ME_CNTL as usize] & ME_HALT != 0 {
-            return;
-        }
         if self.stack.is_empty() {
             self.stack.push(Frame {
                 base: self.regs[reg::CP_RB_BASE as usize],
@@ -579,6 +616,7 @@ impl Gpu {
             });
         }
         self.stack[0].base = self.regs[reg::CP_RB_BASE as usize];
+        self.announced = self.regs[reg::CP_RB_WPTR as usize];
         self.before_read(self.stack[0].base, self.ring_size(), ram);
         self.stalled = false;
         // The CPUs may have written anything since the last run.
@@ -590,31 +628,83 @@ impl Gpu {
                 self.note("command processor: packet budget exhausted".into());
                 break;
             }
-            if self.avail() == 0 {
-                if self.stack.len() == 1 {
-                    break;
-                }
-                self.stack.pop();
-                continue;
+            if self.beside && self.next(ram) == Next::Draw {
+                self.behind = true;
+                break;
             }
-            if self.avail() < self.packet_len(ram) {
-                if self.stack.len() == 1 {
-                    // The rest has not been submitted yet.
-                    break;
-                }
-                self.note("packet runs past the end of its indirect buffer".into());
-                self.stack.pop();
-                continue;
-            }
-            let start = self.stack.last().unwrap().pos;
-            if !self.packet(ram) {
-                // Wait not satisfied: rewind to the packet and park.
-                self.stack.last_mut().unwrap().pos = start;
-                self.stalled = true;
+            if !self.step(ram) {
                 break;
             }
         }
         self.publish_rptr(ram);
+    }
+
+    /// Carry out one packet while CPU threads run. False if there is none, or
+    /// if they could notice what it does: that has to wait for
+    /// [`Gpu::catch_up`], when they have stopped and know which pages of
+    /// memory are in use here.
+    pub fn step_beside(&mut self, ram: &mut [u8]) -> bool {
+        self.behind && self.next(ram) != Next::Loud && self.step(ram)
+    }
+
+    fn next(&self, ram: &[u8]) -> Next {
+        if self.stack.is_empty() || self.avail() == 0 {
+            return Next::Quiet;
+        }
+        let f = self.stack.last().unwrap();
+        let word = |n: u32| {
+            let pos = f.pos + n;
+            rd(ram, f.base.wrapping_add(4 * if f.ring { pos % self.ring_size() } else { pos }))
+        };
+        // Writes to registers past these have no side effects.
+        let quiet = |r: u32| if r >= 0x2000 { Next::Quiet } else { Next::Loud };
+        let h = word(0);
+        match h >> 30 {
+            0 => quiet(h & 0x7FFF),
+            1 => Next::Loud,
+            2 => Next::Quiet,
+            _ => match (h >> 8 & 0x7F) as u8 {
+                op::DRAW_INDX | op::DRAW_INDX_2 if self.regs[reg::RB_MODECONTROL as usize] & 7 != 6 => Next::Draw,
+                op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => quiet(word(1) & 0xFFFF),
+                op::NOP | op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_PFD | op::SET_CONSTANT | op::LOAD_ALU_CONSTANT
+                | op::IM_LOAD | op::IM_LOAD_IMMEDIATE | op::INVALIDATE_STATE | op::WAIT_FOR_IDLE | op::CONTEXT_UPDATE
+                | op::EVENT_WRITE | op::SET_BIN_MASK | op::SET_BIN_SELECT | op::SET_BIN_MASK_LO | op::SET_BIN_MASK_HI
+                | op::SET_BIN_SELECT_LO | op::SET_BIN_SELECT_HI => Next::Quiet,
+                _ => Next::Loud,
+            },
+        }
+    }
+
+    /// Carry out one packet. False if there is none, or a wait blocks.
+    fn step(&mut self, ram: &mut [u8]) -> bool {
+        // Moving the read pointer empties the stack.
+        if self.stack.is_empty() {
+            return false;
+        }
+        if self.avail() == 0 {
+            if self.stack.len() == 1 {
+                return false;
+            }
+            self.stack.pop();
+            return true;
+        }
+        if self.avail() < self.packet_len(ram) {
+            if self.stack.len() == 1 {
+                // The rest has not been submitted yet.
+                return false;
+            }
+            self.note("packet runs past the end of its indirect buffer".into());
+            self.stack.pop();
+            return true;
+        }
+        let start = self.stack.last().unwrap().pos;
+        if !self.packet(ram) {
+            // Wait not satisfied: rewind to the packet and park.
+            self.stack.last_mut().unwrap().pos = start;
+            self.stalled = true;
+            return false;
+        }
+        true
     }
 
     fn publish_rptr(&mut self, ram: &mut [u8]) {
@@ -885,7 +975,7 @@ xe_state::state!(Frame { base, size, pos, ring });
 xe_state::state!(Gpu {
     regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
     cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
-} skip { last_draws, blind, capture, capture_images, defer, kicked });
+} skip { last_draws, blind, capture, capture_images, defer, kicked, behind, beside, announced });
 
 #[cfg(test)]
 mod tests {
@@ -999,6 +1089,36 @@ mod tests {
         submit(&mut g, &mut ram, 0, &[&set[..], &[0xC000_0000 | (op::EVENT_WRITE_ZPD as u32) << 8, 0x15]].concat());
         assert_eq!(ram[0x4020..0x4040], [0; 32], "nothing has been drawn");
         assert_eq!((ram[0x401F], ram[0x4040]), (0xEE, 0xEE));
+    }
+
+    #[test]
+    fn beside_the_cpus_it_stops_at_what_they_could_notice() {
+        let mut ram = vec![0u8; 0x10000];
+        let mut g = ring(&mut ram, 6);
+        (g.defer, g.blind) = (true, true);
+        let draw = [0xC000_0000 | (op::DRAW_INDX_2 as u32) << 8, 3 << 16 | 2 << 6 | 4];
+        let fence = |v: u32| [0xC000_0000 | 2 << 16 | (op::EVENT_WRITE_SHD as u32) << 8, 0, 0x4002, v];
+        let status = BASE + 4 * reg::RBBM_STATUS as u64;
+        let words = [&[0x2000, 1][..], &fence(1), &[0x2000, 2], &draw, &[0x2000, 3], &fence(2), &draw].concat();
+        submit(&mut g, &mut ram, 0, &words);
+        assert_eq!(g.regs[0x2000], 0);
+        assert_ne!(g.read(status), 0, "there is work");
+
+        // Between rounds it goes as far as the first draw.
+        g.catch_up(true, &mut ram);
+        assert_eq!((g.regs[0x2000], rd(&ram, 0x4000), g.draws), (2, 1, 0));
+        // More commands do not count before the next round.
+        submit(&mut g, &mut ram, words.len() as u32, &[0x2000, 4]);
+        while g.step_beside(&mut ram) {}
+        assert_eq!((g.regs[0x2000], rd(&ram, 0x4000), g.draws), (3, 1, 1));
+        assert_eq!(g.regs[reg::CP_RB_RPTR as usize], 8, "not told yet");
+        g.catch_up(true, &mut ram);
+        assert_eq!((g.regs[0x2000], rd(&ram, 0x4000), g.draws), (3, 2, 1));
+        while g.step_beside(&mut ram) {}
+        assert_eq!((g.regs[0x2000], g.draws), (4, 2));
+        g.catch_up(true, &mut ram);
+        assert_eq!(g.regs[reg::CP_RB_RPTR as usize], words.len() as u32 + 2);
+        assert_eq!(g.read(status), 0);
     }
 
     #[test]

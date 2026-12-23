@@ -231,6 +231,23 @@ fn draws_keep_what_memory_held_when_they_were_made() {
 }
 
 #[test]
+fn vertices_that_change_while_they_are_copied_are_copied_again() {
+    both(|new| {
+        let mut s = new(16, 8);
+        s.r.begin_beside();
+        s.draw(6, &quad(8.0, 8.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        // A CPU thread that still has the page, and says nothing.
+        for (n, v) in quad(8.0, 8.0).map(|[x, y, ..]| [x + 8.0, y, 1.0, 1.0]).iter().flatten().enumerate() {
+            s.ram[VERTS as usize + 4 * n..][..4].copy_from_slice(&v.to_be_bytes());
+        }
+        s.r.memory_changed(&s.ram);
+        s.r.end_beside(&s.ram);
+        s.draw_again(6, 4);
+        assert!(s.resolve(16, 8).iter().all(|&v| v != 0));
+    });
+}
+
+#[test]
 fn shared_edges_are_drawn_once() {
     both(|new| {
         // A fan around an off-grid centre, added into the target: every pixel

@@ -4,7 +4,7 @@
 use std::io::{Read, Result, Write};
 
 use crate::draw::{Indices, Renderer};
-use crate::host::{Card, Host, Pages};
+use crate::host::{Card, Claims, Host, Pages};
 use crate::scanout::Front;
 use crate::trace::Trace;
 
@@ -163,18 +163,38 @@ impl Graphics {
         }
     }
 
+    /// Whether draws only take what they need from memory and are done with it.
+    pub fn can_go_beside(&self) -> bool {
+        self.on_host && self.trace.is_none()
+    }
+
+    /// CPU threads run from now on, some with pointers to memory that the
+    /// next draws start to use.
+    pub fn begin_beside(&mut self) {
+        if let Some(h) = &mut self.host {
+            h.begin_beside();
+        }
+    }
+
+    /// They have stopped.
+    pub fn end_beside(&mut self, ram: &[u8]) {
+        if let Some(h) = &mut self.host {
+            h.end_beside(ram);
+        }
+    }
+
     pub fn pages(&self) -> Option<&Pages> {
         self.host.as_ref().map(|h| h.pages())
     }
 
-    /// Whether pages have come into use since [`Graphics::claimed`]
-    /// last said so.
+    /// Whether pages have come into use since [`Graphics::claimed`] last
+    /// told which.
     pub fn claims(&self) -> bool {
-        self.host.as_ref().is_some_and(|h| h.pages().claimed)
+        self.host.as_ref().is_some_and(|h| *h.pages().claims() != Claims::default())
     }
 
-    pub fn claimed(&mut self) -> bool {
-        self.host.as_mut().is_some_and(|h| std::mem::take(&mut h.pages_mut().claimed))
+    pub fn claimed(&mut self) -> Claims {
+        self.host.as_mut().map(|h| h.pages_mut().claimed()).unwrap_or_default()
     }
 
     /// Make memory and the saved part of this be all there is.

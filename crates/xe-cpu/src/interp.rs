@@ -236,11 +236,12 @@ impl Thread {
     /// to memory.
     fn fast_fill(&mut self, bus: &mut dyn Bus, ea: u64, write: bool) {
         let Ok(pa) = self.translate(ea, Access::Read) else { return };
-        let Some(host) = bus.ram_page(pa, write) else { return };
+        let slot = (ea >> 12) as usize & (crate::state::FAST_SIZE - 1);
+        let Some(host) = bus.ram_page(pa, write, slot) else { return };
         let page = ea & !0xFFF;
         let tag = page | self.fast_mode();
         let add = (host as u64).wrapping_sub(page);
-        let e = &mut self.fast[(ea >> 12) as usize & (crate::state::FAST_SIZE - 1)];
+        let e = &mut self.fast[slot];
         // Keep the other direction's tag if it is about the same page.
         let keep = |t: u64| if t == tag && e.add == add { t } else { 0 };
         *e = crate::Fast {

@@ -4,16 +4,19 @@
 //! round the threads share memory directly and take turns at the devices.
 //! Whatever reaches into other threads waits for the end of the round, when
 //! none of them runs: thread starts, TLB invalidations, interrupts, changed
-//! code, graphics commands and the passing of time. A thread that did such a
-//! thing itself stops there, so that others never see it go on without its
-//! effect.
+//! code and the passing of time. A thread that did such a thing itself stops
+//! there, so that others never see it go on without its effect.
+//!
+//! The graphics processor has a host thread of its own in a round. It takes in
+//! commands up to the first whose effects a CPU thread could notice, such as
+//! a fence; those wait for the end of the round as well.
 //!
 //! What the host happens to do decides who gets to memory first, so unlike
 //! the scheduler in `Machine::run_slice` this does not repeat exactly.
 //!
-//! Memory needs no lock where nothing watches the page. That can only become
-//! true during a round, never false: both the recompiler and the graphics
-//! card lay claim to pages between rounds.
+//! Memory needs no lock where nothing watches the page. The recompiler only
+//! lays claim to pages between rounds. The graphics card also does during one,
+//! and at its end looks again whether what it copied has changed.
 //!
 //! Tradeoff: a stwcx. succeeds although others have changed the line with
 //! plain stores, if the value it replaces is back to what lwarx saw. Other
@@ -23,7 +26,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, 
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use xe_cpu::{Bus, BusFault, Halt, Thread, irq};
-use xe_gpu::host::Pages;
+use xe_gpu::host::{Pages, Slots};
 use xe_jit::{Found, Jit, Key, Mode};
 
 use crate::hle::Hook;
@@ -37,6 +40,8 @@ const ROUND: u64 = 8192;
 /// How often a thread looks again at what it spins on before it leaves that
 /// for the next round.
 const SPINS: u32 = 64;
+/// How often to try to get at the devices before sleeping.
+const PATIENCE: u32 = 20_000;
 const MARKS: usize = 1 << 12;
 
 /// What only running in parallel needs.
@@ -52,7 +57,7 @@ pub(crate) struct Parallel {
 impl Parallel {
     fn new() -> std::io::Result<Parallel> {
         let hosts = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Ok(Parallel { pool: Pool::new(hosts.min(THREADS) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS] })
+        Ok(Parallel { pool: Pool::new(hosts.min(THREADS + 1) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS] })
     }
 }
 
@@ -62,12 +67,17 @@ struct Round<'a> {
     marks: &'a [AtomicU64],
     /// What the graphics card has, by page.
     card: Option<Arc<[AtomicU8]>>,
+    slots: Option<Arc<Slots>>,
     /// Lines that recompiled code came from, by page.
     code: Arc<[AtomicU32]>,
     jit: &'a Jit,
     hooks: &'a [Hook],
     /// Threads on host threads that have not started to spin.
     busy: AtomicUsize,
+    /// Threads on host threads that are not done.
+    left: AtomicUsize,
+    /// Threads that want the devices while the graphics processor has them.
+    waiting: AtomicUsize,
 }
 
 /// A thread's way to memory and devices during a round.
@@ -81,9 +91,49 @@ struct Port<'r, 'a> {
     attention: bool,
 }
 
+impl<'a> Round<'a> {
+    fn devices(&self) -> MutexGuard<'_, &'a mut Soc> {
+        if let Ok(d) = self.devices.try_lock() {
+            return d;
+        }
+        // Everyone has them for a few microseconds at most, which is less
+        // than it takes to fall asleep.
+        self.waiting.fetch_add(1, SeqCst);
+        let d = (0..PATIENCE)
+            .find_map(|_| {
+                std::hint::spin_loop();
+                self.devices.try_lock().ok()
+            })
+            .unwrap_or_else(|| self.devices.lock().unwrap());
+        self.waiting.fetch_sub(1, SeqCst);
+        d
+    }
+
+    /// Carry out graphics commands until the threads are done.
+    fn graphics(&self) {
+        loop {
+            {
+                let mut d = self.devices();
+                let d = &mut **d;
+                loop {
+                    if !d.gpu.step_beside(&mut d.ram) || self.left.load(Relaxed) == 0 {
+                        return;
+                    }
+                    if self.waiting.load(Relaxed) != 0 {
+                        break;
+                    }
+                }
+            }
+            while self.waiting.load(Relaxed) != 0 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 impl<'r, 'a> Port<'r, 'a> {
     fn devices(&self) -> MutexGuard<'r, &'a mut Soc> {
-        self.round.devices.lock().unwrap()
+        self.round.devices()
     }
 
     fn ram(&self, addr: u64, len: usize) -> Option<usize> {
@@ -192,10 +242,15 @@ impl Bus for Port<'_, '_> {
         Ok(())
     }
 
-    fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
         match self.ram(addr & !0xFFF, 0x1000) {
-            Some(at) if self.open(at, 0x1000, write) => Some((self.round.ram + at) as *mut u8),
-            _ => self.devices().ram_page(addr, write),
+            Some(at) if self.open(at, 0x1000, write) => {
+                if write && let Some(s) = &self.round.slots {
+                    s.hold(at >> 12, slot);
+                }
+                Some((self.round.ram + at) as *mut u8)
+            }
+            _ => self.devices().ram_page(addr, write, slot),
         }
     }
 
@@ -388,6 +443,7 @@ impl Machine {
         let ram = self.soc.ram.as_mut_ptr() as usize;
         let round = Round {
             card: self.soc.gpu.renderer.pages().map(Pages::shared),
+            slots: self.soc.gpu.renderer.pages().map(|p| p.slots().clone()),
             code: self.soc.code.shared(),
             devices: Mutex::new(&mut self.soc),
             ram,
@@ -395,6 +451,8 @@ impl Machine {
             jit: self.jit.as_ref().unwrap(),
             hooks: &self.hooks,
             busy: AtomicUsize::new(0),
+            left: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
         };
         let mut slices = Vec::with_capacity(THREADS);
         for (id, t) in self.cpus.iter_mut().enumerate().filter(|(_, t)| t.running) {
@@ -408,12 +466,28 @@ impl Machine {
         }
         let ready = |s: &mut Slice| !s.spinning && s.halt.is_none() && !s.hooked && s.t.event.is_none() && s.t.running;
         let work: Vec<_> = slices.iter_mut().filter_map(|s| ready(s.get_mut().unwrap()).then_some(&*s)).collect();
+        let room = !work.is_empty() && work.len() < state.pool.hosts();
+        let beside = room && {
+            let g = &mut round.devices().gpu;
+            if g.behind() {
+                g.renderer.begin_beside();
+            }
+            g.behind()
+        };
         for part in work.chunks(state.pool.hosts()) {
             round.busy.store(part.len(), Relaxed);
-            state.pool.run(part.len(), &|k| part[k].lock().unwrap().run(&round, limit, false));
+            round.left.store(part.len(), Relaxed);
+            state.pool.run(part.len() + beside as usize, &|k| match part.get(k) {
+                Some(s) => {
+                    s.lock().unwrap().run(&round, limit, false);
+                    round.left.fetch_sub(1, Relaxed);
+                }
+                None => round.graphics(),
+            });
         }
         drop(work);
         drop(round);
+        self.soc.gpu.renderer.end_beside(&self.soc.ram);
         let (mut longest, mut idle, mut runs) = (0, true, 0);
         let mut outcomes = Vec::with_capacity(THREADS);
         for s in slices {
@@ -427,7 +501,10 @@ impl Machine {
         }
         self.entered += runs;
         self.soc.gpu.defer = false;
-        self.soc.gpu_catch_up();
+        // With all threads waiting there is nothing to go beside, and what
+        // they wait for may be this.
+        let beside = room && !idle && self.soc.gpu.can_go_beside();
+        self.soc.gpu_catch_up(beside);
         let mut stop = None;
         for o in outcomes {
             self.cur = o.id;

@@ -277,9 +277,10 @@ impl Soc {
         self.gpu_irq();
     }
 
-    /// Have the command processor do what it put off (see `gpu.defer`).
-    pub fn gpu_catch_up(&mut self) {
-        self.gpu.catch_up(&mut self.ram);
+    /// Have the command processor do what it put off; see
+    /// [`Gpu::catch_up`](crate::gpu::Gpu::catch_up).
+    pub fn gpu_catch_up(&mut self, beside: bool) {
+        self.gpu.catch_up(beside, &mut self.ram);
         self.gpu_irq();
     }
 
@@ -692,7 +693,7 @@ pub fn code_addr(addr: u64) -> Option<u32> {
 }
 
 impl Bus for Soc {
-    fn ram_page(&mut self, addr: u64, write: bool) -> Option<*mut u8> {
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
         let at = self.code_addr(addr)? & !0xFFF;
         if write && self.code.in_page(at) {
             return None;
@@ -701,6 +702,9 @@ impl Bus for Soc {
             Some(o) => self.sram[o..].as_mut_ptr(),
             None => {
                 self.before_access(at as usize, 0x1000, write);
+                if write && let Some(p) = self.gpu.renderer.pages() {
+                    p.slots().hold(at as usize >> 12, slot);
+                }
                 self.ram[at as usize..].as_mut_ptr()
             }
         })
