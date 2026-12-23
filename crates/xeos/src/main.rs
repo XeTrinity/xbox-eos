@@ -366,12 +366,13 @@ fn boot(o: &Opts) -> Result<(), String> {
     if let Some(j) = &m.jit {
         let s = &j.stats;
         println!(
-            "recompiled {} blocks: {} instructions into {} KB in {:.0} ms, {} dropped",
+            "recompiled {} blocks: {} instructions into {} KB in {:.0} ms, {} dropped; entered {} times",
             s.compiled,
             s.insns,
             s.host_bytes / 1024,
             s.nanos as f64 / 1e6,
-            s.dropped
+            s.dropped,
+            s.runs
         );
     }
     match &stop {

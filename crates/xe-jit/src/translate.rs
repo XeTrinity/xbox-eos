@@ -23,7 +23,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use xe_cpu::insn::{Insn, mask64};
-use xe_cpu::state::{CHAIN_SIZE, Chain, FAST_SIZE, Xer};
+use xe_cpu::state::{CHAIN_SIZE, Chain, ERAT_SIZE, FAST_SIZE, Xer};
 use xe_cpu::{Fast, Thread, msr, spr};
 
 use crate::region::{Block, Flow, PAGE, Region, displacement, flow};
@@ -429,7 +429,10 @@ impl Tr<'_, '_> {
         let slot = self.b.ins().ishl_imm_u(pc, 3);
         let slot = self.b.ins().band_imm_u(slot, ((CHAIN_SIZE - 1) << 5) as i64);
         let entry = self.b.ins().iadd(table, slot);
-        let tag = self.b.ins().load(I64, f, self.thread, offset_of!(Thread, chain_gen) as i32);
+        let page = self.b.ins().ushr_imm_u(pc, 12 - 3);
+        let page = self.b.ins().band_imm_u(page, ((ERAT_SIZE - 1) << 3) as i64);
+        let generation = self.b.ins().iadd(self.thread, page);
+        let tag = self.b.ins().load(I64, f, generation, offset_of!(Thread, chain_gen) as i32);
         let tag = self.b.ins().bor_imm_u(tag, self.input.mode.0 as i64);
         let its_tag = self.b.ins().load(I64, f, entry, offset_of!(Chain, tag) as i32);
         let its_pc = self.b.ins().load(I64, f, entry, offset_of!(Chain, pc) as i32);

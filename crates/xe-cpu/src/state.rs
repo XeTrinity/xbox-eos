@@ -142,8 +142,9 @@ pub struct Thread {
     /// Where recompiled code goes on without returning. An entry counts
     /// only while the code's page is in `erat_i`.
     pub chain: Box<[Chain; CHAIN_SIZE]>,
-    /// The part of a valid [`Chain::tag`] above the mode.
-    pub chain_gen: u64,
+    /// The part of a valid [`Chain::tag`] above the mode, for code pages
+    /// by their place in `erat_i`.
+    pub chain_gen: [u64; ERAT_SIZE],
     /// Which of the recompiler's code the entries are about.
     pub chain_epoch: u64,
     /// False while the thread is suspended (never started, or it cleared
@@ -206,7 +207,7 @@ pub struct Fast {
     pub add: u64,
 }
 
-pub const CHAIN_SIZE: usize = 2048;
+pub const CHAIN_SIZE: usize = 1 << 13;
 
 /// Recompiled code for a program address.
 #[derive(Debug, Clone, Copy, Default)]
@@ -296,8 +297,8 @@ impl Thread {
             erat_i: Box::new([Erat::default(); ERAT_SIZE]),
             erat_d: Box::new([Erat::default(); ERAT_SIZE]),
             fast: Box::new([Fast::default(); FAST_SIZE]),
-            chain: Box::new([Chain::default(); CHAIN_SIZE]),
-            chain_gen: 0x100,
+            chain: vec![Chain::default(); CHAIN_SIZE].try_into().unwrap(),
+            chain_gen: [0x100; ERAT_SIZE],
             chain_epoch: 0,
             running: true,
             event: None,
@@ -330,7 +331,20 @@ impl Thread {
 
     /// Make recompiled code return instead of going on to other code.
     pub fn chain_flush(&mut self) {
-        self.chain_gen += 0x100;
+        for i in 0..ERAT_SIZE {
+            self.chain_flush_page(i);
+        }
+    }
+
+    /// The same for the page at `erat_i[i]`.
+    #[inline]
+    pub fn chain_flush_page(&mut self, i: usize) {
+        self.chain_gen[i] += 0x100;
+    }
+
+    /// The tag of valid entries for the current pc.
+    pub fn chain_tag(&self, mode: u8) -> u64 {
+        self.chain_gen[(self.pc >> 12) as usize & (ERAT_SIZE - 1)] | mode as u64
     }
 
     pub fn erat_d_flush(&mut self) {
@@ -342,19 +356,22 @@ impl Thread {
     /// 256 MB, so virtual and effective addresses share the page bits the
     /// caches are indexed by.
     pub fn erat_flush_range(&mut self, va: u64, size: u64) {
+        const SEGMENT: u64 = (1 << 28) - 1;
+        let within = |ea: u64| (ea & SEGMENT).wrapping_sub(va & SEGMENT) & SEGMENT < size;
         let pages = (size >> 12) as usize;
-        if pages >= ERAT_SIZE {
-            return self.mmu_changed();
-        }
-        let first = (va >> 12) as usize;
-        for i in (first..first + pages).map(|p| p & (ERAT_SIZE - 1)) {
-            if self.erat_i[i].tag != 0 {
+        let first = if pages < ERAT_SIZE { (va >> 12) as usize } else { 0 };
+        for i in (first..first + pages.min(ERAT_SIZE)).map(|p| p & (ERAT_SIZE - 1)) {
+            if self.erat_i[i].tag != 0 && within(self.erat_i[i].tag >> 4 << 12) {
                 self.erat_i[i] = Erat::default();
-                self.chain_flush();
+                self.chain_flush_page(i);
             }
-            self.erat_d[i] = Erat::default();
+            if within(self.erat_d[i].tag >> 4 << 12) {
+                self.erat_d[i] = Erat::default();
+            }
             for f in (i..FAST_SIZE).step_by(ERAT_SIZE) {
-                self.fast[f] = Fast::default();
+                if within(self.fast[f].read) || within(self.fast[f].write) {
+                    self.fast[f] = Fast::default();
+                }
             }
         }
     }

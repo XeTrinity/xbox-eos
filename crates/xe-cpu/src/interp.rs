@@ -293,7 +293,7 @@ impl Thread {
         if fetch {
             self.erat_i[idx] = ent;
             if e.tag != 0 {
-                self.chain_flush();
+                self.chain_flush_page(idx);
             }
         } else {
             self.erat_d[idx] = ent

@@ -97,7 +97,7 @@ pub struct Ran {
 }
 
 /// Runs of a piece of code before it is compiled.
-const HOT: u8 = 40;
+const HOT: u8 = 100;
 const HEAT: usize = 1 << 16;
 const FRONT: usize = 1 << 14;
 const ARENA: usize = 64 << 20;
@@ -167,6 +167,8 @@ pub struct Stats {
     pub dropped: u64,
     /// Time spent on all compiler threads together.
     pub nanos: u64,
+    /// Times compiled code was entered from outside.
+    pub runs: u64,
 }
 
 // The arena and the function pointers into it belong to the Jit.
@@ -339,14 +341,14 @@ impl Jit {
 
     /// Run compiled code for at most `limit` instructions. The thread's
     /// `icount` includes them afterwards.
-    pub fn run(&self, code: Compiled, t: &mut Thread, bus: &mut dyn Bus, limit: u64) -> Ran {
+    pub fn run(&mut self, code: Compiled, t: &mut Thread, bus: &mut dyn Bus, limit: u64) -> Ran {
         let before = t.icount;
         let mode = Mode::of(t);
         if t.chain_epoch != self.epoch {
             t.chain_epoch = self.epoch;
             t.chain_flush();
         }
-        t.chain[(t.pc >> 2) as usize & (CHAIN_SIZE - 1)] = Chain { pc: t.pc, tag: t.chain_gen | mode.0 as u64, code: code.0 };
+        t.chain[(t.pc >> 2) as usize & (CHAIN_SIZE - 1)] = Chain { pc: t.pc, tag: t.chain_tag(mode.0), code: code.0 };
         let thread: *mut Thread = t;
         let mut ctx = Ctx { value: [0; 2], thread, bus, mode, halt: None };
         // SAFETY: the code came from `compile`, for this thread's current
@@ -355,6 +357,7 @@ impl Jit {
         let n = unsafe { (self.enter)(code.0, thread, &mut ctx, limit) };
         let insns = n & !BAIL;
         t.icount = before + insns;
+        self.stats.runs += 1;
         Ran { insns, bail: n & BAIL != 0, halt: ctx.halt }
     }
 }
