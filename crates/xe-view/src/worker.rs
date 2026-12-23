@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::input::Controls;
 use xe_boot::BootConfig;
+use xe_gpu::host::Card;
+use xe_gpu::scanout::Front;
 use xe_machine::{Machine, Stage, Stop};
 
 pub enum Cmd {
@@ -42,7 +44,13 @@ pub struct Access {
 pub struct Screen {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub picture: Picture,
+}
+
+pub enum Picture {
+    Rgba(Vec<u8>),
+    /// On the graphics card that also draws the window.
+    Card(wgpu::TextureView),
 }
 
 /// Everything the UI draws, copied out of the machine.
@@ -139,12 +147,19 @@ impl Default for Snapshot {
     }
 }
 
+/// How to start a machine.
+pub struct Config {
+    pub boot: BootConfig,
+    /// The graphics card to draw with; none to draw in software.
+    pub card: Option<Card>,
+}
+
 pub struct Worker {
     pub tx: Sender<Cmd>,
     pub snap: Arc<Mutex<Snapshot>>,
 }
 
-pub fn spawn(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, repaint: impl Fn() + Send + 'static) -> Worker {
+pub fn spawn(cfg: Config, resume: Option<PathBuf>, autorun: bool, repaint: impl Fn() + Send + 'static) -> Worker {
     let (tx, rx) = channel();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
@@ -163,15 +178,20 @@ struct Session {
     stop: Option<String>,
     mips_history: Vec<f32>,
     screen: Option<Arc<Screen>>,
+    /// Pictures for the window that it may be done with.
+    spare: Vec<Arc<Screen>>,
     /// Swaps and draws when `screen` was read.
     drawn: (u64, u64),
     fps: f32,
     message: String,
 }
 
-fn start(cfg: &BootConfig) -> Result<Session, String> {
-    let mut p = xe_boot::prepare(cfg)?;
+fn start(cfg: &Config) -> Result<Session, String> {
+    let mut p = xe_boot::prepare(&cfg.boot)?;
     p.machine.soc.plug_pad(true);
+    if let Some(c) = &cfg.card {
+        p.machine.soc.gpu.renderer.use_card(c.clone());
+    }
     Ok(Session {
         m: p.machine,
         chain: p.chain,
@@ -180,14 +200,44 @@ fn start(cfg: &BootConfig) -> Result<Session, String> {
         stop: None,
         mips_history: Vec::new(),
         screen: None,
+        spare: Vec::new(),
         drawn: (0, 0),
         fps: 0.0,
         message: String::new(),
     })
 }
 
+impl Session {
+    /// The front buffer, without a trip through memory if there is a card.
+    fn picture(&mut self, f: &Front) -> Arc<Screen> {
+        let soc = &mut self.m.soc;
+        let Some(card) = soc.gpu.renderer.card() else {
+            return Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Rgba(f.read(&soc.ram)) });
+        };
+        self.spare.retain(|s| (s.width, s.height) == (f.width, f.height));
+        let free = self.spare.iter().position(|s| Arc::strong_count(s) == 1);
+        let next = free.map(|n| self.spare.swap_remove(n)).unwrap_or_else(|| {
+            let texture = card.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("screen"),
+                size: wgpu::Extent3d { width: f.width, height: f.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Card(texture.create_view(&Default::default())) })
+        });
+        if let Picture::Card(view) = &next.picture {
+            soc.gpu.renderer.show(f, &soc.ram, view);
+        }
+        next
+    }
+}
+
 /// Replace the session's machine with a saved one.
-fn resume_from(s: &mut Session, cfg: &BootConfig, path: &Path) -> Result<(), String> {
+fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String> {
     let mut new = start(cfg)?;
     new.m.load_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     new.message = format!("resumed {}", path.display());
@@ -200,7 +250,7 @@ fn resume_from(s: &mut Session, cfg: &BootConfig, path: &Path) -> Result<(), Str
 /// Start a session. On failure show why and try again at each restart
 /// request; None when the window has closed.
 fn start_or_wait(
-    cfg: &BootConfig,
+    cfg: &Config,
     rx: &Receiver<Cmd>,
     shared: &Mutex<Snapshot>,
     repaint: &impl Fn(),
@@ -217,7 +267,7 @@ fn start_or_wait(
     }
 }
 
-fn run(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
+fn run(cfg: Config, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Snapshot>>, repaint: impl Fn()) {
     let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &repaint) else { return };
     if let Some(p) = resume
         && let Err(e) = resume_from(&mut s, &cfg, &p)
@@ -336,7 +386,8 @@ fn run(cfg: BootConfig, resume: Option<PathBuf>, autorun: bool, rx: Receiver<Cmd
                 && let Some(f) = s.m.soc.gpu.front()
             {
                 s.drawn = drawn;
-                s.screen = Some(Arc::new(Screen { width: f.width, height: f.height, rgba: f.read(&s.m.soc.ram) }));
+                let next = s.picture(&f);
+                s.spare.extend(s.screen.replace(next));
             }
             let snap = capture(&mut s, state, if running { mips } else { 0.0 });
             *shared.lock().unwrap() = snap;

@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 eframe = "0.37"
 image = { version = "0.25", default-features = false, features = ["png"] }
+wgpu = "30"
+xe-gpu = { path = "../xe-gpu" }
 xe-cpu = { path = "../xe-cpu" }
 xe-machine = { path = "../xe-machine" }
 xe-boot = { path = "../xe-boot" }
