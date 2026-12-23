@@ -28,6 +28,9 @@ pub struct BootConfig {
     pub hdd_scratch: bool,
     /// The disc in the drive: a file of 2048 byte blocks, only ever read.
     pub disc: Option<PathBuf>,
+    /// The clock at power-on in Unix milliseconds; the host's time if not set.
+    /// The same time gives the same run.
+    pub rtc: Option<u64>,
 }
 
 impl Default for BootConfig {
@@ -42,6 +45,7 @@ impl Default for BootConfig {
             hdd: None,
             hdd_scratch: false,
             disc: None,
+            rtc: None,
         }
     }
 }
@@ -116,6 +120,8 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    soc.smc.set_clock(cfg.rtc.unwrap_or(now));
     if let Some(sp) = &n.image.spare {
         soc.nand_spare = sp.clone();
     }
