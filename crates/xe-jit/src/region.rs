@@ -1,5 +1,6 @@
 //! Which instructions to compile together: everything reachable from an
-//! entry point by direct branches inside its 4 KB page, up to a limit.
+//! entry point by direct branches inside its 4 KB page, up to a limit and to
+//! where code that has been compiled often enough goes on.
 
 use xe_cpu::insn::Insn;
 
@@ -81,7 +82,8 @@ pub struct Region {
 
 impl Region {
     /// `stop(i)`: whether word `i` has to be left to the interpreter.
-    pub fn find(words: &[u32; PAGE], entry: usize, real_mode_fetch: bool, stop: impl Fn(usize) -> bool) -> Region {
+    /// `elsewhere(i)`: whether to go on at `i` in code of its own.
+    pub fn find(words: &[u32; PAGE], entry: usize, real_mode_fetch: bool, stop: impl Fn(usize) -> bool, elsewhere: impl Fn(usize) -> bool) -> Region {
         let mut seen = [false; PAGE];
         let mut leader = [false; PAGE];
         let mut queue = std::collections::VecDeque::from([entry]);
@@ -89,7 +91,7 @@ impl Region {
         let mut total = 0;
         while let Some(start) = queue.pop_front() {
             let mut i = start;
-            while i < PAGE && !seen[i] && total < MAX_INSNS && !stop(i) {
+            while i < PAGE && !seen[i] && total < MAX_INSNS && !stop(i) && (i == entry || !elsewhere(i)) {
                 seen[i] = true;
                 total += 1;
                 let f = flow(i, words[i], real_mode_fetch);

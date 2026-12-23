@@ -16,7 +16,7 @@ USAGE:
                       disassemble big-endian PowerPC code
   xeos boot           [--nand FILE] [--keys FILE] [--fuses FILE]
                       [--steps N] [--break ADDR,...] [--trace N] [--lax]
-                      [--interpret] [--parallel]
+                      [--interpret] [--parallel] [--speed N]
                       [--dump-sram FILE] [--dump-ram FILE] [--peek PHYS]...
                       [--log-pc ADDR,... --log-regs 16,17] [--reg ADDR=VALUE]...
                       [--frame FILE.png] [--wav FILE.wav] [--draws FILE.txt [--draw-images DIR]]
@@ -45,6 +45,7 @@ Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
 --parallel runs the CPU threads side by side on several host threads. That is
 faster when many are busy, but does not repeat exactly.
+--speed N tells how long every N instructions took.
 --renderer software (the default) is the reference; gpu draws on the graphics
 card. --compare plays the draws of the run back through both, and writes the
 last frame of each to DIR; --stray also names every draw after which EDRAM
@@ -424,8 +425,11 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
         Stop::Limit
     };
+    let every = o.num("speed", 0)?;
+    let laps = (1..).map(|n| resumed_at + n * every).take_while(|&at| every > 0 && at < steps);
+    let mut lap = (t0, clock);
     let mut stop = Stop::Limit;
-    for (at, event) in timeline(&o)? {
+    for (at, event) in timeline(&o, laps)? {
         stop = advance(&mut m, at.min(steps));
         if !matches!(stop, Stop::Limit) || at > steps {
             break;
@@ -435,6 +439,11 @@ fn boot(o: &Opts) -> Result<(), String> {
             Do::Plug(on) => m.soc.plug_pad(on),
             Do::Eject => m.soc.press_eject(),
             Do::Press(button, down) => m.soc.usb.pad.press(button, down),
+            Do::Lap => {
+                let now = (std::time::Instant::now(), m.cpus[0].tb);
+                println!("  @{} {:.2?} for {:.2} s of the console", m.icount, now.0 - lap.0, (now.1 - lap.1) as f64 / 50e6);
+                lap = now;
+            }
         }
     }
     if matches!(stop, Stop::Limit) {
@@ -753,12 +762,13 @@ enum Do {
     Plug(bool),
     Eject,
     Press(u16, bool),
+    Lap,
 }
 
 /// The events of `--blind` and `--pad`, in order. A pad event is
 /// `plug`, `pull`, `eject` (the console's button) or a button, which is held for twelve million instructions.
-fn timeline(o: &Opts) -> Result<Vec<(u64, Do)>, String> {
-    let mut out = Vec::new();
+fn timeline(o: &Opts, laps: impl Iterator<Item = u64>) -> Result<Vec<(u64, Do)>, String> {
+    let mut out: Vec<_> = laps.map(|at| (at, Do::Lap)).collect();
     if let Some(r) = o.get("blind") {
         let (from, to) = r.split_once('-').ok_or("--blind wants FROM-TO (instruction counts)")?;
         out.push((parse_num(from)?, Do::Blind(true)));

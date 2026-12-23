@@ -18,7 +18,7 @@ mod vmx;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 
 use cranelift_codegen::control::ControlPlane;
@@ -76,6 +76,17 @@ pub struct Key {
     pub mode: Mode,
 }
 
+impl Key {
+    fn word(&self) -> usize {
+        (self.ea & 0xFFF) as usize / 4
+    }
+
+    /// The key of the page's first word.
+    fn page(&self) -> Key {
+        Key { ea: self.ea & !0xFFF, at: self.at & !0xFFF, mode: self.mode }
+    }
+}
+
 /// What helpers called from compiled code work on.
 #[repr(C)]
 struct Ctx<'a> {
@@ -85,11 +96,13 @@ struct Ctx<'a> {
     bus: *mut (dyn Bus + 'a),
     mode: Mode,
     halt: Option<Halt>,
+    /// Instructions that may run before control goes back to [`Jit::run`].
+    limit: u64,
 }
 
 /// Host code of a region; called through [`Enter`] only.
 type Code = u64;
-type Enter = unsafe extern "C" fn(Code, *mut Thread, *mut Ctx, u64) -> u64;
+type Enter = unsafe extern "C" fn(Code, *mut Thread, *mut Ctx) -> u64;
 
 /// How a run of compiled code ended.
 #[derive(Debug)]
@@ -104,6 +117,11 @@ pub struct Ran {
 const HOT: u8 = 100;
 const HEAT: usize = 1 << 16;
 const ARENA: usize = 512 << 20;
+/// Times an instruction is compiled as part of code that starts elsewhere.
+/// Less makes loops come apart, more fills the host's caches with copies.
+const COPIES: u8 = 4;
+/// In [`Home::copies`]: a block starts here.
+const START: u8 = 0x80;
 
 pub enum Found {
     Code(Compiled),
@@ -125,11 +143,21 @@ struct Pending {
     lines: u32,
 }
 
+/// What is compiled of a page of the program.
+struct Home {
+    /// The code for each word, or [`Jit::miss`]. Compiled code jumps through
+    /// these within the page.
+    links: Box<[AtomicU64; PAGE]>,
+    copies: Box<[u8; PAGE]>,
+}
+
 struct Job {
     id: u64,
     key: Key,
     words: [u32; PAGE],
     region: Region,
+    /// Address of [`Home::links`].
+    links: usize,
 }
 
 struct Done {
@@ -146,10 +174,15 @@ pub struct Jit {
     arena: region_alloc::Allocation,
     used: usize,
     enter: Enter,
-    enter_len: usize,
+    /// Goes back to [`Jit::run`] to look for code.
+    miss: Code,
+    /// How much of the arena these two take.
+    fixed: usize,
     /// Changes when code has been forgotten.
     epoch: u64,
     blocks: HashMap<Key, Entry, BuildHasherDefault<KeyHasher>>,
+    /// By the key of the page's first word.
+    homes: HashMap<Key, Home, BuildHasherDefault<KeyHasher>>,
     /// Keys of the blocks in each page of code.
     pages: HashMap<u32, Vec<Key>>,
     /// How often code that is not compiled was wanted, by a hash of its key.
@@ -194,13 +227,18 @@ impl Jit {
         let mut arena = region_alloc::alloc(ARENA, region_alloc::Protection::READ_WRITE_EXECUTE).map_err(|e| e.to_string())?;
         let mut c = Compiler::new(isa.clone());
         translate::enter(&mut c.cctx.func, &mut c.fctx, isa.default_call_conv(), isa.frontend_config());
-        let code = c.finish();
-        // SAFETY: the arena is larger, and this is a function of this type.
-        let enter = unsafe {
-            let p = arena.as_mut_ptr::<u8>();
+        let mut fixed = 0;
+        // SAFETY: the arena is larger.
+        let mut place = |code: Vec<u8>| unsafe {
+            let p = arena.as_mut_ptr::<u8>().add(fixed);
             std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
-            std::mem::transmute::<*mut u8, Enter>(p)
+            fixed += code.len().next_multiple_of(64);
+            p
         };
+        // SAFETY: this is a function of this type.
+        let enter = unsafe { std::mem::transmute::<*mut u8, Enter>(place(c.finish())) };
+        translate::miss(&mut c.cctx.func, &mut c.fctx, isa.frontend_config());
+        let miss = place(c.finish()) as Code;
         let (jobs, queue) = mpsc::channel::<Box<Job>>();
         let queue = Arc::new(Mutex::new(queue));
         let (finished, done) = mpsc::channel();
@@ -219,11 +257,13 @@ impl Jit {
         }
         Ok(Jit {
             arena,
-            used: code.len(),
+            used: fixed,
             enter,
-            enter_len: code.len(),
+            miss,
+            fixed,
             epoch: 0,
             blocks: HashMap::default(),
+            homes: HashMap::default(),
             pages: HashMap::new(),
             heat: (0..HEAT).map(|_| AtomicU8::new(0)).collect(),
             pending: HashMap::new(),
@@ -236,9 +276,10 @@ impl Jit {
 
     /// Forget everything.
     pub fn clear(&mut self) {
-        self.used = self.enter_len;
+        self.used = self.fixed;
         self.epoch += 1;
         self.blocks.clear();
+        self.homes.clear();
         self.pages.clear();
         self.heat.iter_mut().for_each(|h| *h.get_mut() = 0);
         self.pending.clear();
@@ -251,12 +292,16 @@ impl Jit {
         self.pending.retain(|k, p| k.at >> 12 != page || p.lines & line == 0);
         let Some(keys) = self.pages.get_mut(&page) else { return };
         self.epoch += 1;
-        let (blocks, stats) = (&mut self.blocks, &mut self.stats);
+        let (blocks, homes, stats) = (&mut self.blocks, &mut self.homes, &mut self.stats);
         keys.retain(|k| {
             if blocks.get(k).is_none_or(|e| e.lines & line == 0) {
                 return true;
             }
             blocks.remove(k);
+            if let Some(h) = homes.get_mut(&k.page()) {
+                h.links[k.word()].store(self.miss, Relaxed);
+                h.copies.fill(0);
+            }
             stats.dropped += 1;
             false
         });
@@ -288,15 +333,25 @@ impl Jit {
         if self.pending.contains_key(&key) {
             return None;
         }
-        let entry = (key.ea & 0xFFF) as usize / 4;
-        let region = Region::find(words, entry, key.mode.real_mode_fetch(), stop);
+        let miss = self.miss;
+        let home = self.homes.entry(key.page()).or_insert_with(|| Home {
+            links: Box::new(std::array::from_fn(|_| AtomicU64::new(miss))),
+            copies: Box::new([0; PAGE]),
+        });
+        let elsewhere = |i: usize| home.copies[i] >= START.saturating_add(COPIES);
+        let region = Region::find(words, key.word(), key.mode.real_mode_fetch(), stop, elsewhere);
         if region.blocks.is_empty() {
             return None;
         }
+        for b in &region.blocks {
+            home.copies[b.start..b.start + b.len].iter_mut().for_each(|n| *n += (*n & !START < COPIES) as u8);
+            home.copies[b.start] |= START;
+        }
+        let links = home.links.as_ptr() as usize;
         let lines = region.lines;
         self.last_id += 1;
         let id = self.last_id;
-        self.jobs.send(Box::new(Job { id, key, words: *words, region })).ok()?;
+        self.jobs.send(Box::new(Job { id, key, words: *words, region, links })).ok()?;
         self.pending.insert(key, Pending { id, lines });
         Some(lines)
     }
@@ -329,6 +384,9 @@ impl Jit {
             self.stats.compiled += 1;
             self.stats.insns += d.insns;
             self.stats.host_bytes += d.code.len() as u64;
+            if let Some(h) = self.homes.get(&d.key.page()) {
+                h.links[d.key.word()].store(code, Relaxed);
+            }
             self.blocks.insert(d.key, Entry { code, lines });
             self.pages.entry(d.key.at >> 12).or_default().push(d.key);
         }
@@ -345,11 +403,11 @@ impl Jit {
         }
         t.chain[(t.pc >> 2) as usize & (CHAIN_SIZE - 1)] = Chain { pc: t.pc, tag: t.chain_tag(mode.0), code: code.0 };
         let thread: *mut Thread = t;
-        let mut ctx = Ctx { value: [0; 2], thread, bus, mode, halt: None };
+        let mut ctx = Ctx { value: [0; 2], thread, bus, mode, halt: None, limit };
         // SAFETY: the code came from `compile`, for this thread's current
         // mode, and only touches the thread, the context and pages the bus
         // gave out through `ram_page`.
-        let n = unsafe { (self.enter)(code.0, thread, &mut ctx, limit) };
+        let n = unsafe { (self.enter)(code.0, thread, &mut ctx) };
         let insns = n & !BAIL;
         t.icount = before + insns;
         Ran { insns, bail: n & BAIL != 0, halt: ctx.halt }
@@ -410,6 +468,7 @@ impl Compiler {
                 page: job.key.ea & !0xFFF,
                 mode: job.key.mode,
                 helpers: &helpers,
+                links: job.links,
                 call_conv: self.isa.default_call_conv(),
                 frontend: self.isa.frontend_config(),
             },
@@ -476,7 +535,7 @@ unsafe extern "C" fn slow_write(ctx: *mut Ctx, ea: u64, how: u64, v: u64) -> u32
         bus.write(pa, &v.to_be_bytes()[8 - size..])
     };
     if bus.attention() {
-        t.chain_flush();
+        ctx.limit = 0;
     }
     r.is_err() as u32
 }

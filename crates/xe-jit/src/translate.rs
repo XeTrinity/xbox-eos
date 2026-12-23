@@ -111,6 +111,8 @@ pub struct Input<'a> {
     /// Effective address of the page.
     pub page: u64,
     pub mode: Mode,
+    /// Where the addresses of the page's code are, by word.
+    pub links: usize,
     pub helpers: &'a Helpers,
     pub call_conv: CallConv,
     pub frontend: TargetFrontendConfig,
@@ -128,8 +130,9 @@ pub fn translate(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, inp
     }
 }
 
-/// Thread, context, instructions executed so far, budget -> instructions
-/// executed. Regions go on to each other by tail calls.
+/// Thread, context, instructions executed so far, the region's address (for
+/// [`miss`]) -> instructions executed. Regions go on to each other by tail
+/// calls.
 fn region_signature() -> Signature {
     let mut s = Signature::new(CallConv::Tail);
     s.params.extend([AbiParam::new(I64); 4]);
@@ -140,17 +143,31 @@ fn region_signature() -> Signature {
 /// The way in from Rust: [`region_signature`] with the region in front.
 pub fn enter(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, call_conv: CallConv, frontend: TargetFrontendConfig) {
     func.signature = Signature::new(call_conv);
-    func.signature.params.extend([AbiParam::new(I64); 4]);
+    func.signature.params.extend([AbiParam::new(I64); 3]);
     func.signature.returns.push(AbiParam::new(I64));
     let mut b = FunctionBuilder::new(func, fctx);
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let [code, thread, ctx, limit] = *b.block_params(start) else { unreachable!() };
+    let [code, thread, ctx] = *b.block_params(start) else { unreachable!() };
     let sig = b.import_signature(region_signature());
     let zero = b.ins().iconst(I64, 0);
-    let call = b.ins().call_indirect(sig, code, &[thread, ctx, zero, limit]);
+    let call = b.ins().call_indirect(sig, code, &[thread, ctx, zero, zero]);
     let n = b.inst_results(call)[0];
+    b.ins().return_(&[n]);
+    b.seal_all_blocks();
+    b.finalize(frontend);
+}
+
+/// What stands in for a region that is not compiled: leave for its address.
+pub fn miss(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, frontend: TargetFrontendConfig) {
+    func.signature = region_signature();
+    let mut b = FunctionBuilder::new(func, fctx);
+    let start = b.create_block();
+    b.append_block_params_for_function_params(start);
+    b.switch_to_block(start);
+    let [thread, _, n, pc] = *b.block_params(start) else { unreachable!() };
+    b.ins().store(MemFlagsData::trusted(), pc, thread, offset_of!(Thread, pc) as i32);
     b.ins().return_(&[n]);
     b.seal_all_blocks();
     b.finalize(frontend);
@@ -164,7 +181,6 @@ pub(crate) struct Tr<'a, 'b> {
     count: Variable,
     pub thread: Value,
     ctx: Value,
-    limit: Value,
     fast: Value,
     /// Variables anything refers to.
     touched: Set,
@@ -200,7 +216,7 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let [thread, ctx, before, limit] = *b.block_params(start) else { unreachable!() };
+    let [thread, ctx, before, _] = *b.block_params(start) else { unreachable!() };
     let fast = b.ins().load(
         I64,
         MemFlagsData::trusted().with_readonly(true).with_alias_region(Some(state)),
@@ -218,7 +234,6 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
         count,
         thread,
         ctx,
-        limit,
         fast,
         touched: 0,
         dirty: 0,
@@ -422,7 +437,6 @@ impl Tr<'_, '_> {
     /// known, back to the caller otherwise.
     fn chain(&mut self, pc: Value, done: u64) {
         self.write_back(self.dirty);
-        self.store_pc(pc);
         let n = self.count_with(done);
         let f = self.state_flags();
         let table = self.b.ins().load(I64, f.with_readonly(true), self.thread, offset_of!(Thread, chain) as i32);
@@ -443,10 +457,22 @@ impl Tr<'_, '_> {
         self.b.set_cold_block(out);
         self.b.ins().brif(miss, out, &[], on, &[]);
         self.b.switch_to_block(out);
+        self.store_pc(pc);
         self.b.ins().return_(&[n]);
         self.b.switch_to_block(on);
         let code = self.b.ins().load(I64, f, entry, offset_of!(Chain, code) as i32);
-        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, self.limit]);
+        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, pc]);
+    }
+
+    /// The same for a word of this page. Being here means its translation
+    /// holds, so nothing has to be checked.
+    fn link(&mut self, word: usize, done: u64) {
+        self.write_back(self.dirty);
+        let n = self.count_with(done);
+        let pc = self.imm(self.pc_of(word as i64) as i64);
+        let at = self.imm((self.input.links + 8 * word) as i64);
+        let code = self.b.ins().load(I64, MemFlagsData::trusted(), at, 0);
+        self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, pc]);
     }
 
     /// Leave before the current instruction, which the interpreter must do.
@@ -472,7 +498,8 @@ impl Tr<'_, '_> {
         // Run a block only if the budget covers all of it.
         let n = self.b.use_var(self.count);
         let end = self.b.ins().iadd_imm_u(n, len as i64);
-        let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, self.limit);
+        let limit = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, offset_of!(Ctx, limit) as i32);
+        let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, limit);
         let (out, on) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(out);
         self.b.ins().brif(short, out, &[], on, &[]);
@@ -580,6 +607,7 @@ impl Tr<'_, '_> {
             return;
         }
         let pc = match to {
+            Ok(w) if (0..PAGE as i64).contains(&w) => return self.link(w as usize, len),
             Ok(w) => self.pc_of(w),
             Err(a) if self.input.mode.sf() => a,
             Err(a) => a & 0xFFFF_FFFF,
