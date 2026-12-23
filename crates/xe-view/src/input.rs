@@ -163,6 +163,10 @@ pub fn set_button(s: &mut Settings, control: &Control, b: Button) {
     s.buttons.insert(control.id.into(), format!("{b:?}"));
 }
 
+/// Seconds a control is held at least. Games look at the controller once per
+/// picture and miss what is shorter.
+const TAP: f64 = 0.1;
+
 pub struct Input {
     /// None where the system has no gamepad support.
     pads: Option<Gilrs>,
@@ -170,11 +174,13 @@ pub struct Input {
     active: Option<gilrs::GamepadId>,
     /// The button pressed since the last [`Input::read`].
     pub pressed: Option<Button>,
+    /// When a key of each control last went down.
+    tapped: [f64; CONTROLS.len()],
 }
 
 impl Input {
     pub fn new() -> Input {
-        Input { pads: Gilrs::new().ok(), active: None, pressed: None }
+        Input { pads: Gilrs::new().ok(), active: None, pressed: None, tapped: [f64::NEG_INFINITY; CONTROLS.len()] }
     }
 
     /// The gamepad in use, or the first that is there.
@@ -191,7 +197,14 @@ impl Input {
     pub fn read(&mut self, ctx: &Context, s: &Settings) -> Controls {
         let mut c = ctx.input(|i| {
             let mut c = Controls::default();
-            for control in CONTROLS.iter().filter(|c| c.keys(s).into_iter().any(|k| i.key_down(k))) {
+            for (control, tapped) in CONTROLS.iter().zip(&mut self.tapped) {
+                let keys = control.keys(s);
+                if keys.iter().any(|&k| i.key_pressed(k)) {
+                    *tapped = i.time;
+                }
+                if i.time - *tapped >= TAP && !keys.iter().any(|&k| i.key_down(k)) {
+                    continue;
+                }
                 match control.does {
                     Does::Button(bit) => c.buttons |= bit,
                     Does::Trigger(t) => c.triggers[t] = 255,
@@ -228,7 +241,26 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
+
     use super::*;
+
+    #[test]
+    fn a_short_tap_lasts_long_enough_for_the_console() {
+        let key = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let ctx = Context::default();
+        let mut input = Input { pads: None, active: None, pressed: None, tapped: [f64::NEG_INFINITY; CONTROLS.len()] };
+        let mut buttons = |time, events| {
+            let mut read = 0;
+            let raw = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| read = input.read(ui.ctx(), &Settings::default()).buttons);
+            read
+        };
+        let Does::Button(a) = CONTROLS[0].does else { panic!() };
+        assert_eq!(buttons(1.0, vec![key(true), key(false)]), a);
+        assert_eq!(buttons(1.02, vec![]), a);
+        assert_eq!(buttons(1.5, vec![]), 0);
+    }
 
     #[test]
     fn no_key_stands_for_two_controls_or_is_taken_from_the_app() {

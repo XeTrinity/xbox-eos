@@ -1,6 +1,8 @@
 # Your files
 
-Everything goes in `user/`, which git ignores.
+The app finds out what your files are when you drop them on its console page, and
+writes the ones below itself. `xeos setup PATH... --to user` does the same. By hand,
+everything goes in `user/`, which git ignores.
 
 | File | Needed for |
 |---|---|
@@ -12,15 +14,17 @@ Everything goes in `user/`, which git ignores.
 
 ```toml
 cpu_key = "32 hex digits"    # per console: unlocks the keyvault and later loaders
-dvd_key = "32 hex digits"    # per console: used to confirm the keyvault decrypted
+dvd_key = "32 hex digits"    # optional: used to confirm the keyvault decrypted
 onebl_key = "32 hex digits"  # unlocks CB, the first bootloader
 security_value = "16 hex digits"  # only for games, see below
 ```
 
 `fuses.txt` is the `fuseset 00: ...` listing XeLL and J-Runner produce.
 
-The 1BL key lives in the CPU's boot ROM, not the NAND. NAND tools such as
-J-Runner/xeBuild carry it; this project does not.
+The 1BL key lives in the CPU's boot ROM, not the NAND, and this project does not
+have it. The ROM is 32 KB at physical address `0x200_0000_0000`, which a program
+running on the console through XeLL can read; there is none for it here yet. The
+app and `xeos setup` find the key in such a copy.
 
 ## security_value
 
@@ -36,7 +40,8 @@ To get it from a console that starts XeLL:
 2. Copy `target/tools/powerpc-unknown-linux-gnu/release/security-value` to a
    FAT32 USB stick as `xenon.elf`.
 3. Plug it in and start XeLL (the eject button turns the console on). It shows 16
-   digits over a line. Type them into `keys.toml` without spaces.
+   digits over a line. Type them in on the app's console page, or into
+   `keys.toml` without spaces.
 4. Turn the console off and take the stick out.
 
 The program only reads that register and draws; it changes nothing.

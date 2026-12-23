@@ -211,6 +211,13 @@ fn caption(ui: &Ui, art: Rect, title: &str, below: &str, color: Color32) {
     theme::paint_text(ui.painter(), pos2(x, art.bottom() + 31.0), Align2::LEFT_TOP, below, egui::FontId::proportional(13.5), color, width);
 }
 
+/// A double click anywhere, a click on the mark in the middle, or a click that
+/// is not the mouse's: Enter, or a screen reader.
+fn starts(ui: &Ui, r: &egui::Response, art: Rect) -> bool {
+    let on_mark = || ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.distance(art.center()) < 28.0);
+    r.double_clicked() || r.clicked() && (!r.clicked_by(egui::PointerButton::Primary) || on_mark())
+}
+
 fn play_mark(ui: &Ui, art: Rect) {
     ui.painter().circle_filled(art.center(), 25.0, SUN);
     theme::icon(ui.painter(), Rect::from_center_size(art.center() + vec2(1.0, 0.0), vec2(26.0, 26.0)), Icon::Play, NIGHT);
@@ -225,11 +232,11 @@ fn console_tile(ui: &mut Ui, at: Rect, on: bool, acts: &mut Vec<Act>) {
     theme::sky(&p, Rect::from_min_max(art.min, pos2(art.right(), art.top() + art.height() * 0.72)), 1.0);
     theme::sun(&p, art.center().x, art.top() + art.height() * 0.72, art.height() * 0.2, 0.5);
     theme::horizon(&p, Rect::from_min_size(pos2(art.left(), art.top() + art.height() * 0.72), vec2(art.width(), 2.0)), 1.0);
-    if r.hovered() {
+    if r.hovered() || r.has_focus() {
         play_mark(ui, art);
     }
     caption(ui, art, "Console", if on { "It is on" } else { "Start it without a disc" }, MUTED);
-    if r.double_clicked() || r.clicked() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    if starts(ui, &r, art) {
         acts.push(if on { Act::Watch } else { Act::Start(None) });
     }
 }
@@ -276,7 +283,7 @@ fn game_tile(ui: &mut Ui, at: Rect, e: &Entry, picture: Option<&TextureHandle>, 
         let spot = Rect::from_min_size(art.right_top() + vec2(-34.0, 8.0), vec2(26.0, 26.0));
         p.circle_filled(spot.center(), 16.0, NIGHT.gamma_multiply(0.8));
         theme::icon(&p, spot.shrink(2.0), Icon::Warning, BAD);
-    } else if r.hovered() {
+    } else if r.hovered() || r.has_focus() {
         play_mark(ui, art);
     }
     let mut asked = None;
@@ -303,7 +310,7 @@ fn game_tile(ui: &mut Ui, at: Rect, e: &Entry, picture: Option<&TextureHandle>, 
     });
     if bad && r.clicked() {
         asked = Some(e.clone());
-    } else if !bad && r.double_clicked() || !bad && r.clicked() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    } else if !bad && starts(ui, &r, art) {
         acts.push(if on { Act::Insert(e.path.clone()) } else { Act::Start(Some(e.path.clone())) });
     }
     let r = if e.title.len() > 24 { r.on_hover_text(&e.title) } else { r };

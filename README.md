@@ -1,28 +1,117 @@
 # xbox-eos
 
-A low-level Xbox 360 emulator in Rust. The goal is to boot a real console's
-own NAND (bootloaders, hypervisor, kernel, dashboard) the way the hardware
-does, instead of faking the OS like high-level emulators do.
+An Xbox 360 emulator that runs your own console's system software: its
+bootloaders, hypervisor, kernel and dashboard, the way the hardware does,
+instead of imitating them. Written in Rust.
 
-Bring your own console files: a NAND dump, your fuses and your keys. No
-Microsoft code or keys are in this repository.
+You bring the files of a console you own. **No keys, no Microsoft code and no
+games are in this project**, and it does not say where to download any.
 
-## Status
+**What to expect.** The dashboard works, with sound, a controller, profiles and
+a hard drive. Call of Duty 4 starts from a dump of its disc and gets into the
+first mission, at about full speed on a fast computer. No other game has been
+tried, so expect most to have problems. There is no network, and no Kinect.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) and the running findings in
-[docs/BOOT_LOG.md](docs/BOOT_LOG.md).
+## Play
 
-A real Corona NAND boots from power-on through the console's own bootloaders,
-hypervisor and kernel, plays the boot animation and reaches the dashboard,
-which can be used with a controller. A hard drive can be formatted and holds
-profiles. PowerPC code is recompiled to host code, and drawing is done on the
-computer's graphics card or in software ([docs/GRAPHICS.md](docs/GRAPHICS.md)).
+You need a 64-bit computer with a graphics card and a current driver for
+Vulkan or Direct3D 12. There are no finished downloads yet: install
+[Rust](https://rustup.rs), then
 
-Sound plays. Call of Duty 4 starts from a dump of its disc and gets into the
-first mission, which runs at about full speed on a fast computer. No other
-game has been tried.
+```
+cargo build --release
+```
 
-## Layout
+and open `target/release/xe-view` (`xe-view.exe` on Windows) with a double
+click.
+
+### 1. Set up your console
+
+The first page asks for your console's files. Drop the folder with your backups
+on it. Every file is looked at, and the page says what is right, what is wrong
+and what is still missing.
+
+| What | Where it comes from |
+|---|---|
+| NAND backup | The console's built-in memory, 16 MB or more. XeLL offers it over the network; J-Runner reads it. |
+| Fuses | Twelve rows of digits, which XeLL shows and J-Runner saves. The CPU key is worked out from them. |
+| 1BL key | It is in the processor's boot ROM, which a program running on the console can copy. |
+| Security value | Only for games. A small program in this project reads it from the console. |
+
+[docs/KEYS.md](docs/KEYS.md) has more on each. Everything stays on your
+computer; copies are kept in the folder that the settings page names. Treat that
+folder, saved states included, like your keys.
+
+### 2. Start it
+
+The button at the bottom left turns the console on. A gamepad works as soon as it
+is plugged in. On the keyboard:
+
+| Console | Keys | | Console | Keys |
+|---|---|---|---|---|
+| A, B | Enter or Space, Backspace | | Left stick | W A S D, F to click |
+| X, Y | X, Y | | Right stick | I J K L, H to click |
+| Start, Back | Tab, ` | | Bumpers | Q, O |
+| D-pad | Arrow keys | | Triggers | E, U |
+
+The settings page has a controller that shows what you press, and changes any of
+these. In the console, Esc brings up its controls, and again goes back to the
+library.
+
+| Key | |
+|---|---|
+| F5, F9 | Quick save, quick load: one for each disc |
+| F8 | Pause |
+| F11 | Full screen |
+| F3 | Frame times over the picture |
+| F12 | Developer view: what the machine is doing |
+
+A quick save fits the hard drive as it was. Once the console has written to its
+drive, for example because the game saved, an older quick save is refused.
+
+### 3. Add games
+
+In the library, add the folder with your disc images, then double-click one. An
+image that cannot work says why.
+
+The console checks discs itself, and xbox-eos leaves that check alone. So an
+image has to be of the whole disc (a `.iso`) and needs its security sector next
+to it: the same name with `.security` or `.ss`. redumper with an OmniDrive makes
+both. Your dump must come with the security value from step 1, too.
+
+Double-clicking a game turns the console on with the disc in its drive. When the
+dashboard is there, the game is already chosen: press A (Enter) to start it.
+
+Many games have their name and picture encrypted on the disc. The library learns
+them the first time the game runs.
+
+### Hard drives
+
+Setting up a console gives it an empty hard drive. On the hard drives page you
+can make others from 8 to 2000 GB, choose the one in the console, see what is on
+them, copy files out, and install packages: games, demos and add-ons as a
+console's drive has them (with the `.data` folder next to the file, if there is
+one), or as an `.xcp`. A drive is a file that starts small and grows with what is
+on it. Only drives made here can be used, so that a dump of a real one is never
+written to.
+
+The console decides whether a package may be played. A purchased game names the
+console or profile that bought it, and starts only there. An `.xcp` straight from
+Microsoft's servers names nobody: the console lists it but does not start it.
+
+### Taking it with you
+
+Make a folder called `user` next to the program. Settings, console files and
+drives are then kept in there, instead of in your account.
+
+## For developers
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for where this is going,
+[docs/BOOT_LOG.md](docs/BOOT_LOG.md) for the findings and
+[docs/GRAPHICS.md](docs/GRAPHICS.md) for the graphics. PowerPC code is recompiled
+to host code, and drawing is done on the graphics card or in software.
+
+### Layout
 
 | Crate | What |
 |---|---|
@@ -34,39 +123,47 @@ game has been tried.
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
 | `xe-boot` | Builds a ready-to-boot machine from the user's files |
 | `xe-xma` | XMA audio decoder |
-| `xe-view` | The console in a window, with controller input and a look inside (egui) |
+| `xe-view` | The app: library, set-up, hard drives, and the console in a window (egui) |
 | `xeos` | Command line |
 
-## Use
+### Command line
 
-`user/nand.bin` is used if present, otherwise the first `nanddump*.bin`
-found under `user/`.
+Run from the project, both programs use its `user/` folder (gitignored):
+`user/nand.bin`, or else the first `nanddump*.bin` found there, `user/keys.toml`
+and `user/fuses.txt`.
 
 ```
-cargo build --release
-# put your files in user/ (gitignored), see user/README.md and docs/KEYS.md
-target/release/xeos nand                 # inspect and verify the dump
-target/release/xeos nand extract         # decrypted keyvault + bootloaders
-target/release/xe-view --lax             # boot it in a window; the keys are listed there
+target/release/xeos setup PATH... --to user    # find out what files are, and keep what is needed
+target/release/xeos nand                       # inspect and verify the dump
+target/release/xeos nand extract               # decrypted keyvault + bootloaders
 target/release/xeos boot --lax --steps 7000000000 --frame out.png   # to the dashboard, no window
 target/release/xeos disasm FILE --offset 0x3e0
-target/release/xeos disk create user/hdd.img   # a blank hard drive
-target/release/xeos disk install user/hdd.img PACKAGE   # after formatting it on the console
-target/release/xe-view --lax --hdd user/hdd.img --disc FILE.iso
+target/release/xeos disk create user/hdd.img   # an empty hard drive
+target/release/xeos disk list user/hdd.img
+target/release/xeos disk install user/hdd.img PACKAGE
+target/release/xe-view --hdd user/hdd.img --disc FILE.iso   # straight into the console
 ```
 
-`--lax` lets the console touch hardware that is not emulated yet; without it
-the first such access stops the machine and names the device.
+`xe-view --help` lists its options. With one about the console (`--disc`, `--hdd`,
+`--load`, `--boot` and so on) it starts the console at once.
 
-A gamepad on the computer works as the console's controller, and so does the
-keyboard. `--renderer software` draws without the graphics card.
+`xeos boot` stops at the first access to hardware that is not emulated and names
+the device, unless `--lax` is given. The app goes on by default, and stops with
+`--strict`.
+
 `xeos boot --pad` presses buttons and moves sticks at given times.
-`--save FILE.state` and `--load FILE.state` skip the boot. A state
-holds the console's memory, keys included, so treat it like the NAND dump.
+`--save FILE.state` and `--load FILE.state` skip the boot. A state holds the
+console's memory, keys included. It fits only the drive contents it was saved
+with; with `--hdd-scratch` the drive's file stays as it is, and what the console
+writes is kept in saved states instead.
 
-The viewer runs the console's six CPU threads side by side on several host
-threads, and `xeos boot` does with `--parallel`. Such a run does not repeat
-exactly, so look for bugs without it (`--one-thread` in the viewer).
+The app runs the console's six CPU threads side by side on several host threads,
+and `xeos boot` does with `--parallel`. Such a run does not repeat exactly, so
+look for bugs without it (`--one-thread` in the app). `--renderer software` draws
+without the graphics card.
+
+`xeos boot --wav FILE.wav` writes the console's sound. In the app it has gaps when
+the emulator runs more than 5% slower than the console.
 
 ### Frame times
 
@@ -77,37 +174,3 @@ spent its time on, and the rate the game itself draws at.
 `xe-view --bench SECONDS --warm SECONDS --out FILE` measures after a warm-up,
 writes a report and every frame (`FILE.csv`), and exits. With `--load` and
 `--pad` it can play the same scene each time.
-
-### Sound
-
-The viewer plays the console's sound: M mutes, `-` and `=` change the volume,
-`--mute` starts it silent. When the emulator runs more than 5% slower than the
-console, the sound has gaps. `xeos boot --wav FILE.wav` writes
-the same sound without either.
-
-### Hard drive and discs
-
-`xeos disk create` makes a blank 20 GB drive that takes only the space the
-console uses. Attach it with `--hdd`, then format it on the console: settings,
-System, Storage, Hard Drive, Y, Format. It asks for the console's serial
-number. Profiles and saves then stay on the drive.
-
-- Only drives made by `xeos disk create` can be attached; any other file is
-  refused, so a dump of a real drive cannot be overwritten.
-- A saved state fits only the drive contents it was saved with, and loading it
-  later fails with a message. With `--hdd-scratch` the drive's file stays as it
-  is, and what the console writes is kept in saved states instead.
-
-`xeos disk install` copies a signed package (a game, demo or add-on) to a
-formatted drive: the file from a console's drive, with its `.data` folder next
-to it if it has one, or an `.xcp`. The console itself decides whether it may be
-played. A purchased game names the console or profile that bought it. An `.xcp`
-straight from Microsoft's servers names nobody and its signature is not valid
-yet, so the console lists it but does not start it.
-
-`--disc` takes an image of 2048 byte blocks and never writes to it. In the
-viewer, drop an `.iso` on the window to change discs, and press E for the
-eject button. Data discs can be read. A game disc needs its security
-sector (2048 bytes) next to the image, as `FILE.security` or `FILE.ss`, an image
-of the whole disc (redumper with an OmniDrive makes both), and `security_value` in
-`keys.toml` ([docs/KEYS.md](docs/KEYS.md)).

@@ -10,7 +10,7 @@ use xe_gpu::host::Card;
 
 use crate::console::{Console, Launch};
 use crate::drives::{self, Drives};
-use crate::input::{Controls, Input};
+use crate::input::{self, CONTROLS, Controls, Input};
 use crate::job::{self, Picked};
 use crate::options;
 use crate::library::{self, Library};
@@ -556,6 +556,13 @@ impl App {
         let (name, what) = (machine::JOURNEY[reached].1, machine::JOURNEY[reached].2);
         theme::paint_text(p, pos2(rect.center().x, y + 26.0), Align2::CENTER_TOP, "Your console is starting", theme::title(28.0), INK, rect.width());
         theme::paint_text(p, pos2(rect.center().x, y + 64.0), Align2::CENTER_TOP, &format!("{name}: {what}"), egui::FontId::proportional(15.0), MUTED, rect.width());
+        // The console does not start a disc by itself.
+        if let Some(game) = self.disc_name() {
+            let keys = CONTROLS[0].keys(&self.settings).into_iter().map(input::key_name).collect::<Vec<_>>().join(" or ");
+            let keys = if keys.is_empty() { String::new() } else { format!(" ({keys} on the keyboard)") };
+            let text = format!("When its menu is there, press A to play {game}{keys}");
+            theme::paint_text(p, pos2(rect.center().x, y + 100.0), Align2::CENTER_TOP, &text, egui::FontId::proportional(17.0), SUN, rect.width() - 40.0);
+        }
     }
 
     fn trouble(&mut self, ui: &mut Ui, frame: &eframe::Frame) {

@@ -48,9 +48,9 @@ const NEEDS: [Need; 4] = [
     Need {
         name: "1BL key",
         what: "The key in the processor's boot ROM, which opens the first bootloader.",
-        how: "It is not in the NAND, and xbox-eos does not have it. Programs that build NAND images need it too: if you have used \
-              J-Runner or xeBuild, drop its folder here, and the key is found in its options or logs. A 32 KB dump of your \
-              console's boot ROM will also do.",
+        how: "It is not in the NAND, and xbox-eos does not have it. A program running on the console through XeLL can copy the \
+              boot ROM: 32 KB from address 0x200_0000_0000. xbox-eos has no such program yet. Drop the copy here and the key is \
+              found in it, or type in its 32 digits below.",
     },
     Need {
         name: "Security value",
