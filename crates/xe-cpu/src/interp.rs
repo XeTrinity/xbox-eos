@@ -543,17 +543,24 @@ impl Thread {
         }
     }
 
-    /// Drop TLB entries covering `ea` (tlbie from this or another thread).
-    pub fn tlb_invalidate(&mut self, ea: u64) {
-        let mut hit = None;
+    /// Drop the TLB entries that the RB of a tlbie or tlbiel names (from
+    /// this or another thread): one page, or with both IS bits (0xC00) a
+    /// whole congruence class. The hypervisor empties the TLB class by class.
+    pub fn tlb_invalidate(&mut self, rb: u64) {
+        let ea = rb & !0xFFF;
+        let class = (rb & 0xC00 == 0xC00).then_some((rb >> 12 & 0xFF) as u16);
+        let mut out = Vec::new();
         self.tlb.retain(|e| {
-            let covers = ea >= e.ea && ea - e.ea < e.size;
-            if covers {
-                hit = Some((e.ea, e.size));
+            let gone = match class {
+                Some(class) => e.slot.is_some_and(|s| s >> 4 == class),
+                None => ea >= e.ea && ea - e.ea < e.size,
+            };
+            if gone {
+                out.push((e.ea, e.size));
             }
-            !covers
+            !gone
         });
-        if let Some((va, size)) = hit {
+        for (va, size) in out {
             self.erat_flush_range(va, size);
         }
     }
@@ -1313,13 +1320,11 @@ impl Thread {
             }
             // ---- MMU management.
             306 | 274 => {
-                // tlbie / tlbiel: drop windows covering the page in RB.
+                // tlbie / tlbiel
                 self.priv_check()?;
-                let ea = self.gpr[rb] & !0xFFF;
-                self.tlb_invalidate(ea);
-                if x == 306 {
-                    self.event = Some(Event::Tlbie(ea));
-                }
+                let rb = self.gpr[rb];
+                self.tlb_invalidate(rb);
+                self.event = Some(if x == 306 { Event::Tlbie(rb) } else { Event::Tlbiel(rb) });
             }
             370 => {
                 self.priv_check()?; // tlbia

@@ -709,13 +709,14 @@ impl Machine {
                     c.tb = tb;
                 }
             }
-            Event::Tlbie(ea) => {
+            Event::Tlbie(rb) => {
                 for (i, c) in self.cpus.iter_mut().enumerate() {
                     if i != t {
-                        c.tlb_invalidate(ea);
+                        c.tlb_invalidate(rb);
                     }
                 }
             }
+            Event::Tlbiel(rb) => self.cpus[sib].tlb_invalidate(rb),
         }
     }
 

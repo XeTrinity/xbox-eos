@@ -47,6 +47,22 @@ fn code_reads_the_security_value_as_it_is_written_in_the_keys() {
 }
 
 #[test]
+fn invalidating_a_whole_class_reaches_both_threads_of_the_core() {
+    // tlbiel r4 with IS = 3: everything in the class, whatever its page.
+    let mut m = machine(&[x(31, 0, 0, 4, 274, false)]);
+    m.cpus[0].gpr[4] = 0x35 << 12 | 0xC00;
+    let entry = |ea, class: u16| xe_cpu::TlbEntry { ea, size: 0x1000, pa: 0x4000, slot: Some(class << 4 | 1) };
+    let (hit, other) = (entry(0x3000_0000, 0x35), entry(0x3000_1000, 0x36));
+    for c in m.cpus.iter_mut() {
+        c.tlb = vec![hit, other];
+    }
+    m.run(1, &[]);
+    assert_eq!(m.cpus[0].tlb, [other]);
+    assert_eq!(m.cpus[1].tlb, [other]);
+    assert_eq!(m.cpus[2].tlb, [hit, other], "another core has its own TLB");
+}
+
+#[test]
 fn a_masked_clock_cannot_wake_anything() {
     let mut m = machine(&[]);
     asleep_on_the_clock(&mut m);

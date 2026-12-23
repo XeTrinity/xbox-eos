@@ -104,6 +104,12 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   (VA >> 16) ^ ((VA >> 24) & 0xF) << 4. For 4 KB pages it is
   (VA >> 12) ^ ((VA >> 24) & 0xF) << 4. The hypervisor's refill routine
   computes these.
+- Flushing: the hypervisor empties the whole TLB (0x1838, also a system call)
+  with one tlbiel for each of the 256 classes, RB = class << 12 | 0xC00. The
+  0xC00 (IS = 3) means all of the class, not a page. Treating it as a page
+  leaves old translations behind. Nothing shows until an address range is used
+  again: starting a game then stops the kernel with 0x1E.
+- The TLB belongs to the core, so tlbiel reaches both of its threads.
 
 ## CD (13181)
 

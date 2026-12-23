@@ -172,8 +172,10 @@ pub enum Event {
     Tscr(u64),
     /// mtspr TBL/TBU: the time base is chip-wide.
     TimeBase(u64),
-    /// tlbie: drop the page from every thread's TLB.
+    /// tlbie, with its RB: every core's TLB.
     Tlbie(u64),
+    /// tlbiel, with its RB: this core's TLB, which its two threads share.
+    Tlbiel(u64),
 }
 
 /// CTRL bits (the 32-bit Cell PPE layout Xenon shares).

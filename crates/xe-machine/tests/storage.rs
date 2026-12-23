@@ -289,7 +289,7 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
     const CAPACITY: [u8; 12] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let read = |block| [0x28, 0, 0, 0, 0, block, 0, 0, 1, 0, 0, 0];
     // Two blocks around a game of four blocks, one on each side.
-    let t = Temp::new("game");
+    let t = Temp::new("game-disc");
     std::fs::write(&t.0, (1..=6u8).flat_map(|n| [n; 2048]).collect::<Vec<_>>()).unwrap();
     let table_key = [0x5C; 16];
     let mut sector: Vec<u8> = (0..2048).map(|i| (i % 253) as u8).collect();
