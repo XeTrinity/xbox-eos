@@ -140,7 +140,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - Enters the kernel with rfid to 0x8007_8DC0, in 32-bit mode with IR, DR,
   FP and VMX on, at about 305.9 M instructions.
 
-## Kernel (17502), in progress
+## Kernel (17502)
 
 - **Software TLB replacement.** The refill handler takes the way to replace
   from SPR 946. If that register always reads the same way, a code page and
@@ -164,6 +164,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   pixels this renderer produced matches the known good images, so a
   rendering bug still ends in E74. Changing how the test images render
   (sample positions, rounding) needs a new hash, after checking the image.
+  `--blind` from the start leaves the test images out, which gives E74 too.
 - **Interrupts.** The command processor's INTERRUPT packet raises 0x54 on
   the threads in its mask. The display raises 0x58 for vertical blank and
   the programmable line. Mixing them up hangs the kernel.
@@ -176,6 +177,18 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - GPU register 0x281C bit 1 follows bit 24 of 0x6028. Registers 0x7950 and
   0x7954 are the video encoder's address and data; the kernel waits for the
   address to change after a write. Both are inferred from its polling loops.
+- **First title.** Before it starts the first title the kernel sends SMC
+  command 0x90 and waits for event 0x83 0x44 (inferred from its wait).
+- **USB.** Two OHCI hosts (bridge interrupts 4 and 6) and two EHCI hosts (5
+  and 7), whose registers start at their base address. The kernel drops a
+  controller that does not complete the security exchange in `xsm3.rs`, which
+  uses keys from the console's own keyvault.
+- **Clock.** The answer to SMC command 0x04 is five bytes of milliseconds
+  since 2001-11-15 UTC, lowest first, then a byte whose bit 0 says the clock
+  is set. Without that bit the kernel ignores the time and starts at
+  2005-11-22 12:00 (0x8006_95E8, 0x8006_1124). Command 0x85 sets the clock in
+  the same format. The emulated clock starts at the host's time or `--rtc`,
+  and then runs with the machine, not with the host.
 
 ## Drives (kernel 17502)
 

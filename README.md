@@ -12,24 +12,26 @@ Microsoft code or keys are in this repository.
 See [docs/ROADMAP.md](docs/ROADMAP.md) and the running findings in
 [docs/BOOT_LOG.md](docs/BOOT_LOG.md).
 
-Today the emulator boots a real Corona NAND through the console's own
-CB_A, CB_B (hardware init), CD and hypervisor into the kernel, with all six
-hardware threads running. The kernel passes its GPU memory self-test and
-starts the boot animation, which the emulated GPU renders at 1280x720 from
-the console's own shaders and geometry. It is software rendering and runs
-well below real time.
+A real Corona NAND boots from power-on through the console's own bootloaders,
+hypervisor and kernel, plays the boot animation and reaches the dashboard,
+which can be used with a controller. A hard drive can be formatted and holds
+profiles. PowerPC code is recompiled to host code. All drawing is done in
+software and is what limits the speed.
+
+Games do not run yet, and there is no sound.
 
 ## Layout
 
 | Crate | What |
 |---|---|
 | `xe-cpu` | Xenon PowerPC thread: interpreter, disassembler, tiny assembler |
+| `xe-jit` | Recompiler from PowerPC to host code (Cranelift) |
 | `xe-crypto` | RC4, HMAC-SHA1 (no keys) |
 | `xe-nand` | NAND images: spare/EDC, header, keyvault, boot chain decryption |
 | `xe-gpu` | Xenos GPU: shader interpreter, textures, rasterizer, EDRAM, resolves |
 | `xe-machine` | SoC address map, devices, boot ROM stand-in, HLE hooks |
 | `xe-boot` | Builds a ready-to-boot machine from the user's files |
-| `xe-view` | Live viewer: watch the boot (egui) |
+| `xe-view` | The console in a window, with controller input and a look inside (egui) |
 | `xeos` | Command line |
 
 ## Use
@@ -42,13 +44,19 @@ cargo build --release
 # put your files in user/ (gitignored), see user/README.md and docs/KEYS.md
 target/release/xeos nand                 # inspect and verify the dump
 target/release/xeos nand extract         # decrypted keyvault + bootloaders
-target/release/xe-view                   # watch it boot (Space run/pause, S step, R restart)
-target/release/xeos boot --steps 400000000   # same boot, headless, with a report
-target/release/xeos boot --steps 1100000000 --frame out.png   # save the screen
+target/release/xe-view --lax             # boot it in a window; the keys are listed there
+target/release/xeos boot --lax --steps 7000000000 --frame out.png   # to the dashboard, no window
 target/release/xeos disasm FILE --offset 0x3e0
 target/release/xeos disk create user/hdd.img   # a blank hard drive
-target/release/xe-view --hdd user/hdd.img --disc FILE.iso
+target/release/xe-view --lax --hdd user/hdd.img --disc FILE.iso
 ```
+
+`--lax` lets the console touch hardware that is not emulated yet; without it
+the first such access stops the machine and names the device.
+
+A gamepad on the computer works as the console's controller, and so does the
+keyboard. `--save FILE.state` and `--load FILE.state` skip the boot. A state
+holds the console's memory, keys included, so treat it like the NAND dump.
 
 ### Hard drive and discs
 
