@@ -147,13 +147,20 @@ enum Fprf {
     Compared(Value),
 }
 
-pub struct Helpers {
-    pub read: usize,
-    pub write: usize,
-    pub reserve: usize,
-    pub store_reserved: usize,
-    pub interp: usize,
+/// Host addresses, which are filled in when the code is put to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Symbol {
+    Read,
+    Write,
+    Reserve,
+    StoreReserved,
+    Interp,
+    /// The addresses of the page's code, by word.
+    Links,
 }
+
+pub const SYMBOLS: usize = 6;
 
 pub struct Input<'a> {
     pub words: &'a [u32; PAGE],
@@ -161,9 +168,6 @@ pub struct Input<'a> {
     /// Effective address of the page.
     pub page: u64,
     pub mode: Mode,
-    /// Where the addresses of the page's code are, by word.
-    pub links: usize,
-    pub helpers: &'a Helpers,
     pub call_conv: CallConv,
     pub frontend: TargetFrontendConfig,
 }
@@ -254,6 +258,7 @@ pub(crate) struct Tr<'a, 'b> {
     sig_mem: ir::SigRef,
     sig_interp: ir::SigRef,
     sig_region: ir::SigRef,
+    symbols: [Option<ir::GlobalValue>; SYMBOLS],
 }
 
 /// Returns whether `guess` was too small (it has been enlarged).
@@ -310,6 +315,7 @@ fn build(func: &mut ir::Function, fctx: &mut FunctionBuilderContext, input: &Inp
         sig_mem,
         sig_interp,
         sig_region,
+        symbols: [None; SYMBOLS],
     };
     let blocks: Vec<ir::Block> = input.region.blocks.iter().map(|_| t.b.create_block()).collect();
     let mut again = false;
@@ -445,6 +451,15 @@ impl Tr<'_, '_> {
         self.b.ins().iconst(I64, v)
     }
 
+    fn symbol(&mut self, s: Symbol) -> Value {
+        let g = *self.symbols[s as usize].get_or_insert_with(|| {
+            let name = self.b.func.declare_imported_user_function(ir::UserExternalName::new(0, s as u32));
+            let name = ir::ExternalName::user(name);
+            self.b.func.create_global_value(ir::GlobalValueData::Symbol { name, offset: 0.into(), colocated: false, tls: false })
+        });
+        self.b.ins().symbol_value(I64, g)
+    }
+
     pub fn imm32(&mut self, v: i64) -> Value {
         self.b.ins().iconst(I32, v)
     }
@@ -571,8 +586,8 @@ impl Tr<'_, '_> {
         self.write_back(self.dirty);
         let n = self.count_with(done);
         let pc = self.imm(self.pc_of(word as i64) as i64);
-        let at = self.imm((self.input.links + 8 * word) as i64);
-        let code = self.b.ins().load(I64, MemFlagsData::trusted(), at, 0);
+        let links = self.symbol(Symbol::Links);
+        let code = self.b.ins().load(I64, MemFlagsData::trusted(), links, 8 * word as i32);
         self.b.ins().return_call_indirect(self.sig_region, code, &[self.thread, self.ctx, n, pc]);
     }
 
@@ -842,7 +857,7 @@ impl Tr<'_, '_> {
         self.dirty = 0;
         let pc = self.imm(self.pc_of(self.at as i64) as i64);
         self.store_pc(pc);
-        let f = self.imm(self.input.helpers.interp as i64);
+        let f = self.symbol(Symbol::Interp);
         let w = self.imm32(i.0 as i64);
         let call = self.b.ins().call_indirect(self.sig_interp, f, &[self.ctx, w]);
         let status = self.b.inst_results(call)[0];
@@ -1021,7 +1036,7 @@ impl Tr<'_, '_> {
 
         self.b.switch_to_block(slow);
         let zero = self.imm(0);
-        self.slow(self.input.helpers.read, at, a, zero);
+        self.slow(Symbol::Read, at, a, zero);
         let f = self.state_flags();
         let v = self.b.ins().load(ty, f, self.ctx, offset_of!(Ctx, value) as i32);
         self.b.ins().jump(join, &[v.into()]);
@@ -1046,7 +1061,7 @@ impl Tr<'_, '_> {
         fast(self, host, 0);
         self.b.switch_to_block(slow);
         let v = if self.b.func.dfg.value_type(v) == I64 { v } else { self.zext(v) };
-        self.slow(self.input.helpers.write, at, a, v);
+        self.slow(Symbol::Write, at, a, v);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
     }
@@ -1061,7 +1076,7 @@ impl Tr<'_, '_> {
         self.b.ins().jump(join, &[v.into()]);
         self.b.switch_to_block(slow);
         let zero = self.imm(0);
-        self.slow(self.input.helpers.read, ea, plain(16), zero);
+        self.slow(Symbol::Read, ea, plain(16), zero);
         let f = self.state_flags();
         let v = self.b.ins().load(I8X16, f, self.ctx, offset_of!(Ctx, value) as i32);
         self.b.ins().jump(join, &[v.into()]);
@@ -1079,7 +1094,7 @@ impl Tr<'_, '_> {
         let f = self.state_flags();
         self.b.ins().store(f, v, self.ctx, offset_of!(Ctx, value) as i32);
         let zero = self.imm(0);
-        self.slow(self.input.helpers.write, ea, plain(16), zero);
+        self.slow(Symbol::Write, ea, plain(16), zero);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
     }
@@ -1114,7 +1129,7 @@ impl Tr<'_, '_> {
 
         self.b.switch_to_block(slow);
         let how = self.b.ins().bor_imm_u(n, PART as i64);
-        self.slow_as(self.input.helpers.write, ea, how, from);
+        self.slow_as(Symbol::Write, ea, how, from);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
     }
@@ -1130,13 +1145,13 @@ impl Tr<'_, '_> {
         }
     }
 
-    fn slow(&mut self, helper: usize, ea: Value, a: Access, v: Value) {
+    fn slow(&mut self, helper: Symbol, ea: Value, a: Access, v: Value) {
         let how = self.imm(a.size as i64 | (a.reversed as i64) << 8);
         self.slow_as(helper, ea, how, v);
     }
 
-    fn slow_as(&mut self, helper: usize, ea: Value, how: Value, v: Value) {
-        let f = self.imm(helper as i64);
+    fn slow_as(&mut self, helper: Symbol, ea: Value, how: Value, v: Value) {
+        let f = self.symbol(helper);
         let call = self.b.ins().call_indirect(self.sig_mem, f, &[self.ctx, ea, how, v]);
         let failed = self.b.inst_results(call)[0];
         let (out, on) = (self.b.create_block(), self.b.create_block());
@@ -1286,7 +1301,7 @@ impl Tr<'_, '_> {
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(slow);
         let v = self.imm(0);
-        self.slow(self.input.helpers.write, ea, plain(128), v);
+        self.slow(Symbol::Write, ea, plain(128), v);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
     }
@@ -1760,8 +1775,7 @@ impl Tr<'_, '_> {
                 let size = self.imm(if matches!(x, 20 | 150) { 4 } else { 8 });
                 let store = matches!(x, 150 | 214);
                 let v = if store { self.get(rt) } else { self.imm(0) };
-                let helpers = self.input.helpers;
-                self.slow_as(if store { helpers.store_reserved } else { helpers.reserve }, ea, size, v);
+                self.slow_as(if store { Symbol::StoreReserved } else { Symbol::Reserve }, ea, size, v);
                 let f = self.state_flags();
                 let v = self.b.ins().load(I64, f, self.ctx, offset_of!(Ctx, value) as i32);
                 if store {

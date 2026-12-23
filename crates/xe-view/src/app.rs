@@ -197,6 +197,7 @@ impl App {
         b.disc = self.tray.clone();
         b.hdd = self.drive();
         b.hdd_scratch = o.hdd_scratch;
+        b.code_cache = Some(o.cache.clone().unwrap_or_else(|| self.home.join("cache")));
         b
     }
 

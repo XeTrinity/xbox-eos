@@ -10,6 +10,7 @@ xe-cpu = { path = "../xe-cpu" }
 cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "unwind", "host-arch"] }
 cranelift-frontend = "0.139"
 cranelift-native = "0.139"
+sha1 = "0.10"
 region_alloc = { package = "region", version = "4" }
 
 [dev-dependencies]

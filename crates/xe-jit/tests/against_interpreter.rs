@@ -423,11 +423,37 @@ fn random_programs() {
     std::thread::scope(|s| {
         for part in 0..8 {
             s.spawn(move || {
-                let mut jit = Jit::new(1).unwrap();
+                let mut jit = Jit::new(1, None).unwrap();
                 for seed in (part..programs).step_by(8) {
                     check(seed, &mut jit);
                 }
             });
         }
     });
+}
+
+#[test]
+fn code_is_kept_for_the_next_run() {
+    let dir = std::env::temp_dir().join(format!("xe-jit-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = || {
+        let mut jit = Jit::new(1, Some(&dir)).unwrap();
+        (0..200).for_each(|seed| check(seed, &mut jit));
+        (jit.stats.compiled, jit.stats.kept)
+    };
+    // The same piece may be asked for twice in the first run.
+    let (all, repeated) = run();
+    assert!(repeated < all / 2);
+    assert_eq!(run(), (all, all));
+
+    let code = dir.join("code");
+    let mut data = std::fs::read(&code).unwrap();
+    let len = data.len();
+    data[..len / 4].iter_mut().step_by(1000).for_each(|b| *b ^= 1);
+    std::fs::write(&code, &data[..len / 2]).unwrap();
+    let (compiled, kept) = run();
+    assert_eq!(compiled, all);
+    assert!(kept > 0 && kept < all * 3 / 4);
+    assert_eq!(run(), (all, all));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

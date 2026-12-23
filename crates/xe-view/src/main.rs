@@ -52,6 +52,7 @@ Without options it opens on your library. These start the console at once:
   --stats small|full   show frame times over the picture, as F3 does
   --look PATH          (again and again) give the console page these files
   --user DIR           keep settings and console files there
+  --cache DIR          keep recompiled code there instead of in the user's folder
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
   --page library|drives|console|settings  --size WIDTHxHEIGHT
@@ -62,6 +63,7 @@ Without options it opens on your library. These start the console at once:
 #[derive(Default)]
 pub struct Options {
     pub home: PathBuf,
+    pub cache: Option<PathBuf>,
     pub nand: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub fuses: Option<PathBuf>,
@@ -135,6 +137,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
                     },
                     "--look" => o.look.push(value()?.into()),
                     "--user" => o.home = value()?.into(),
+                    "--cache" => o.cache = Some(value()?.into()),
                     "--snap" => o.snap = Some((value()?, 0.0)),
                     "--after" => after = seconds(value()?)?,
                     "--page" => {
