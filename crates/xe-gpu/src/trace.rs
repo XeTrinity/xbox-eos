@@ -97,10 +97,10 @@ fn reads(regs: &[u32], code: &[Vec<u32>; 2]) -> Vec<(usize, usize)> {
     out
 }
 
-fn target(d: &Draw, ram: &[u8]) -> Option<Resolve> {
-    let vs = Shader::new(Kind::Vertex, &d.code[0]);
-    let verts = draw::shade_vertices(&vs, &Env { regs: &d.regs, ram, textures: &[] }, &[0, 1, 2], None);
-    Resolve::new(&d.regs, &Window::new(&d.regs), &verts).filter(|r| r.command < 2)
+fn target(regs: &[u32], code: &[Vec<u32>; 2], ram: &[u8]) -> Option<Resolve> {
+    let vs = Shader::new(Kind::Vertex, &code[0]);
+    let verts = draw::shade_vertices(&vs, &Env { regs, ram, textures: &[] }, &[0, 1, 2], None);
+    Resolve::new(regs, &Window::new(regs), &verts).filter(|r| r.command < 2)
 }
 
 impl Trace {
@@ -116,7 +116,6 @@ impl Trace {
 
     pub(crate) fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: &Indices, ram: &[u8]) {
         let d = Draw { regs: regs.to_vec(), code: code.clone(), prim, indices: indices.clone() };
-        // What the last resolves wrote comes from playing them back, too.
         for (at, len) in reads(regs, code) {
             let end = (at + len).next_multiple_of(PAGE).min(ram.len());
             for p in (at / PAGE * PAGE..end).step_by(PAGE) {
@@ -128,6 +127,24 @@ impl Trace {
             }
         }
         self.events.push(Event::Draw(Box::new(d)));
+    }
+
+    /// What a resolve wrote comes from playing it back, so it is not a change
+    /// to record. Call after the draw.
+    pub(crate) fn drawn(&mut self, regs: &[u32], code: &[Vec<u32>; 2], ram: &[u8]) {
+        if regs[reg::MODECONTROL] & 7 != 6 {
+            return;
+        }
+        let Some(r) = target(regs, code, ram) else { return };
+        let size = format::block(r.format).bytes;
+        let [x0, y0, x1, y1] = r.area.map(|v| v as u32);
+        for (x, y) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
+            let at = r.dest.at(x, y, size) & !3;
+            let part = at..at + size.max(4) as usize;
+            if let Some(to) = self.shadow.get_mut(part.clone()) {
+                to.copy_from_slice(&ram[part]);
+            }
+        }
     }
 
     /// A frame ended.
@@ -159,7 +176,7 @@ impl Trace {
                     soft.draw(&d.regs, &d.code, d.prim, d.indices.clone(), &mut ram);
                     host_draw(&mut host, d, &mut other);
                     if resolves(d)
-                        && let Some(r) = target(d, &ram)
+                        && let Some(r) = target(&d.regs, &d.code, &ram)
                     {
                         host.settle(&mut other);
                         out.push(difference(draws, &r, &ram, &other, images && n >= last));

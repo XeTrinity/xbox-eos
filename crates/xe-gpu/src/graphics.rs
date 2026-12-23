@@ -83,6 +83,9 @@ impl Graphics {
         if self.host.is_none() || self.exact {
             self.enter_software(ram);
             self.soft.draw(regs, code, prim, indices, ram);
+            if let Some(t) = &mut self.trace {
+                t.drawn(regs, code, ram);
+            }
             return;
         }
         self.enter_card(ram);
