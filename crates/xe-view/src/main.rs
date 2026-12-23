@@ -278,13 +278,13 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn screenshot(&mut self, ui: &mut egui::Ui) {
+    fn screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, after)) = self.snap.clone() else { return };
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
         if !self.snap_requested && self.t0.elapsed().as_secs_f32() >= after {
             self.snap_requested = true;
-            let ctx = ui.ctx().clone();
-            ui.ctx().request_screenshot(move |img| {
+            let its = ctx.clone();
+            ctx.request_screenshot(move |img| {
                 let [w, h] = img.size;
                 let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                 match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|b| b.save(&path)) {
@@ -292,8 +292,8 @@ impl Viewer {
                     Some(Err(e)) => eprintln!("{path}: {e}"),
                     None => eprintln!("screenshot had an unexpected size"),
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                ctx.request_repaint();
+                its.send_viewport_cmd(egui::ViewportCommand::Close);
+                its.request_repaint();
             });
         }
     }
@@ -332,10 +332,14 @@ impl Viewer {
 }
 
 impl eframe::App for Viewer {
+    // `ui` is not called while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.screenshot(ctx);
+        self.bench(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let s = self.worker.snap.lock().unwrap().clone();
-        self.screenshot(ui);
-        self.bench(ui.ctx());
         if ui.input(|i| i.key_pressed(egui::Key::F3)) {
             self.panel = self.panel.next();
         }
@@ -938,5 +942,31 @@ fn human(n: u64) -> String {
         1_000..1_000_000 => format!("{:.1}K", n as f64 / 1e3),
         1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
         _ => format!("{:.2}B", n as f64 / 1e9),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_benchmark_ends_while_the_window_is_hidden() {
+        let out = std::env::temp_dir().join(format!("xe-view-bench-{}.txt", std::process::id()));
+        let boot = xe_boot::BootConfig { nand: "no such file".into(), ..Default::default() };
+        let cfg = worker::Config { boot, card: None, parallel: false, script: Vec::new() };
+        let sound = sound::Sound::new(true);
+        let worker = worker::spawn(cfg, None, false, sound.queue.clone(), || ());
+        let bench = Bench { length: 0.0, warm: 0.0, out: out.to_string_lossy().into_owned(), started: None };
+        let mut v = Viewer { worker, sound, nand_name: String::new(), t0: std::time::Instant::now(), snap: None, snap_requested: false, texture: None, handle: None, picture: None, tab: Tab::Screen, only_screen: false, input: input::Input::new(), controls: Default::default(), panel: perf::Panel::Off, bench: Some(bench) };
+        // eframe calls nothing but this for a window that is minimized.
+        let ctx = egui::Context::default();
+        let mut tick = || ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut v, ctx, &mut eframe::Frame::_new_kittest()));
+        tick();
+        let sent = tick().viewport_commands;
+        let written = std::fs::read(&out).is_ok();
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(out.with_extension("txt.csv"));
+        assert!(written);
+        assert!(sent.values().flatten().any(|c| *c == egui::ViewportCommand::Close));
     }
 }
