@@ -35,8 +35,8 @@ use crate::soc::{self, Soc, phys};
 use crate::{INSNS_PER_TICK, Machine, SPIN_SLICE, STAGE_EVERY, Stage, Stop, THREADS};
 
 /// Longer rounds cost less, but interrupts and graphics commands wait for
-/// them. This is about 10 microseconds of the console's time.
-const ROUND: u64 = 8192;
+/// them. This is about 20 microseconds of the console's time.
+const ROUND: u64 = 16384;
 /// How often a thread looks again at what it spins on before it leaves that
 /// for the next round.
 const SPINS: u32 = 64;
@@ -272,13 +272,14 @@ impl Bus for Port<'_, '_> {
         Ok(())
     }
 
-    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<*mut u8> {
+    fn ram_page(&mut self, addr: u64, write: bool, slot: usize) -> Option<(*mut u8, bool)> {
         match self.ram(addr & !0xFFF, 0x1000) {
             Some(at) if self.open(at, 0x1000, write) => {
-                if write && let Some(s) = &self.round.slots {
+                let writable = write || self.open(at, 0x1000, true);
+                if writable && let Some(s) = &self.round.slots {
                     s.hold(at >> 12, slot);
                 }
-                Some((self.round.ram + at) as *mut u8)
+                Some(((self.round.ram + at) as *mut u8, writable))
             }
             _ => self.devices().ram_page(addr, write, slot),
         }
