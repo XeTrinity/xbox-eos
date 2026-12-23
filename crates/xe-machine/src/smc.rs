@@ -87,7 +87,15 @@ pub struct Smc {
     /// current interrupt is acknowledged.
     more: bool,
     pub tray: crate::tray::Tray,
+    /// Time base ticks since [`EPOCH`], once someone has set the clock.
+    clock: Option<u64>,
 }
+
+/// Where the clock counts from: 2001-11-15 00:00 UTC, in Unix milliseconds.
+const EPOCH: u64 = 1_005_782_400_000;
+const MILLISECOND: u64 = 1000 * crate::ata::MICROSECOND;
+/// The clock is sent as five bytes of milliseconds.
+const CLOCK_MAX: u64 = (1 << 40) - 1;
 
 impl Smc {
     pub fn handles(addr: u64) -> bool {
@@ -178,7 +186,16 @@ impl Smc {
         }
     }
 
+    /// Set the clock to a time in Unix milliseconds. After that it runs with
+    /// the machine, not with the host.
+    pub fn set_clock(&mut self, unix_ms: u64) {
+        self.clock = Some(unix_ms.saturating_sub(EPOCH).min(CLOCK_MAX) * MILLISECOND);
+    }
+
     pub fn tick(&mut self, ticks: u64) {
+        if let Some(clock) = &mut self.clock {
+            *clock += ticks;
+        }
         if let Some(state) = self.tray.tick(ticks) {
             self.reply(&[0x83, state]);
         }
@@ -190,9 +207,11 @@ impl Smc {
             // Powered on by the power button.
             0x01 => self.reply(&[0x01, 0x11]),
             0x04 => {
-                let mut r = vec![0x04];
-                r.extend_from_slice(&rtc_now()[..5]);
-                r.extend_from_slice(&[0, 0x01, 0]);
+                // The kernel only takes the time when bit 0 of the last byte
+                // says the clock is set, and starts in 2005 otherwise.
+                let mut r = [0x04, 0, 0, 0, 0, 0, self.clock.is_some() as u8];
+                let ms = self.clock.unwrap_or(0) / MILLISECOND;
+                r[1..6].copy_from_slice(&ms.to_le_bytes()[..5]);
                 self.reply(&r)
             }
             // Four little-endian 16-bit temperatures (CPU, GPU, memory,
@@ -209,6 +228,11 @@ impl Smc {
             // the first title.
             0x90 => self.reply(&[0x83, 0x44, 0x00, 0x00]),
             0x8B if matches!(msg[1], 0x60 | 0x62) => self.move_tray(msg[1] == 0x60),
+            0x85 => {
+                let mut ms = [0; 8];
+                ms[..5].copy_from_slice(&msg[1..6]);
+                self.clock = Some(u64::from_le_bytes(ms) * MILLISECOND);
+            }
             0x82 => self.power_request = Some(msg),
             id if id & 0x80 != 0 => {} // settings: no reply
             id => self.reply(&[id]),
@@ -216,19 +240,8 @@ impl Smc {
     }
 }
 
-/// Milliseconds since 2001-11-15 00:00:00 UTC, little-endian (the SMC's
-/// real-time clock format).
-fn rtc_now() -> [u8; 8] {
-    const EPOCH_2001_11_15: u64 = 1_005_782_400; // unix seconds
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    now.saturating_sub(EPOCH_2001_11_15 * 1000).to_le_bytes()
-}
-
 xe_state::state!(SmcMessage { to_smc, bytes });
-xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more, tray });
+xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more, tray, clock });
 
 #[cfg(test)]
 mod tests {
@@ -314,6 +327,23 @@ mod tests {
             assert_eq!(recv(&mut s).unwrap()[..2], [0x83, done]);
             assert_eq!(state(&mut s), done);
         }
+    }
+
+    #[test]
+    fn the_clock_is_trusted_once_set_and_runs_with_the_console() {
+        let mut s = Smc::default();
+        let ask = |s: &mut Smc| {
+            send(s, [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let r = recv(s).unwrap();
+            (u64::from_le_bytes([r[1], r[2], r[3], r[4], r[5], 0, 0, 0]), r[6] & 1)
+        };
+        assert_eq!(ask(&mut s).1, 0);
+        send(&mut s, [0x85, 0xFF, 0xFF, 0x34, 0x12, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ask(&mut s), (0xB8_1234_FFFF, 1));
+        for _ in 0..3 {
+            s.tick(25_000);
+        }
+        assert_eq!(ask(&mut s), (0xB8_1235_0000, 1));
     }
 
     #[test]

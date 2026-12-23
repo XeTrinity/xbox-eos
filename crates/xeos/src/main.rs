@@ -24,11 +24,14 @@ USAGE:
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX]
                       [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
+                      [--rtc YYYY-MM-DD[THH:MM[:SS]]]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
                       make a blank hard drive, by default 20 GB; the file
                       only takes the space that is used
 
+--rtc sets the console's clock (UTC) at power-on, by default to the computer's
+time. Runs from power-on only repeat exactly with the same --rtc.
 --hdd-scratch leaves the hard drive file as it is: what the console writes lasts
 until the end of the run (and goes into --save states).
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -259,6 +262,30 @@ fn disk_create(o: &Opts, file: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Unix milliseconds of a UTC time written as YYYY-MM-DD[THH:MM[:SS]].
+fn parse_time(s: &str) -> Result<u64, String> {
+    let parse = || {
+        let (date, time) = s.split_once('T').unwrap_or((s, "0:0"));
+        let numbers = |s: &str, sep| s.split(sep).map(|n| n.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
+        let (date, time) = (numbers(date, '-')?, numbers(time, ':')?);
+        let ([y, m, d], [h, min, sec]) = (date[..].try_into().ok()?, match time[..] {
+            [h, min] => [h, min, 0],
+            [h, min, sec] => [h, min, sec],
+            _ => return None,
+        });
+        let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+        let months = [31, 28 + leap(y) as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let days = *months.get(m.checked_sub(1)? as usize)?;
+        // The clock starts in November 2001 and has room for 34 years.
+        if !(2002..2036).contains(&y) || !(1..=days).contains(&d) || h > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        let days = (1970..y).map(|y| 365 + leap(y) as u64).sum::<u64>() + months[..m as usize - 1].iter().sum::<u64>() + d - 1;
+        Some((((days * 24 + h) * 60 + min) * 60 + sec) * 1000)
+    };
+    parse().ok_or_else(|| format!("--rtc wants a UTC time like 2010-11-04T12:00, from 2002 to 2035, not {s}"))
+}
+
 fn boot(o: &Opts) -> Result<(), String> {
     use xe_machine::{Stop, Watch};
 
@@ -274,6 +301,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         hdd: o.get("hdd").map(Into::into),
         disc: o.get("disc").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
+        rtc: o.get("rtc").map(parse_time).transpose()?,
         ..Default::default()
     };
     for (name, v) in &o.flags {
@@ -312,6 +340,9 @@ fn boot(o: &Opts) -> Result<(), String> {
     m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
 
     if let Some(p) = o.get("load") {
+        if cfg.rtc.is_some() {
+            return Err("--rtc only works from power-on: a saved state has its own clock".into());
+        }
         m.load_file(p.as_ref()).map_err(|e| format!("{p}: {e}"))?;
         println!("resumed {p} at instruction {}", m.icount);
     }
@@ -691,4 +722,18 @@ fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), Str
     let mut e = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     e.set_color(png::ColorType::Rgba);
     e.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time;
+
+    #[test]
+    fn times_are_read_as_utc() {
+        assert_eq!(parse_time("2024-02-29T12:34:56"), Ok(1_709_210_096_000));
+        assert_eq!(parse_time("2010-11-04"), Ok(1_288_828_800_000));
+        for bad in ["2023-02-29", "1999-01-01", "2010-13-01", "2010-11-04T24:00", "today"] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
 }
