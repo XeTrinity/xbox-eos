@@ -4,6 +4,21 @@
 findings and [GRAPHICS.md](GRAPHICS.md) explains the graphics. The rules for changes,
 for people and agents alike, are in [AGENTS.md](../AGENTS.md).
 
+## Build
+
+Install [Rust](https://rustup.rs) and [Bun](https://bun.sh), then:
+
+```
+cargo build --release
+cd launcher
+bun install
+bun tauri build --no-bundle
+```
+
+This makes the console, `target/release/xe-view`, and the launcher,
+`launcher/src-tauri/target/release/xbox-eos`, which finds the console there or next to
+itself.
+
 ## Layout
 
 | Crate | What |
@@ -57,3 +72,15 @@ F3 shows them over the picture. "1% low" is the rate that 99 of 100 frames reach
 `xe-view --bench SECONDS --warm SECONDS --out FILE` measures after a warm-up, writes a
 report and every frame (`FILE.csv`), and exits. With `--load` and `--pad` it plays the
 same scene each time.
+
+## Checks and releases
+
+GitHub runs the format check, clippy and the tests for every pull request, on Windows
+and Linux. Its computers have no real graphics card, so do not rely on them for the
+drawing tests: run those on your own computer after a change to drawing.
+
+To release, set the same version in `Cargo.toml` and `launcher/src-tauri/Cargo.toml`,
+build once so that both `Cargo.lock` files follow, and push a tag such as `v0.1.0`.
+GitHub then makes a draft release with the download. Try that before you publish it.
+`bun scripts/package.ts` makes the same download on your own computer, but one with
+your folder names in it: do not hand that out.

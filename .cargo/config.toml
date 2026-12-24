@@ -2,3 +2,7 @@
 # sixteen pixels at a time and the CPU needs real fused multiply-adds.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# So that the programs start on a Windows without Microsoft's C++ runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
