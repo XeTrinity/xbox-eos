@@ -1,0 +1,100 @@
+# AGENTS.md
+
+xbox-eos (Xbox Emulated OS) is a low-level Xbox 360 emulator in Rust. It runs the
+user's own console software instead of imitating it. These rules hold for every
+change, whoever or whatever writes it. What a maintainer asks for wins over them.
+
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the layout and the command line. Read
+[docs/BOOT_LOG.md](docs/BOOT_LOG.md) before touching boot or devices, and
+[docs/GRAPHICS.md](docs/GRAPHICS.md) before touching drawing.
+
+# Never
+
+- **Never commit, upload, paste or print a user's console files**: NAND dumps, keys,
+  fuses, disc images. Saved states, memory dumps, code caches and decrypted output
+  hold the same data. `user/` is ignored by git; keep such files there, and check
+  `git status` before you commit. Do not send them to an online service.
+- **Never add Microsoft code, keys, or data out of a console**, tests included. If the
+  emulator needs some, it takes it from the user's own files while running.
+- **Never use leaked source or SDKs.** Other emulators and open source projects are
+  for facts: write what you learned in your own words and name the source. Copy no code.
+- **Never fake a result.** No special cases for one game, no made-up value to get past
+  a check. Where something can only work by standing in for the console, do it openly in
+  `crates/xe-machine/src/hle.rs` and say so in the file's header.
+- **Never write to a user's hard drive image or settings in a test.** Use a copy or
+  `--hdd-scratch`. Do not close an emulator window you did not open.
+
+# Hit every surface
+
+The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling work done, walk this list and say which entries applied:
+
+- **CPU.** An instruction lives in the interpreter (`xe-cpu`), the recompiler (`xe-jit`)
+  and the disassembler. The first two must give identical results.
+- **Renderers.** Software (`xe-gpu/src/draw.rs`) is the reference; the graphics card
+  (`xe-gpu/src/host`) has to match it. `xeos boot --compare DIR` shows differences.
+- **Threads.** The console runs on one host thread (`Machine::run_slice`) or on several
+  (`xe-machine/src/parallel.rs`).
+- **Memory.** Devices reach it through `xe-machine/src/dma.rs`, never `Soc::ram`: the
+  graphics card may hold the newest copy.
+- **Saved states.** If what a state holds changes, change `STATE_FORMAT` in
+  `xe-machine/src/lib.rs`.
+- **Programs.** The launcher, the console window (`xe-view`) and the command line
+  (`xeos`). What they share belongs in `xe-boot`, not in a copy.
+- **Settings.** `xe-boot/src/settings.rs`, the launcher's `src-tauri/src/settings.rs`,
+  `src/native.ts` and `src/settings.tsx`, and what `xe-view` does with it.
+- **Consoles.** Raw NAND (16 MB) and eMMC (4 GB); Trinity and Corona.
+- **Discs.** Images with a real security sector and images without one.
+- **Launcher.** All three library views (cards, covers, list), and every state: empty,
+  loading, failed, console running.
+- **Systems.** Code for one operating system needs an answer for the others. Say which
+  you ran it on.
+- **Docs.** Correct what the change made wrong, `docs/ROADMAP.md` included.
+
+# Check your work
+
+```
+cargo clippy --workspace --all-targets --release
+cargo test --workspace --release -- --test-threads=4
+cargo test --workspace --test against_interpreter   # after a change to xe-cpu or xe-jit
+cd launcher && bun install && bun run build         # after a change to the launcher's page
+```
+
+- More tests at a time can run out of graphics memory ("Out of Memory" from wgpu).
+- Add no new warnings. Do not call a failure old before you have seen it without your
+  change.
+- The launcher is a workspace of its own. After a change to `xe-boot` or
+  `launcher/src-tauri`, also run `cargo clippy` in `launcher/src-tauri`.
+- **Do not run `cargo fmt`.** The code is not formatted with it, and it would rewrite
+  most files. Match the code around you.
+- Tests cannot show that a console still boots, since they have no console files. If
+  you changed the CPU, devices or drawing, boot to the dashboard. If you have no
+  console files, say that this was not checked.
+- To look for a bug, run without `--parallel`: only then does a run repeat exactly.
+- For a claim about speed, measure before and after in the same sitting with
+  `xe-view --bench`, and give both numbers.
+
+# Code
+
+- Make the smallest change that solves the problem. No unrelated cleanup, and no new
+  dependency without a reason.
+- A logic bug gets a failing test first, in the test file that covers that part. Test
+  behavior, not the implementation. No sleeps or timing in tests.
+- Comment only what the code cannot show: a hardware quirk, an order that matters, a
+  tradeoff. Say where a hardware fact comes from, or that it was observed. Never tell
+  what changed or how you found it.
+- Each new `unsafe` block gets a `SAFETY:` comment that says why it holds.
+- Files from a user or a disc can be damaged: return an error, do not panic.
+- Use Bun, never npm or node.
+- Do not commit plans, notes, logs or scratch files.
+
+# Commits and pull requests
+
+Use the skills `file-pr` and `leaving-pr-comments` in `.agents/skills`.
+
+- Commit, push, or open a pull request or issue only when the person you work for asks.
+- One problem per pull request. Say what was wrong, what you changed, which surfaces
+  applied, what you checked and what you did not.
+- Say which AI tools were used and for what. The person who submits it has read it,
+  understands it and can answer questions about it.
+- Do not answer reviewers or comment on your own. Post only what the person you work for
+  asked you to post.
