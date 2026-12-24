@@ -264,6 +264,9 @@ impl<'a> Volume<'a> {
 
     /// The first cluster of the directory at `path`, made if missing.
     pub fn make_directory(&mut self, path: &[&str], dates: &[u8; 12]) -> Result<u32> {
+        if path.len() > DEEP as usize {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("directories go deeper than {DEEP}")));
+        }
         let mut at = 1;
         for name in path {
             at = match self.find(at, name)? {

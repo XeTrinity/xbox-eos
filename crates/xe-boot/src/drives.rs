@@ -163,7 +163,7 @@ fn tree(v: &mut Volume, items: Vec<Item>) -> IoResult<Vec<Node>> {
 /// Make a formatted drive in the user's folder.
 pub fn make(home: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
     let name = name.trim();
-    if name.is_empty() || name.starts_with('.') || name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c)) {
+    if name.is_empty() || name.starts_with('.') || name.contains(forbidden) {
         return Err(r#"A name cannot be empty, start with a dot or have any of \ / : * ? " < > |"#.into());
     }
     if !SIZES.contains(&gb) {
@@ -253,6 +253,52 @@ pub fn copy_out(drive: &Path, path: &[String], to: &Path, mut progress: impl FnM
     })
 }
 
+/// Copy a file or folder of the computer into the drive's root, or nothing if
+/// something is in the way.
+pub fn copy_in(drive: &Path, from: &Path) -> Result<(), String> {
+    let run = || {
+        let mut disk = DiskImage::open(drive, false)?;
+        let mut v = Volume::open(&mut disk, STORAGE)?;
+        let from = from.canonicalize()?;
+        let name = drive_name(&from)?;
+        if v.exists(&[&name])? {
+            return Err(Error::new(ErrorKind::AlreadyExists, format!("the drive has {name} already")));
+        }
+        put(&mut v, &from, &mut Vec::new())?;
+        v.commit()
+    };
+    run().map_err(|e| format!("{} was not copied: {e}.", from.display()))
+}
+
+fn put(v: &mut Volume, from: &Path, above: &mut Vec<String>) -> IoResult<()> {
+    let name = drive_name(from)?;
+    if from.is_dir() {
+        above.push(name);
+        v.make_directory(&above.iter().map(String::as_str).collect::<Vec<_>>(), &fatx::SOME_DAY)?;
+        for inside in std::fs::read_dir(from)? {
+            put(v, &inside?.path(), above)?;
+        }
+        above.pop();
+        return Ok(());
+    }
+    if std::fs::metadata(from)?.len() > u32::MAX as u64 {
+        return Err(Error::new(ErrorKind::InvalidInput, format!("{name} is larger than the 4 GB a file can have")));
+    }
+    let dir = v.make_directory(&above.iter().map(String::as_str).collect::<Vec<_>>(), &fatx::SOME_DAY)?;
+    v.add_file(dir, &name, &std::fs::read(from)?, &fatx::SOME_DAY)
+}
+
+fn drive_name(path: &Path) -> IoResult<String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if (1..=42).contains(&name.len()) && name.is_ascii() && !name.contains(forbidden) {
+        return Ok(name);
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        format!("the console allows no name like \"{name}\", only up to 42 plain characters and none of \\ / : * ? \" < > |"),
+    ))
+}
+
 /// The item at `path`, and the folder a large package keeps the rest of its
 /// data in, next to it.
 fn find(v: &mut Volume, path: &[String]) -> IoResult<Vec<Item>> {
@@ -284,9 +330,13 @@ fn copy(v: &mut Volume, item: &Item, to: &Path, progress: &mut dyn FnMut(usize))
     copied
 }
 
+fn forbidden(c: char) -> bool {
+    c.is_control() || r#"\/:*?"<>|"#.contains(c)
+}
+
 /// A name from the drive as one for the computer.
 fn plain(name: &str) -> String {
-    let n = name.replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "_");
+    let n = name.replace(forbidden, "_");
     if n.trim_matches(['.', ' ']).is_empty() { "_".repeat(n.len()) } else { n }
 }
 
@@ -336,6 +386,39 @@ mod tests {
         assert!(copy_out(&path, &file, &home, |_, _| ()).is_err(), "never replaces a file");
         assert!(copy_out(&path, &["Gone".to_string()], &home, |_, _| ()).is_err());
         assert_eq!([plain(".."), plain("a:b"), plain("save.dat")], ["__", "a_b", "save.dat"]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_folder_of_the_computer_goes_on_a_drive_and_comes_back() {
+        let home = folder("copy-in");
+        let drive = make(&home, "Mine", 20).unwrap();
+        let app = home.join("App");
+        std::fs::create_dir_all(app.join("Media/empty")).unwrap();
+        std::fs::write(app.join("default.xex"), [7; 40_000]).unwrap();
+        std::fs::write(app.join("Media/a.txt"), b"abc").unwrap();
+        copy_in(&drive, &app).unwrap();
+        assert!(copy_in(&drive, &app).is_err(), "never replaces one");
+
+        let back = home.join("back");
+        std::fs::create_dir_all(&back).unwrap();
+        copy_out(&drive, &["App".to_string()], &back, |_, _| ()).unwrap();
+        assert_eq!(std::fs::read(back.join("App/default.xex")).unwrap(), [7; 40_000]);
+        assert_eq!(std::fs::read(back.join("App/Media/a.txt")).unwrap(), b"abc");
+        assert!(back.join("App/Media/empty").is_dir());
+
+        let bad = home.join("Bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("fine"), b"").unwrap();
+        std::fs::write(bad.join("x".repeat(43)), b"").unwrap();
+        assert!(copy_in(&drive, &bad).is_err());
+        let mut deep = home.join("Deep");
+        (0..30).for_each(|_| deep.push("d"));
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(copy_in(&drive, &home.join("Deep")).is_err(), "nothing could list it");
+        assert!(drive_name(Path::new("Track 1: Intro?.mp3")).is_err());
+        let State::Ready { files, .. } = look_into(&drive) else { panic!("not ready") };
+        assert!(files.iter().all(|f| f.name != "Bad" && f.name != "Deep"), "all or nothing");
         std::fs::remove_dir_all(&home).unwrap();
     }
 

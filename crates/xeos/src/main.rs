@@ -39,6 +39,8 @@ USAGE:
   xeos disk install FILE PACKAGE
                       copy a signed package (a game, demo or add-on from a
                       console's drive, or an .xcp) to a hard drive
+  xeos disk copy FILE PATH
+                      copy any file or folder to the root of a hard drive
 
 --rtc sets the console's clock (UTC) at power-on, by default to the computer's
 time. Runs from power-on only repeat exactly with the same --rtc.
@@ -124,6 +126,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["disk", "create", file] => disk_create(&o, file),
         ["disk", "list", file] => disk_list(file),
         ["disk", "install", file, game] => disk_install(file, game),
+        ["disk", "copy", file, path] => xe_boot::drives::copy_in(Path::new(file), Path::new(path)),
         [] | ["help"] => {
             println!("{USAGE}");
             Ok(())
