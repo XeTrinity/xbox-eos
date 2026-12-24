@@ -18,14 +18,16 @@ mod region;
 mod translate;
 mod vmx;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use cache::{Cache, Hash};
+use cache::{Cache, Hash, Piece};
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{ExternalName, MaybeRelSourceLoc, SourceLoc};
@@ -38,7 +40,7 @@ use xe_cpu::state::{Chain, chain_slot};
 use xe_cpu::{Bus, Halt, Thread, msr};
 
 pub use region::PAGE;
-use region::Region;
+use region::{Block, Region};
 use translate::{BAIL, Input, PREFETCH, SYMBOLS, Symbol};
 
 /// The machine state compiled code depends on.
@@ -97,6 +99,11 @@ impl Key {
     fn page(&self) -> Key {
         Key { ea: self.ea & !0xFFF, at: self.at & !0xFFF, mode: self.mode }
     }
+
+    /// The key of word `i` of the page this is the key of.
+    fn with_word(&self, i: usize) -> Key {
+        Key { ea: self.ea + 4 * i as u64, at: self.at + 4 * i as u32, mode: self.mode }
+    }
 }
 
 /// What helpers called from compiled code work on.
@@ -138,6 +145,12 @@ pub struct Ran {
 const HOT: u8 = 30;
 const HEAT: usize = 1 << 20;
 const ARENA: usize = 512 << 20;
+/// Pieces a thread loads at a time.
+const LOADS: usize = 8;
+/// Jobs for the next run to keep. Each may hold a page.
+const SPARES: usize = 4096;
+/// How long to wait for the cache rather than interpret.
+const PATIENCE: Duration = Duration::from_micros(300);
 /// Times an instruction is compiled as part of code that starts elsewhere.
 /// Less makes loops come apart, more fills the host's caches with copies.
 const COPIES: u8 = 4;
@@ -170,21 +183,129 @@ struct Home {
     /// these within the page.
     links: Box<[AtomicU64; PAGE]>,
     copies: Box<[u8; PAGE]>,
+    /// Whether everything the cache has for the page has been asked for.
+    loaded: bool,
 }
 
+impl Home {
+    fn add(&mut self, blocks: &[Block]) {
+        for b in blocks {
+            self.copies[b.start..b.start + b.len].iter_mut().for_each(|n| *n += (*n & !START < COPIES) as u8);
+            self.copies[b.start] |= START;
+        }
+    }
+}
+
+/// Work for the compiler threads. What the cache should have goes first, and
+/// the emulator's own thread helps where that takes no reading.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    more: Condvar,
+    /// Threads that may work on spares at once.
+    sparing: usize,
+    spared: AtomicU64,
+}
+
+#[derive(Default)]
+struct Waiting {
+    loads: VecDeque<Job>,
+    reads: VecDeque<Job>,
+    compiles: VecDeque<Job>,
+    /// To compile for other modes, for the next run.
+    spares: VecDeque<Job>,
+    /// Threads at work on those.
+    sparing: usize,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The cache should have it, in memory.
+    Load,
+    /// The cache should have it.
+    Read,
+    Compile,
+    Spare,
+}
+
+impl Queue {
+    fn push(&self, job: Job) {
+        let mut w = self.waiting.lock().unwrap();
+        // One is loaded sooner than another thread wakes up, and spares are
+        // for threads that are up already.
+        let wake = match job.kind {
+            Kind::Load => !w.loads.is_empty(),
+            Kind::Read | Kind::Compile => true,
+            Kind::Spare => false,
+        };
+        match job.kind {
+            Kind::Load => w.loads.push_back(job),
+            Kind::Read => w.reads.push_back(job),
+            Kind::Compile => w.compiles.push_back(job),
+            // What does not fit gets another chance in the next run.
+            Kind::Spare if w.spares.len() == SPARES => return,
+            Kind::Spare => w.spares.push_back(job),
+        }
+        drop(w);
+        if wake {
+            self.more.notify_one();
+        }
+    }
+
+    fn load(&self) -> Option<Job> {
+        self.waiting.lock().unwrap().loads.pop_front()
+    }
+
+    /// Waits for something to do. None if there will not be anything.
+    fn next(&self) -> Option<Job> {
+        let mut w = self.waiting.lock().unwrap();
+        loop {
+            if w.closed {
+                return None;
+            }
+            if let Some(job) = w.loads.pop_front().or_else(|| w.reads.pop_front()).or_else(|| w.compiles.pop_front()) {
+                return Some(job);
+            }
+            if w.sparing < self.sparing && let Some(job) = w.spares.pop_front() {
+                w.sparing += 1;
+                return Some(job);
+            }
+            w = self.more.wait(w).unwrap();
+        }
+    }
+
+    fn spared(&self) {
+        self.waiting.lock().unwrap().sparing -= 1;
+        self.spared.fetch_add(1, Relaxed);
+    }
+
+    fn close(&self) {
+        self.waiting.lock().unwrap().closed = true;
+        self.more.notify_all();
+    }
+}
+
+/// Code to compile or load, all from one page.
 struct Job {
-    id: u64,
-    key: Key,
-    words: [u32; PAGE],
-    region: Region,
+    kind: Kind,
+    words: Arc<[u32; PAGE]>,
     /// Address of [`Home::links`].
     links: usize,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    id: u64,
+    key: Key,
+    blocks: Vec<Block>,
 }
 
 struct Done {
     id: u64,
     key: Key,
     code: Vec<u8>,
+    known: bool,
     kept: bool,
     insns: u64,
     nanos: u64,
@@ -206,14 +327,19 @@ pub struct Jit {
     /// By the key of the page's first word.
     homes: HashMap<Key, Home, BuildHasherDefault<KeyHasher>>,
     /// Keys of the blocks in each page of code.
-    pages: HashMap<u32, Vec<Key>>,
+    pages: HashMap<u32, Vec<Key>, BuildHasherDefault<KeyHasher>>,
     /// How often code that is not compiled was wanted, by a hash of its key.
     heat: Arc<[AtomicU8]>,
     kept: Arc<Kept>,
-    pending: HashMap<Key, Pending>,
+    pending: HashMap<Key, Pending, BuildHasherDefault<KeyHasher>>,
     last_id: u64,
-    jobs: mpsc::Sender<Box<Job>>,
-    done: Mutex<mpsc::Receiver<Done>>,
+    /// Pieces on their way that the cache should have.
+    loading: usize,
+    /// When the last of them was asked for.
+    asked: Instant,
+    queue: Arc<Queue>,
+    loader: Loader,
+    done: Mutex<mpsc::Receiver<Vec<Done>>>,
     compilers: Vec<JoinHandle<()>>,
     pub stats: Stats,
 }
@@ -267,8 +393,8 @@ impl Jit {
         let enter = unsafe { std::mem::transmute::<*mut u8, Enter>(place(c.finish().code)) };
         translate::miss(&mut c.cctx.func, &mut c.fctx, isa.frontend_config());
         let miss = place(c.finish().code) as Code;
-        let (jobs, queue) = mpsc::channel::<Box<Job>>();
-        let queue = Arc::new(Mutex::new(queue));
+        let queue = Arc::new(Queue { sparing: threads.div_ceil(6), ..Default::default() });
+        let loader = Loader { kept: kept.clone(), reader: None };
         let (finished, done) = mpsc::channel();
         let heat: Arc<[AtomicU8]> = (0..HEAT).map(|_| AtomicU8::new(0)).collect();
         let mut compilers = Vec::new();
@@ -277,15 +403,22 @@ impl Jit {
             let first = (n == 0).then(|| heat.clone());
             let work = move || {
                 if let Some(heat) = first {
-                    c.kept.open(&c.isa);
-                    c.kept.warm(&heat);
+                    c.loader.kept.open(&c.isa);
+                    c.loader.kept.warm(&heat);
+                    if let Some(Some(cache)) = c.loader.kept.cache.get() {
+                        cache.read_ahead();
+                    }
                 }
-                loop {
-                    let next = queue.lock().unwrap().recv();
-                    let Ok(job) = next else { return };
-                    if finished.send(c.compile(&job)).is_err() {
+                while let Some(job) = queue.next() {
+                    if job.kind == Kind::Spare {
+                        job.parts.iter().for_each(|p| c.spare(&job.words, p));
+                        queue.spared();
+                        continue;
+                    }
+                    if finished.send(job.parts.iter().map(|p| c.compile(&job, p)).collect()).is_err() {
                         return;
                     }
+                    queue.push(Job { kind: Kind::Spare, ..job });
                 }
             };
             compilers.push(std::thread::Builder::new().name("recompiler".into()).spawn(work).map_err(|e| e.to_string())?);
@@ -299,12 +432,15 @@ impl Jit {
             epoch: 0,
             blocks: HashMap::default(),
             homes: HashMap::default(),
-            pages: HashMap::new(),
+            pages: HashMap::default(),
             heat,
             kept,
-            pending: HashMap::new(),
+            pending: HashMap::default(),
             last_id: 0,
-            jobs,
+            loading: 0,
+            asked: Instant::now(),
+            queue,
+            loader,
             done: Mutex::new(done),
             compilers,
             stats: Stats::default(),
@@ -327,7 +463,14 @@ impl Jit {
     pub fn invalidate(&mut self, at: u32) {
         let page = at >> 12;
         let line = 1u32 << ((at & 0xFFF) >> 7);
-        self.pending.retain(|k, p| k.at >> 12 != page || p.lines & line == 0);
+        let homes = &mut self.homes;
+        self.pending.retain(|k, p| {
+            let stays = k.at >> 12 != page || p.lines & line == 0;
+            if !stays && let Some(h) = homes.get_mut(&k.page()) {
+                h.loaded = false;
+            }
+            stays
+        });
         let Some(keys) = self.pages.get_mut(&page) else { return };
         self.epoch += 1;
         let (blocks, homes, stats) = (&mut self.blocks, &mut self.homes, &mut self.stats);
@@ -339,6 +482,7 @@ impl Jit {
             if let Some(h) = homes.get_mut(&k.page()) {
                 h.links[k.word()].store(self.miss, Relaxed);
                 h.copies.fill(0);
+                h.loaded = false;
             }
             stats.dropped += 1;
             false
@@ -356,14 +500,20 @@ impl Jit {
             return Found::Code(Compiled(e.code));
         }
         // Counts that two host threads make at once may get lost.
-        let heat = &self.heat[hash(&key)];
+        let heat = &self.heat[place(key.ea)];
         let n = heat.load(Relaxed) + 1;
         let hot = n >= HOT;
         heat.store(if hot { 0 } else { n }, Relaxed);
         Found::None { hot }
     }
 
-    /// Have the code at `key` compiled out of its page. `stop` names words
+    /// Whether [`Jit::request`] would do nothing.
+    pub fn requested(&self, key: Key) -> bool {
+        self.pending.contains_key(&key)
+    }
+
+    /// Have the code at `key` compiled out of its page, and whatever else the
+    /// cache has for the page as it is now loaded. `stop` names words
     /// of the page that must not be compiled. Returns the 128-byte lines of
     /// the page the code comes from: [`Jit::invalidate`] has to hear of
     /// changes to them from now on. None if there is nothing to do.
@@ -372,63 +522,143 @@ impl Jit {
             return None;
         }
         let miss = self.miss;
-        let home = self.homes.entry(key.page()).or_insert_with(|| Home {
+        let page = key.page();
+        let home = self.homes.entry(page).or_insert_with(|| Home {
             links: Box::new(std::array::from_fn(|_| AtomicU64::new(miss))),
             copies: Box::new([0; PAGE]),
+            loaded: false,
         });
-        let elsewhere = |i: usize| home.copies[i] >= START.saturating_add(COPIES);
-        let region = Region::find(words, key.word(), key.mode.real_mode_fetch(), stop, elsewhere);
-        if region.blocks.is_empty() {
-            return None;
+        // Which blocks go together depends on what was compiled before them,
+        // which is not the same in every run. Those of the last run will do.
+        // Spares are left alone until they are wanted themselves.
+        let mut pieces = Vec::new();
+        let mut kind = Kind::Read;
+        let all = !home.loaded;
+        if let Some(Some(cache)) = self.kept.cache.get() {
+            home.loaded = true;
+            let mut seen = [false; PAGE];
+            pieces = cache.pieces((page.ea, page.mode.0), |p| {
+                let k = page.with_word(p.entry());
+                let new = (all && !p.spare || p.entry() == key.word())
+                    && !seen[p.entry()]
+                    && !self.blocks.contains_key(&k)
+                    && !self.pending.contains_key(&k)
+                    && p.fits(page, words)
+                    && !p.blocks().any(|b| (b.start..b.start + b.len).any(&stop));
+                seen[p.entry()] |= new;
+                new
+            });
+            if pieces.iter().all(|p| cache.at_hand(p)) {
+                kind = Kind::Load;
+            }
         }
-        for b in &region.blocks {
-            home.copies[b.start..b.start + b.len].iter_mut().for_each(|n| *n += (*n & !START < COPIES) as u8);
-            home.copies[b.start] |= START;
-        }
+        let found = pieces.iter().any(|p| p.entry() == key.word());
         let links = home.links.as_ptr() as usize;
-        let lines = region.lines;
-        self.last_id += 1;
-        let id = self.last_id;
-        self.jobs.send(Box::new(Job { id, key, words: *words, region, links })).ok()?;
-        self.pending.insert(key, Pending { id, lines });
-        Some(lines)
+        let words = Arc::new(*words);
+        let mut lines = 0;
+        let mut add = |home: &mut Home, key, blocks: Vec<Block>| {
+            home.add(&blocks);
+            let l = region::lines(&blocks);
+            lines |= l;
+            self.last_id += 1;
+            self.pending.insert(key, Pending { id: self.last_id, lines: l });
+            Part { id: self.last_id, key, blocks }
+        };
+        for some in pieces.chunks(LOADS) {
+            let parts = some.iter().map(|p| add(home, page.with_word(p.entry()), p.blocks().collect())).collect();
+            self.queue.push(Job { kind, words: words.clone(), links, parts });
+        }
+        if !pieces.is_empty() {
+            self.loading += pieces.len();
+            self.asked = Instant::now();
+        }
+        if !found {
+            let elsewhere = |i: usize| home.copies[i] >= START.saturating_add(COPIES);
+            let region = Region::find(&words, key.word(), key.mode.real_mode_fetch(), &stop, elsewhere);
+            if !region.blocks.is_empty() {
+                let parts = vec![add(home, key, region.blocks)];
+                self.queue.push(Job { kind: Kind::Compile, words, links, parts });
+            }
+        }
+        (lines != 0).then_some(lines)
+    }
+
+    /// How many jobs for the next run have been done.
+    pub fn spared(&self) -> u64 {
+        self.queue.spared.load(Relaxed)
+    }
+
+    /// Wait for what comes out of the cache, which takes less time than
+    /// interpreting it would.
+    pub fn settle(&mut self) {
+        if self.loading == 0 {
+            return;
+        }
+        loop {
+            self.poll(false);
+            if self.loading == 0 || self.pending.is_empty() || self.asked.elapsed() > PATIENCE {
+                return;
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Take in what the compiler threads have finished; with `wait`,
     /// everything asked for.
     pub fn poll(&mut self, wait: bool) {
+        self.load();
         while !self.pending.is_empty() {
             let done = self.done.get_mut().unwrap();
             let next = if wait { done.recv().ok() } else { done.try_recv().ok() };
-            let Some(d) = next else { return };
-            self.stats.nanos += d.nanos;
-            // Its code may have changed since.
-            if self.pending.get(&d.key).is_none_or(|p| p.id != d.id) {
-                continue;
-            }
-            let lines = self.pending.remove(&d.key).unwrap().lines;
-            let at = self.used.next_multiple_of(64);
-            if at + d.code.len() > ARENA {
-                self.clear();
-                return;
-            }
-            // SAFETY: in the arena, behind all code in use.
-            let code = unsafe {
-                let p = self.arena.as_mut_ptr::<u8>().add(at);
-                std::ptr::copy_nonoverlapping(d.code.as_ptr(), p, d.code.len());
-                p as Code
-            };
-            self.used = at + d.code.len();
-            self.stats.compiled += 1;
-            self.stats.kept += d.kept as u64;
-            self.stats.insns += d.insns;
-            self.stats.host_bytes += d.code.len() as u64;
-            if let Some(h) = self.homes.get(&d.key.page()) {
-                h.links[d.key.word()].store(code, Relaxed);
-            }
-            self.blocks.insert(d.key, Entry { code, lines });
-            self.pages.entry(d.key.at >> 12).or_default().push(d.key);
+            let Some(all) = next else { return };
+            all.into_iter().for_each(|d| self.take(d));
         }
+    }
+
+    /// Help the compiler threads load what the cache has.
+    fn load(&mut self) {
+        while self.loading != 0 && let Some(job) = self.queue.load() {
+            let (loaded, lost): (Vec<_>, Vec<_>) = job.parts.into_iter().partition(|p| {
+                let d = self.loader.load(true, job.links, p, &job.words);
+                d.map(|d| self.take(d)).is_some()
+            });
+            if !lost.is_empty() {
+                self.loading -= lost.len();
+                self.queue.push(Job { kind: Kind::Compile, words: job.words.clone(), links: job.links, parts: lost });
+            }
+            self.queue.push(Job { kind: Kind::Spare, words: job.words, links: job.links, parts: loaded });
+        }
+    }
+
+    fn take(&mut self, d: Done) {
+        self.stats.nanos += d.nanos;
+        self.loading -= d.known as usize;
+        // Its code may have changed since.
+        if self.pending.get(&d.key).is_none_or(|p| p.id != d.id) {
+            return;
+        }
+        let lines = self.pending.remove(&d.key).unwrap().lines;
+        let at = self.used.next_multiple_of(64);
+        if at + d.code.len() > ARENA {
+            self.clear();
+            return;
+        }
+        // SAFETY: in the arena, behind all code in use.
+        let code = unsafe {
+            let p = self.arena.as_mut_ptr::<u8>().add(at);
+            std::ptr::copy_nonoverlapping(d.code.as_ptr(), p, d.code.len());
+            p as Code
+        };
+        self.used = at + d.code.len();
+        self.stats.compiled += 1;
+        self.stats.kept += d.kept as u64;
+        self.stats.insns += d.insns;
+        self.stats.host_bytes += d.code.len() as u64;
+        if let Some(h) = self.homes.get(&d.key.page()) {
+            h.links[d.key.word()].store(code, Relaxed);
+        }
+        self.blocks.insert(d.key, Entry { code, lines });
+        self.pages.entry(d.key.at >> 12).or_default().push(d.key);
     }
 
     /// Run compiled code for at most `limit` instructions. The thread's
@@ -457,7 +687,7 @@ impl Jit {
 impl Drop for Jit {
     /// The next one can only use the cache when the compiler threads are gone.
     fn drop(&mut self) {
-        self.jobs = mpsc::channel().0;
+        self.queue.close();
         self.done = Mutex::new(mpsc::channel().1);
         for c in self.compilers.drain(..) {
             let _ = c.join();
@@ -466,8 +696,8 @@ impl Drop for Jit {
 }
 
 /// Where to count in [`Jit::heat`].
-fn hash(k: &Key) -> usize {
-    ((k.ea >> 2) ^ (k.ea >> 16)) as usize & (HEAT - 1)
+fn place(ea: u64) -> usize {
+    ((ea >> 2) ^ (ea >> 16)) as usize & (HEAT - 1)
 }
 
 /// Keys are close together, and there are millions of lookups a second.
@@ -496,19 +726,19 @@ impl Hasher for KeyHasher {
 /// The cache, opened by a compiler thread.
 struct Kept {
     dir: Option<PathBuf>,
-    cache: OnceLock<Option<Mutex<Cache>>>,
+    cache: OnceLock<Option<Cache>>,
 }
 
 impl Kept {
     /// Without one things work as well, only slower.
-    fn open(&self, isa: &OwnedTargetIsa) -> Option<&Mutex<Cache>> {
+    fn open(&self, isa: &OwnedTargetIsa) -> Option<&Cache> {
         let open = |dir: &PathBuf| {
             // Any change to the emulator may change what its code looks like.
             let mut id = Sha1::new();
             id.update(std::fs::read(std::env::current_exe().ok()?).ok()?);
             id.update(isa.flags().to_string());
             isa.isa_flags().iter().for_each(|f| id.update(f.to_string()));
-            Cache::open(dir, &id.finalize().into()).ok()?.map(Mutex::new)
+            Cache::open(dir, &id.finalize().into()).ok()?
         };
         self.cache.get_or_init(|| self.dir.as_ref().and_then(open)).as_ref()
     }
@@ -516,7 +746,7 @@ impl Kept {
     /// What was hot before counts as hot from the start.
     fn warm(&self, heat: &[AtomicU8]) {
         if let Some(Some(c)) = self.cache.get() {
-            c.lock().unwrap().wanted().filter_map(|k| heat.get(k)).for_each(|h| h.store(HOT - 1, Relaxed));
+            c.wanted().into_iter().for_each(|ea| heat[place(ea)].store(HOT - 1, Relaxed));
         }
     }
 }
@@ -550,57 +780,100 @@ impl Unlinked {
     }
 }
 
-struct Compiler {
-    isa: OwnedTargetIsa,
-    fctx: FunctionBuilderContext,
-    cctx: cranelift_codegen::Context,
+/// Gets code out of the cache.
+struct Loader {
     kept: Arc<Kept>,
+    reader: Option<File>,
 }
 
-impl Compiler {
-    fn new(isa: OwnedTargetIsa, kept: Arc<Kept>) -> Self {
-        Compiler { isa, fctx: FunctionBuilderContext::new(), cctx: cranelift_codegen::Context::new(), kept }
+impl Loader {
+    fn load(&mut self, known: bool, links: usize, part: &Part, words: &[u32; PAGE]) -> Option<Done> {
+        let start = Instant::now();
+        let cache = self.kept.cache.get()?.as_ref()?;
+        let (page, mode) = (part.key.page().ea, part.key.mode);
+        let name = name(page, mode, part.blocks.iter().cloned(), words);
+        let code = cache.get(&mut self.reader, (page, mode.0), &name, Unlinked::load)?;
+        Some(part.done(code, links, known, true, start))
     }
+}
 
-    fn compile(&mut self, job: &Job) -> Done {
-        let start = std::time::Instant::now();
+impl Part {
+    fn done(&self, code: Unlinked, links: usize, known: bool, kept: bool, start: Instant) -> Done {
         let mut addrs = [0; SYMBOLS];
         addrs[Symbol::Read as usize] = slow_read as *const () as usize;
         addrs[Symbol::Write as usize] = slow_write as *const () as usize;
         addrs[Symbol::Reserve as usize] = reserve as *const () as usize;
         addrs[Symbol::StoreReserved as usize] = store_reserved as *const () as usize;
         addrs[Symbol::Interp as usize] = interpret as *const () as usize;
-        addrs[Symbol::Links as usize] = job.links;
+        addrs[Symbol::Links as usize] = links;
+        Done {
+            id: self.id,
+            key: self.key,
+            code: code.link(&addrs),
+            known,
+            kept,
+            insns: self.blocks.iter().map(|b| b.len as u64).sum(),
+            nanos: start.elapsed().as_nanos() as u64,
+        }
+    }
+}
 
+struct Compiler {
+    isa: OwnedTargetIsa,
+    fctx: FunctionBuilderContext,
+    cctx: cranelift_codegen::Context,
+    loader: Loader,
+}
+
+impl Compiler {
+    fn new(isa: OwnedTargetIsa, kept: Arc<Kept>) -> Self {
+        Compiler { isa, fctx: FunctionBuilderContext::new(), cctx: cranelift_codegen::Context::new(), loader: Loader { kept, reader: None } }
+    }
+
+    fn compile(&mut self, job: &Job, part: &Part) -> Done {
+        let start = Instant::now();
+        if let Some(d) = self.loader.load(job.kind != Kind::Compile, job.links, part, &job.words) {
+            return d;
+        }
+        let new = self.translate(&job.words, part.key.page().ea, part.key.mode, &part.blocks, false);
+        part.done(new, job.links, job.kind != Kind::Compile, false, start)
+    }
+
+    /// Compiles `blocks` and keeps the result.
+    fn translate(&mut self, words: &[u32; PAGE], page: u64, mode: Mode, blocks: &[Block], spare: bool) -> Unlinked {
         let input = Input {
-            words: &job.words,
-            region: &job.region,
-            page: job.key.ea & !0xFFF,
-            mode: job.key.mode,
+            words,
+            region: &Region::of(blocks.to_vec()),
+            page,
+            mode,
             call_conv: self.isa.default_call_conv(),
             frontend: self.isa.frontend_config(),
         };
-        let kept = self.kept.clone();
-        let cache = kept.open(&self.isa);
-        let name = cache.map(|_| name(&input));
-        let old = cache.and_then(|c| Unlinked::load(&c.lock().unwrap().get(&name?)?));
-        let found = old.is_some();
-        let code = old.unwrap_or_else(|| {
-            translate::translate(&mut self.cctx.func, &mut self.fctx, &input);
-            let new = self.finish();
-            if let (Some(c), Some(name)) = (cache, name) {
-                // It is no worse than not having it if the disk is full.
-                let _ = c.lock().unwrap().put(name, hash(&job.key), &new.save());
+        translate::translate(&mut self.cctx.func, &mut self.fctx, &input);
+        let new = self.finish();
+        if let Some(cache) = self.loader.kept.open(&self.isa) {
+            let name = name(page, mode, blocks.iter().cloned(), words);
+            // It is no worse than not having it if the disk is full.
+            let _ = cache.put((page, mode.0), name, spare, blocks, &new.save());
+        }
+        new
+    }
+
+    /// Has the cache keep `part` for the modes it may run in next time as
+    /// well. Programs get floating point and vectors enabled when they first
+    /// use them, so where that is depends on how threads took turns.
+    fn spare(&mut self, words: &[u32; PAGE], part: &Part) {
+        let kept = self.loader.kept.clone();
+        let Some(Some(cache)) = kept.cache.get() else { return };
+        let (own, mode) = (part.key.page().ea, part.key.mode);
+        let _ = cache.used((own, mode.0), &name(own, mode, part.blocks.iter().cloned(), words));
+        let used = part.blocks.iter().flat_map(|b| &words[b.start..b.start + b.len]).fold(0, |u, &w| u | region::units(w));
+        for units in (0..4).map(|n| n << 5).filter(|n| used & !n == 0) {
+            let key = Key { mode: Mode(part.key.mode.0 & 0x1F | units), ..part.key };
+            let page = key.page();
+            if cache.pieces((page.ea, key.mode.0), |p| p.entry() == key.word() && p.fits(page, words)).is_empty() {
+                self.translate(words, page.ea, key.mode, &part.blocks, true);
             }
-            new
-        });
-        Done {
-            id: job.id,
-            key: job.key,
-            code: code.link(&addrs),
-            kept: found,
-            insns: job.region.blocks.iter().map(|b| b.len as u64).sum(),
-            nanos: start.elapsed().as_nanos() as u64,
         }
     }
 
@@ -629,16 +902,24 @@ impl Compiler {
     }
 }
 
-/// Everything a translation depends on.
-fn name(input: &Input) -> Hash {
-    let mut h = Sha1::new();
-    h.update(input.page.to_le_bytes());
-    h.update([input.mode.0]);
-    for b in &input.region.blocks {
-        h.update([b.start as u32, b.len as u32].map(u32::to_le_bytes).concat());
-        input.words[b.start..b.start + b.len].iter().for_each(|w| h.update(w.to_le_bytes()));
+impl Piece {
+    /// Whether it was made from what is in `words` now.
+    fn fits(&self, page: Key, words: &[u32; PAGE]) -> bool {
+        name(page.ea, page.mode, self.blocks(), words) == self.name
     }
-    h.finalize().into()
+}
+
+/// Everything a translation depends on.
+fn name(page: u64, mode: Mode, blocks: impl Iterator<Item = Block>, words: &[u32; PAGE]) -> Hash {
+    let mut all = Vec::with_capacity(1024);
+    all.extend(page.to_le_bytes());
+    all.push(mode.0);
+    for b in blocks {
+        all.extend((b.start as u32).to_le_bytes());
+        all.extend((b.len as u32).to_le_bytes());
+        words[b.start..b.start + b.len].iter().for_each(|w| all.extend(w.to_le_bytes()));
+    }
+    Sha1::digest(&all).into()
 }
 
 /// `how`: size, and 0x100 for little-endian. Nonzero if the interpreter

@@ -454,7 +454,10 @@ fn code_is_kept_for_the_next_run() {
     // The same piece may be asked for twice in the first run.
     let (all, repeated) = run();
     assert!(repeated < all / 2);
-    assert_eq!(run(), (all, all));
+    // Whole pages are loaded, so a few pieces end elsewhere and lead to code
+    // that was not compiled before.
+    let nearly_all = |(compiled, kept): (u64, u64)| assert!(kept > compiled * 97 / 100, "{kept} of {compiled}");
+    nearly_all(run());
 
     let code = dir.join("code");
     let mut data = std::fs::read(&code).unwrap();
@@ -462,8 +465,83 @@ fn code_is_kept_for_the_next_run() {
     data[..len / 4].iter_mut().step_by(1000).for_each(|b| *b ^= 1);
     std::fs::write(&code, &data[..len / 2]).unwrap();
     let (compiled, kept) = run();
-    assert_eq!(compiled, all);
-    assert!(kept > 0 && kept < all * 3 / 4);
-    assert_eq!(run(), (all, all));
+    assert!(kept > 0 && kept < compiled * 3 / 4);
+    nearly_all(run());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Compiles and runs what is at each of `entries`, and returns r3 for each.
+fn run_each(jit: &mut Jit, prog: &[u32], entries: &[u64]) -> Vec<u64> {
+    let (mut t, mut ram) = setup(1);
+    for (i, w) in prog.iter().enumerate() {
+        ram.flat.mem[CODE as usize + 4 * i..][..4].copy_from_slice(&w.to_be_bytes());
+    }
+    let run = |&at: &u64| {
+        t.pc = CODE + 4 * at;
+        t.gpr[3] = 0;
+        run_compiled(jit, &mut t, &mut ram, prog.len() as u64 - 1 - at, &mut Rng(1)).unwrap();
+        t.gpr[3]
+    };
+    entries.iter().map(run).collect()
+}
+
+#[test]
+fn code_is_found_again_in_whatever_order_it_is_wanted() {
+    let dir = std::env::temp_dir().join(format!("xe-jit-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let addi = |n: u32| 14 << 26 | 3 << 21 | 3 << 16 | n;
+    let mut prog = vec![addi(1); 12];
+    prog.push(18 << 26);
+    let (up, down): (Vec<u64>, Vec<u64>) = ((0..8).collect(), (0..8).rev().collect());
+    let run = |prog: &[u32], entries: &[u64]| {
+        let mut jit = Jit::new(2, Some(&dir)).unwrap();
+        // The cache is opened by the first piece.
+        run_each(&mut jit, prog, &entries[..1]);
+        jit.clear();
+        let before = jit.stats;
+        let r = run_each(&mut jit, prog, entries);
+        (r, jit.stats.compiled - before.compiled, jit.stats.kept - before.kept)
+    };
+    assert_eq!(run(&prog, &up).0, [12, 11, 10, 9, 8, 7, 6, 5]);
+    let (r, compiled, kept) = run(&prog, &down);
+    assert_eq!(r, [5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!((compiled, kept), (8, 8));
+
+    // It may be wanted with floating point or vectors enabled next time.
+    let mut jit = Jit::new(2, Some(&dir)).unwrap();
+    while jit.spared() == 0 {
+        run_each(&mut jit, &prog, &up);
+        jit.clear();
+    }
+    drop(jit);
+    let mut jit = Jit::new(2, Some(&dir)).unwrap();
+    run_each(&mut jit, &prog, &up[..1]);
+    let words: [u32; PAGE] = std::array::from_fn(|i| prog.get(i).copied().unwrap_or(0));
+    let mut t = setup(1).0;
+    t.msr ^= msr::FP | msr::VMX;
+    let key = Key { ea: CODE, at: CODE as u32, mode: Mode::of(&t) };
+    let kept = jit.stats.kept;
+    jit.request(key, &words, |_| false).unwrap();
+    jit.poll(true);
+    assert!(jit.stats.kept > kept);
+    drop(jit);
+
+    // Only some of what is kept is still right.
+    prog[2] = addi(5);
+    let (r, compiled, kept) = run(&prog, &down);
+    assert_eq!(r, [5, 6, 7, 8, 9, 14, 15, 16]);
+    assert!(kept > 0 && kept < compiled, "{kept} of {compiled}");
+
+    let mut jit = Jit::new(2, Some(&dir)).unwrap();
+    run_each(&mut jit, &prog, &[0]);
+    jit.clear();
+    let words: [u32; PAGE] = std::array::from_fn(|i| prog.get(i).copied().unwrap_or(0));
+    let (mut t, mut ram) = setup(1);
+    let key = Key { ea: CODE, at: CODE as u32, mode: Mode::of(&t) };
+    jit.request(key, &words, |i| i == 9).unwrap();
+    jit.poll(true);
+    let Found::Code(c) = jit.find(&t, key) else { panic!("not compiled") };
+    t.pc = CODE;
+    assert!(jit.run(c, &mut t, &mut ram, 100).insns <= 9);
     std::fs::remove_dir_all(&dir).unwrap();
 }

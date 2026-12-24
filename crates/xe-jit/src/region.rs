@@ -67,11 +67,27 @@ pub fn flow(at: usize, w: u32, real_mode_fetch: bool) -> Flow {
     }
 }
 
+/// The units an instruction needs enabled, as bits of [`Mode`](crate::Mode).
+/// Only a guess at what is worth compiling.
+pub fn units(w: u32) -> u8 {
+    let i = Insn(w);
+    match (i.opcd(), i.xo10()) {
+        (48..=55 | 59 | 63, _) | (31, 535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 | 983) => 32,
+        (4..=6, _) | (31, 6 | 7 | 38 | 39 | 71 | 103 | 135 | 167 | 199 | 231 | 359 | 487) => 64,
+        _ => 0,
+    }
+}
+
 /// A run of instructions entered only at the top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub start: usize,
     pub len: usize,
+}
+
+/// The 128-byte lines of the page `blocks` come from.
+pub fn lines(blocks: &[Block]) -> u32 {
+    blocks.iter().flat_map(|b| b.start / 32..=(b.start + b.len - 1) / 32).fold(0, |l, n| l | 1 << n)
 }
 
 #[derive(Debug, Default)]
@@ -80,11 +96,16 @@ pub struct Region {
     pub blocks: Vec<Block>,
     /// The block starting at each word of the page.
     pub at: Vec<Option<u16>>,
-    /// The 128-byte lines of the page the code came from.
-    pub lines: u32,
 }
 
 impl Region {
+    /// The region [`Region::find`] made `blocks` of.
+    pub fn of(blocks: Vec<Block>) -> Region {
+        let mut r = Region { at: vec![None; PAGE], blocks };
+        r.blocks.iter().enumerate().for_each(|(n, b)| r.at[b.start] = Some(n as u16));
+        r
+    }
+
     /// `stop(i)`: whether word `i` has to be left to the interpreter.
     /// `elsewhere(i)`: whether to go on at `i` in code of its own.
     pub fn find(words: &[u32; PAGE], entry: usize, real_mode_fetch: bool, stop: impl Fn(usize) -> bool, elsewhere: impl Fn(usize) -> bool) -> Region {
@@ -122,7 +143,6 @@ impl Region {
             let mut s = start;
             let mut i = start;
             loop {
-                r.lines |= 1 << (i / 32);
                 let ends = flow(i, words[i], real_mode_fetch) != Flow::Next;
                 i += 1;
                 let out = ends || i == PAGE || !seen[i] || leader[i];
