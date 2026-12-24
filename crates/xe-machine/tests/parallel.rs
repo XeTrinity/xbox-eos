@@ -222,7 +222,7 @@ fn others_call_new_code_once_it_is_announced() {
         blt(0, -8),
         isync(),
         // Often enough for it to be compiled again before the next patch.
-        li(15, 200),
+        li(15, 2000),
         bcctr(20, 0, true),
         cmpw(0, 7, 12),
         beq(0, 8),
