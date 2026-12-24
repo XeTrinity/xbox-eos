@@ -43,6 +43,9 @@ pub struct BootConfig {
     /// The clock at power-on in Unix milliseconds; the host's time if not set.
     /// The same time gives the same run.
     pub rtc: Option<u64>,
+    /// Turn the console on with the eject button. Images for a glitch chip
+    /// start XeLL then.
+    pub eject: bool,
 }
 
 impl Default for BootConfig {
@@ -59,6 +62,7 @@ impl Default for BootConfig {
             disc: None,
             cache: None,
             rtc: None,
+            eject: false,
         }
     }
 }
@@ -165,6 +169,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     soc.smc.set_clock(cfg.rtc.unwrap_or(now));
+    soc.smc.by_eject = cfg.eject;
     if let Some(sp) = &n.image.spare {
         soc.nand_spare = sp.clone();
     }

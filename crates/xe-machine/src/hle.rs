@@ -108,20 +108,24 @@ fn find_rsa_verify(code: &[u8]) -> Vec<(usize, u64)> {
 }
 
 /// Stand in for the checks against the boot ROM's public key in code that has
-/// just been put in DRAM.
-fn trust_rom_key_checks(m: &mut Machine, base: u64, size: usize, what: &'static str) {
+/// just been put in DRAM. Tells whether there are any.
+fn trust_rom_key_checks(m: &mut Machine, base: u64, size: usize, what: &'static str) -> bool {
     let from = base as usize;
-    for (off, valid) in find_rsa_verify(&m.soc.ram[from..from + size]) {
+    let found = find_rsa_verify(&m.soc.ram[from..from + size]);
+    for &(off, valid) in &found {
         let phys = base + off as u64;
         if !m.hooks.iter().any(|h| h.phys == phys) {
             m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::RsaVerify { what, valid }, hits: 0 });
         }
     }
+    !found.is_empty()
 }
 
 /// Called on first arrival in CD.
 pub fn trust_cd_signature_checks(m: &mut Machine) {
-    trust_rom_key_checks(m, CD_PHYS, CD_SIZE, "CD: RSA signature check (boot ROM key)");
+    if !trust_rom_key_checks(m, CD_PHYS, CD_SIZE, "CD: RSA signature check (boot ROM key)") {
+        m.hle_log.push((m.icount, "CD: did not find the RSA signature check; without the boot ROM's key it will refuse to go on".into()));
+    }
 }
 
 /// Where CB_A compares r3 with 0 and panics with POST code 0xF2 if it differs.
@@ -177,7 +181,10 @@ pub fn trust_own_disk(m: &mut Machine) {
                 m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::TrustOwnDisk, hits: 0 });
             }
         }
-        None => m.hle_log.push((m.icount, "kernel: did not find the hard drive signature check; the drive will be refused".into())),
+        None => m.hle_log.push((
+            m.icount,
+            "kernel: did not find the hard drive signature check; unless this kernel has none, the drive will be refused".into(),
+        )),
     }
 }
 

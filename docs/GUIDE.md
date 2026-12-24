@@ -56,6 +56,20 @@ The console decides whether a package may be played. A purchased game starts onl
 console or with the profile that bought it. An `.xcp` straight from Microsoft's servers
 names no buyer: the console lists it but does not start it.
 
+## XeLL and homebrew
+
+These need an image made for a console with a glitch chip (RGH).
+
+- **XeLL:** choose "Restart with the eject button" in the bar's menu (…). It looks for a
+  network first, so it takes up to two minutes until it shows the fuses and keys. Keep
+  those to yourself.
+- **Packages** such as XeXMenu are installed like any other on the hard drives page, and are
+  then under My Games.
+- **Folders** such as Freestyle Dash go on a drive with the command line, while the console
+  is off: `xeos disk copy DRIVE.img FOLDER`. `xeos` is not part of the download; see
+  [DEVELOPMENT.md](DEVELOPMENT.md) to build it. Start their `default.xex` with XeXMenu.
+  DashLaunch starts it by itself if the drive has a `launch.ini` that says so.
+
 ## Taking it with you
 
 Make a folder called `user` next to the program. Settings, console files and drives are

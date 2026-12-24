@@ -136,6 +136,8 @@ pub struct Thread {
     pub tlb: Tlb,
     /// The way last offered for replacement (TLB_INDEX_HINT).
     pub tlb_way: u8,
+    /// The congruence class of the last miss (TLB_INDEX_HINT).
+    pub tlb_class: u8,
     /// Segment lookaside buffer: EA segment -> virtual segment.
     pub slb: Vec<SlbEntry>,
     /// HRMOR as instruction fetch sees it. Real hardware caches fetch
@@ -312,6 +314,7 @@ impl Thread {
             irq: 0,
             tlb: Tlb::default(),
             tlb_way: 0,
+            tlb_class: 0,
             slb: Vec::new(),
             fetch_hrmor: 0,
             erat_i: Box::new([Erat::default(); ERAT_SIZE]),
@@ -481,6 +484,6 @@ state!(Erat { tag, pa });
 state!(SlbEntry { index, esid, vsid, flags });
 state!(TlbEntry { ea, size, pa, slot });
 state!(Thread {
-    gpr, fpr, vr, cr, lr, ctr, xer, fpscr, vscr, msr, pc, sprs, tb, reservation, icount, irq, tlb, tlb_way, slb, fetch_hrmor,
+    gpr, fpr, vr, cr, lr, ctr, xer, fpscr, vscr, msr, pc, sprs, tb, reservation, icount, irq, tlb, tlb_way, tlb_class, slb, fetch_hrmor,
     erat_i, erat_d, running, yield_hint, insn,
 } skip { event, reserved, fast, chain, chain_gen, chain_epoch });

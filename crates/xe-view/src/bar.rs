@@ -133,9 +133,11 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
         theme::menu_note(ui, Icon::HardDrive, f.drive.unwrap_or("No hard drive"));
         theme::menu_note(ui, Icon::Gamepad2, f.gamepad.unwrap_or("Keyboard"));
         ui.separator();
-        for (enabled, text, key, act) in
-            [(f.console.has_picture(), "Use this picture in the library", "", Act::Cover), (true, "Developer view", "F12", Act::Developer)]
-        {
+        for (enabled, text, key, act) in [
+            (f.console.has_picture(), "Use this picture in the library", "", Act::Cover),
+            (true, "Restart with the eject button", "", Act::AskRestartByEject),
+            (true, "Developer view", "F12", Act::Developer),
+        ] {
             if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(RichText::new(key).color(MUTED))).clicked() {
                 acts.push(act);
             }

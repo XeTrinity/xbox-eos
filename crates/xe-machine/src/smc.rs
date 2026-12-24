@@ -89,6 +89,7 @@ pub struct Smc {
     pub tray: crate::tray::Tray,
     /// Time base ticks since [`EPOCH`], once someone has set the clock.
     clock: Option<u64>,
+    pub by_eject: bool,
 }
 
 /// Where the clock counts from: 2001-11-15 00:00 UTC, in Unix milliseconds.
@@ -208,8 +209,9 @@ impl Smc {
     fn command(&mut self, msg: [u8; 16]) {
         self.log.push(SmcMessage { to_smc: true, bytes: msg });
         match msg[0] {
-            // Powered on by the power button.
-            0x01 => self.reply(&[0x01, 0x11]),
+            // 0x11 is the power button, 0x12 the eject button (Free60 wiki,
+            // "SMC Command 0x01").
+            0x01 => self.reply(&[0x01, if self.by_eject { 0x12 } else { 0x11 }]),
             0x04 => {
                 // The kernel only takes the time when bit 0 of the last byte
                 // says the clock is set, and starts in 2005 otherwise.
@@ -245,7 +247,7 @@ impl Smc {
 }
 
 xe_state::state!(SmcMessage { to_smc, bytes });
-xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more, tray, clock });
+xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more, tray, clock, by_eject });
 
 #[cfg(test)]
 mod tests {
@@ -283,6 +285,17 @@ mod tests {
         assert_eq!(&r[..4], &[0x12, 0x41, 0x02, 0x03]);
         assert!(recv(&mut s).is_none());
         assert_eq!(s.log.len(), 2);
+    }
+
+    #[test]
+    fn says_which_button_turned_the_console_on() {
+        for (by_eject, reason) in [(false, 0x11), (true, 0x12)] {
+            let mut s = Smc { by_eject, ..Default::default() };
+            let mut q = [0u8; 16];
+            q[0] = 0x01;
+            send(&mut s, q);
+            assert_eq!(recv(&mut s).unwrap()[..2], [0x01, reason]);
+        }
     }
 
     #[test]

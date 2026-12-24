@@ -28,6 +28,7 @@ use crate::{Options, machine};
 pub enum Act {
     AskStop,
     AskRestart,
+    AskRestartByEject,
     /// Start the console anew with what is in the drive.
     Start,
     TogglePause,
@@ -50,6 +51,7 @@ pub enum Act {
 enum Question {
     Stop,
     Restart,
+    RestartByEject,
 }
 
 struct Toast {
@@ -74,6 +76,7 @@ pub struct App {
     tray: Option<PathBuf>,
     picking_disc: Option<Picked>,
     question: Option<Question>,
+    by_eject: bool,
     toast: Option<Toast>,
     /// The last message of the emulator that was shown.
     told: String,
@@ -119,6 +122,7 @@ impl App {
             tray: options.disc.clone(),
             picking_disc: None,
             question: None,
+            by_eject: options.eject,
             toast: None,
             told: String::new(),
             developer: options.developer,
@@ -155,6 +159,7 @@ impl App {
             }
         }
         b.strict = self.settings.strict || o.strict;
+        b.eject = self.by_eject;
         b.trace_len = 0;
         b.disc = self.tray.clone();
         b.hdd = self.drive();
@@ -225,6 +230,7 @@ impl App {
         match act {
             Act::AskStop => self.question = Some(Question::Stop),
             Act::AskRestart => self.question = Some(Question::Restart),
+            Act::AskRestartByEject => self.question = Some(Question::RestartByEject),
             Act::Start => self.start(ctx, None),
             Act::TogglePause => {
                 self.console.send(if self.console.snap.state == RunState::Paused { Cmd::Run } else { Cmd::Pause });
@@ -501,6 +507,7 @@ impl App {
         let (title, yes) = match q {
             Question::Stop => ("Turn the console off?", "Turn it off"),
             Question::Restart => ("Restart the console?", "Restart it"),
+            Question::RestartByEject => ("Restart the console with the eject button?", "Restart it"),
         };
         let mut answer = None;
         let shown = theme::dialog(&ctx.global_style(), "question").show(ctx, |ui| {
@@ -527,7 +534,10 @@ impl App {
         }
         match q {
             Question::Stop => self.leave(ctx),
-            Question::Restart => self.start(ctx, None),
+            Question::Restart | Question::RestartByEject => {
+                self.by_eject = q == Question::RestartByEject;
+                self.start(ctx, None);
+            }
         }
     }
 
