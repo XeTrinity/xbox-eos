@@ -73,6 +73,8 @@ type R<T> = Result<T, Exc>;
 const LPCR_LPES1: u64 = 0x4;
 /// DSISR / SRR1 bit: no translation found for the address.
 const NO_TRANSLATION: u64 = 0x4000_0000;
+/// SLB flag: the segment has large pages.
+const SLB_LARGE: u64 = 0x100;
 /// DSISR bit: the access was a store.
 const DSISR_STORE: u64 = 0x0200_0000;
 
@@ -142,6 +144,9 @@ impl Thread {
             Err(Exc::Dsi { dar, dsisr }) => {
                 self.sprs[spr::DAR as usize] = dar;
                 self.sprs[spr::DSISR as usize] = dsisr;
+                if dsisr & NO_TRANSLATION != 0 {
+                    self.tlb_class = self.class_of(dar);
+                }
                 self.interrupt(vector::DSI, pc, 0, false);
                 self.icount += 1;
                 Ok(())
@@ -150,6 +155,9 @@ impl Thread {
                 // Faulting instructions report their own address, except
                 // sc which reports the following one.
                 let ret = if vector == vector::SYSCALL { self.ea(pc.wrapping_add(4)) } else { pc };
+                if vector == vector::ISI && srr1 & NO_TRANSLATION != 0 {
+                    self.tlb_class = self.class_of(self.ea(pc));
+                }
                 self.interrupt(vector, ret, srr1, hv);
                 self.icount += 1;
                 Ok(())
@@ -510,12 +518,13 @@ impl Thread {
             spr::SPRG3_RO => self.sprs[spr::SPRG3 as usize],
             spr::DEC | spr::HDEC => self.sprs[n as usize] as u32 as u64,
             spr::CTRLRD => self.sprs[spr::CTRLWR as usize],
-            // The way the refill handler should replace, one-hot. The four
-            // ways take turns, so a code page and the data page it touches
-            // can always coexist in one class.
+            // The class of the page that missed last, and the way the refill
+            // handler should replace, one-hot. The hypervisor only takes the
+            // way, XeLL takes both. The four ways take turns, so a code page
+            // and the data page it touches can always coexist in one class.
             spr::TLB_INDEX_HINT => {
                 self.tlb_way = (self.tlb_way + 1) & 3;
-                1 << self.tlb_way
+                (self.tlb_class as u64) << 4 | 1 << self.tlb_way
             }
             _ => self.sprs[n as usize],
         }
@@ -605,11 +614,12 @@ impl Thread {
     ///   VA >> 23), L = 0x4 (large page), V = 0x1.
     /// - RPN: real page, attributes in the low 12 bits, and LP = 0x1000
     ///   picking the large page size: set = 16 MB, clear = 64 KB.
-    /// - INDEX: congruence class in bits 4..12 (its low nibble supplies
-    ///   VA bits 16..20 of a 64 KB page) and VA bits 20..23 at bit 45.
+    /// - INDEX: congruence class in bits 4..12 and VA bits 20..23 at bit 45.
     ///
-    /// For 64 KB pages the class's low nibble is VA bits 16..20; for 4 KB
-    /// pages the class is hashed with VA bits 24..28 (see below).
+    /// The class is VA bits 12..20 of a 4 KB page and VA bits 16..24 of a
+    /// 64 KB page, its high nibble hashed with VA bits 24..28: the hypervisor's
+    /// refill computes it so for both. A 64 KB page therefore needs nothing
+    /// from bit 45 on, and XeLL's refill leaves that zero.
     fn tlb_write(&mut self, vpn: u64) {
         if vpn & 1 == 0 {
             return;
@@ -624,11 +634,10 @@ impl Thread {
         let class = (index >> 4) & 0xFF;
         let lvpn = (index >> 45) & 0x7;
         let hi = (((vpn >> 7) as u128) << 23) as u64;
+        let page = class ^ class_hash(hi);
         let low = match size {
-            0x1_0000 => (lvpn << 20) | ((class & 0xF) << 16),
-            // 4 KB pages hash the class: (VA >> 12) ^ ((VA >> 24) & 0xF) << 4,
-            // as the hypervisor's TLB refill computes it.
-            0x1000 => (lvpn << 20) | (((class ^ (((hi >> 24) & 0xF) << 4)) & 0xFF) << 12),
+            0x1_0000 => page << 16,
+            0x1000 => (lvpn << 20) | (page << 12),
             _ => 0,
         };
         let ea = (hi | low) & !(size - 1);
@@ -648,6 +657,13 @@ impl Thread {
         for (va, size) in out {
             self.erat_flush_range(va, size);
         }
+    }
+
+    /// The congruence class of the page `ea` is in. Large pages count as 64 KB.
+    fn class_of(&self, ea: u64) -> u8 {
+        let large = self.slb.iter().any(|s| s.esid == ea >> 28 && s.flags & SLB_LARGE != 0);
+        let va = self.virt(ea);
+        ((va >> if large { 16 } else { 12 }) ^ class_hash(va)) as u8
     }
 
     /// Effective to virtual address through the SLB (identity when no
@@ -1545,4 +1561,9 @@ fn double_to_single(d: u64) -> u32 {
     } else {
         ((d >> 32) as u32 & 0xC000_0000) | ((d >> 29) as u32 & 0x3FFF_FFFF)
     }
+}
+
+/// What the high nibble of a TLB congruence class is mixed with.
+fn class_hash(va: u64) -> u64 {
+    (va >> 24 & 0xF) << 4
 }

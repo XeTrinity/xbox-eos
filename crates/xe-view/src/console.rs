@@ -35,6 +35,7 @@ pub struct Console {
     pub snap: Snapshot,
     /// The console's picture on the host's card, and which one it is.
     texture: Option<(egui::TextureId, Arc<worker::Screen>)>,
+    drawn: worker::Drawn,
     /// What `texture` belongs to when the console draws in software.
     handle: Option<egui::TextureHandle>,
     /// The same when it draws on the graphics card.
@@ -128,7 +129,7 @@ impl Console {
     }
 
     fn upload(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let Some(screen) = self.worker.as_ref().and_then(|w| w.shown.get()) else {
+        let Some((screen, drawn)) = self.worker.as_ref().and_then(|w| w.shown.get()) else {
             self.texture = None;
             return;
         };
@@ -156,7 +157,9 @@ impl Console {
             }
         };
         self.texture = Some((id, screen));
-        if let Some(mut m) = self.meter() {
+        if std::mem::replace(&mut self.drawn, drawn) != drawn
+            && let Some(mut m) = self.meter()
+        {
             m.show();
         }
     }

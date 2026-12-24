@@ -330,4 +330,18 @@ Seen on the images xeBuild made for the user's three consoles (type `glitch2`, 1
   12905 returns 0 for a valid signature and -1 for a bad one, CD 9452 and 13181 return
   1 and 0. The stand-in goes by what the routine returns for a key of the wrong size.
 - After that nothing else is needed. The kernel, DashLaunch and the dashboard run, and so
-  do game discs.
+  do game discs. The kernel has no hard drive signature check that `hle.rs` can find, and
+  it takes the drives made here as they are.
+- **XeLL** starts instead of the kernel if the SMC says that the eject button turned the
+  console on: command 0x01 answers 0x12 instead of 0x11 (values from the Free60 wiki,
+  "SMC Command 0x01"). `--eject` does that. Stock images start as usual then.
+- **XeLL's TLB refill** (0x400 and 0x300) writes TLB_INDEX_HINT to TLB_INDEX as it is, with
+  the VA bits at 45 left zero, for 64 KB pages. So the hint has to hold the class of the
+  page that missed, and that class has to hold VA bits 20..24. It does by the hypervisor's
+  own computation, see "Software TLB".
+- XeLL then shows the fuses and keys, all as in the user's files. It looks for a network
+  for about 20 s first. **Known gap:** it calls every console "Xenon/Zephyr", because the
+  emulated CPU has the version number of the first one (PVR 0x0071_0200).
+- **Homebrew.** XeXMenu 1.2 starts from the dashboard's list of games, and Freestyle Dash
+  3.0.775 from XeXMenu or from `launch.ini` on the hard drive, which DashLaunch reads.
+  Both show the drive's files. Call of Duty 4 starts from Freestyle Dash.

@@ -8,7 +8,7 @@
 | M3 Kernel | MMU, interrupts, threads, devices | Works, with USB and a wired controller, hard drive, DVD drive, tray, clock and analog audio. Missing: digital audio, network, page protection (a store to a read-only page succeeds). |
 | M4 GPU | Command processor, shaders, EDRAM, display | Works in software and on the graphics card ([GRAPHICS.md](GRAPHICS.md)). Missing: anisotropic filtering, shader memory export, gamma ramp on scan-out. |
 | M5 Dashboard | It shows and can be used | Done. |
-| M6 Games | Speed, game discs | Packages can be installed on the hard drive, and the console lists them. None with a valid license has been tried. Call of Duty 4 runs from a dumped disc into its first mission. It keeps up with the console there. |
+| M6 Games | Speed, game discs | Packages can be installed on the hard drive, and the console lists them. None with a valid license has been tried; homebrew starts on RGH images. Call of Duty 4 runs from a dumped disc into its first mission. It keeps up with the console there. |
 
 ## Next steps
 

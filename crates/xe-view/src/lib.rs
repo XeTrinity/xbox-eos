@@ -35,6 +35,8 @@ It starts your console as the launcher has set it up. Options for this once:
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
+  --eject              turned on with the eject button, which starts XeLL on a
+                       console with a glitch chip
   --paused             but do not let it run yet
   --one-thread         with the CPU threads taking turns, so that runs repeat
   --strict             and stop at the first access to missing hardware
@@ -70,6 +72,7 @@ struct Options {
     pub software: bool,
     pub one_thread: bool,
     pub strict: bool,
+    pub eject: bool,
     pub developer: bool,
     pub stats: perf::Panel,
     pub script: Vec<(f64, String, i32)>,
@@ -99,6 +102,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             // What used to be asked for with these is the rule now.
             "--lax" | "--boot" => {}
             "--strict" => o.strict = true,
+            "--eject" => o.eject = true,
             "--dev" => o.developer = true,
             "--bench" => length = Some(seconds(value()?)?),
             "--warm" => warm = seconds(value()?)?,
