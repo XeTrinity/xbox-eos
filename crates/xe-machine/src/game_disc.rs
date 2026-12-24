@@ -10,12 +10,20 @@
 //! image has neither, so the emulated drive reads the answers from the table,
 //! with the key the console's own hypervisor has in memory.
 //!
+//! **Stand-in:** an image without its security sector still plays. The drive
+//! shows it with a sector made here, which holds questions of our own and says
+//! in plain words that Microsoft did not sign it. `hle.rs` accepts that note
+//! in place of the signature, and only there: a sector from a disc goes through
+//! the real check.
+//!
 //! Worked out from the hypervisor's side of the exchange; the layout of the
 //! sector is also described by redumper.
 
-use crate::disc::STRUCTURE_HEADER;
+use crate::disc::{BLOCK, STRUCTURE_HEADER};
+use crate::disc_volume::Volume;
 use crate::dvd_auth;
 use std::io::{Error, ErrorKind, Result};
+use std::path::Path;
 
 /// The mode page that tests the disc.
 pub const PAGE: u8 = 0x3E;
@@ -26,13 +34,26 @@ const COUNT: usize = 0x301;
 const TABLE: std::ops::Range<usize> = 0x304..0x400;
 /// The end of the table is not a whole cipher block, and is left as it is.
 const TABLE_SECRET: usize = 240;
+/// The part of a sector that is encrypted with a key only the console has.
+pub const QUESTIONS: std::ops::Range<usize> = TABLE.start..TABLE.start + TABLE_SECRET;
 /// The hash of everything before it, which Microsoft's signature covers.
 const HASH: usize = 0x4CB;
+pub const SIGNATURE: usize = HASH + 20;
+/// What stands where a signature would.
+pub const NOTE: &[u8] = b"xbox-eos made this security sector for an image that came without one. It is not signed by Microsoft; the emulator accepts it in place of a signature.";
+/// Where the tables of hashes are in the game partition, and the hash of the
+/// first.
+const HASHES: usize = 0x100;
+/// The programs on the disc have the same number.
+const MEDIA_ID: usize = 0x460;
+/// Blocks in a piece of the disc that is hashed, and in a table of hashes.
+const PIECE: usize = 16;
 /// Empty on the disc, for older and newer discs. Programs that read discs put
 /// what they found out about the drive's answers here.
 const NOTES: [std::ops::Range<usize>; 2] = [0x200..0x2D4, 0x20..0xF4];
 /// Physical number of a disc's first block.
 const FIRST: u32 = 0x3_0000;
+const LAYERS: u32 = 2;
 /// Where the hypervisor and its data are in memory.
 const HYPERVISOR: usize = 0x4_0000;
 
@@ -51,6 +72,9 @@ pub struct Game {
     /// The game partition within the image.
     pub start: u32,
     pub blocks: u32,
+    /// Blocks the drive shows after the game partition that the image does
+    /// not have.
+    made: Vec<u8>,
     /// The questions, once they have been looked for.
     pub questions: Option<Vec<Question>>,
 }
@@ -81,7 +105,64 @@ impl Game {
             (start.checked_add(blocks)? <= image_blocks).then_some((start, blocks))
         };
         let (start, blocks) = place().ok_or_else(|| bad("the security sector is not from this disc, or the image is not of the whole disc"))?;
-        Ok(Game { sector, start, blocks, questions: None })
+        Ok(Game { sector, start, blocks, made: Vec::new(), questions: None })
+    }
+
+    /// For an image without a usable security sector. `None` if there is no
+    /// Xbox 360 game on it.
+    pub fn stand_in(path: &Path, image_blocks: u32) -> Result<Option<Self>> {
+        let Some(mut volume) = Volume::open(path)?.filter(|v| !v.original_xbox()) else { return Ok(None) };
+        let Some(media_id) = volume.media_id()? else { return Ok(None) };
+        let start = volume.start();
+        let blocks = image_blocks - start;
+        let made = hash_tables(&volume.read([0, (PIECE * BLOCK) as u32], PIECE * BLOCK)?);
+
+        let first = FIRST + start;
+        let mut sector = [0; SECTOR];
+        let mut put = |at: usize, data: &[u8]| sector[at..at + data.len()].copy_from_slice(data);
+        put(0, &[0xE1, 0x0F, 0x31, 0x10]);
+        put(4, &first.to_be_bytes());
+        put(8, &(!first & 0xFF_FFFF).to_be_bytes());
+        put(12, &(first + blocks.div_ceil(2) - 1).to_be_bytes());
+        put(HASHES, &blocks.to_be_bytes());
+        put(HASHES + 4, &((made.len() / BLOCK) as u32).to_be_bytes());
+        put(HASHES + 8, &xe_crypto::sha1(&[&made[..PIECE * BLOCK]]));
+        put(MEDIA_ID, &media_id);
+        // The hypervisor wants four questions about the disc, one of the first
+        // kind and the last one.
+        let kinds = [0x14, 0x14, 0x14, 0x14, 1, LAST];
+        let questions: Vec<_> = (1..).zip(kinds).map(|(id, kind)| Question { kind, id, asked: [id; 4], answer: [0; 4] }).collect();
+        put(COUNT - 1, &[2, kinds.len() as u8]);
+        for (i, q) in questions.iter().enumerate() {
+            put(TABLE.start + 12 * i, &[&[q.kind, q.id, 0, 0], &q.asked[..], &q.answer].concat());
+        }
+        put(SIGNATURE, NOTE);
+        let hash = xe_crypto::sha1(&[&(HASH as u32).to_le_bytes(), &sector[..HASH]]);
+        sector[HASH..SIGNATURE].copy_from_slice(&hash);
+        Ok(Some(Game { sector, start, blocks, made, questions: Some(questions) }))
+    }
+
+    /// Number of blocks the drive shows, of an image of `image_blocks`.
+    pub fn shown(&self, playing: bool, image_blocks: u32) -> u32 {
+        if playing { self.blocks + (self.made.len() / BLOCK) as u32 } else { (image_blocks - self.blocks).max(LAYERS) }
+    }
+
+    /// What a drive says of the physical format of the disc around the game: two
+    /// layers, each with half of the blocks. Without it the console calls the
+    /// disc unreadable.
+    pub fn physical(&self, image_blocks: u32) -> Vec<u8> {
+        let layer_end = FIRST + self.shown(false, image_blocks) / LAYERS - 1;
+        let mut data = vec![0; BLOCK];
+        for (at, v) in [(0, 0x0102_3110), (4, FIRST), (8, !layer_end & 0xFF_FFFF), (12, layer_end)] {
+            data[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        data
+    }
+
+    /// The last of `count` blocks from `block` on that the image does not have.
+    pub fn made(&self, block: u32, count: u32) -> &[u8] {
+        let end = (block + count).saturating_sub(self.blocks);
+        &self.made[(end - end.min(count)) as usize * BLOCK..end as usize * BLOCK]
     }
 
     /// Block `n` of what the drive shows before the disc has passed: all but
@@ -135,6 +216,27 @@ impl Game {
         secret[10..14].copy_from_slice(&answer);
         Some((page(secret, session), q.kind == LAST))
     }
+}
+
+/// Two tables that let the hypervisor compare pieces of the disc it picks. The
+/// first has the hashes of all others, which have those of the pieces.
+/// Ours name the first piece of the partition every time.
+fn hash_tables(piece: &[u8]) -> Vec<u8> {
+    /// The hypervisor reads up to this many pieces in a row, and needs one
+    /// more on the disc.
+    const PICKED: usize = 12;
+    const HEADER: usize = 0x24;
+    let hash = |data: &[u8]| xe_crypto::sha1(&[data]).first_chunk::<16>().copied().unwrap();
+    let mut second = vec![0; PIECE * BLOCK];
+    second.as_chunks_mut().0[..PICKED].fill(hash(piece));
+    let mut first = vec![0; PIECE * BLOCK];
+    // How far apart picked pieces are, where the second table is, the number of
+    // pieces, and how many second tables there are, twice.
+    for (at, v) in [(4, 0u32), (0x10, 1), (0x14, PICKED as u32 + 1), (0x18, 1), (0x1C, 1)] {
+        first[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    first[HEADER..HEADER + 16].copy_from_slice(&hash(&second));
+    [first, second].concat()
 }
 
 fn page(secret: [u8; 16], [key, iv]: &[[u8; 16]; 2]) -> Vec<u8> {

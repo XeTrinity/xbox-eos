@@ -398,6 +398,98 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
     assert_eq!(receive(&mut s, CAPACITY, 8)[..4], [0, 0, 0, 1]);
 }
 
+/// An image of nothing but a game partition, with one program on it.
+fn plain_game(media_id: [u8; 16]) -> Vec<u8> {
+    let mut image: Vec<u8> = (0..65 * 2048).map(|i| (i % 251) as u8).collect();
+    let mut put = |at: usize, data: &[u8]| image[at..at + data.len()].copy_from_slice(data);
+    let volume = [&b"MICROSOFT*XBOX*MEDIA"[..], &33u32.to_le_bytes(), &28u32.to_le_bytes()].concat();
+    put(32 * 2048, &volume);
+    let name = b"default.xex";
+    put(33 * 2048, &[&[0; 4][..], &34u32.to_le_bytes(), &0x800u32.to_le_bytes(), &[0x80, name.len() as u8], name, &[0xFF; 3]].concat());
+    put(34 * 2048, b"XEX2");
+    put(34 * 2048 + 0x10, &0x200u32.to_be_bytes());
+    put(34 * 2048 + 0x340, &media_id);
+    image
+}
+
+#[test]
+fn a_plain_image_is_shown_as_a_disc_of_our_own() {
+    const NOTE: &[u8] = b"xbox-eos made this";
+    let t = Temp::new("plain-game");
+    let image = plain_game([0xD1; 16]);
+    std::fs::write(&t.0, &image).unwrap();
+    let mut s = Soc::new(vec![0; 0x1000], [0; 12]);
+    s.dvd.unit.key = Some([7; 16]);
+    s.dvd.unit.disc = Some(Disc::open(&t.0).unwrap());
+    let (session, iv) = ([8; 16], [3; 16]);
+    let mut secrets = [session, [9; 16]].concat();
+    dvd_auth::encrypt(&[7; 16], iv, &mut secrets);
+    mode(&mut s, &[&[dvd_auth::PLAIN, 0x40], &secrets[..], &iv, &[0; 16]].concat());
+
+    // Nothing lies around the game, and the drive still has to show a disc.
+    let capacity = |s: &mut Soc| u32::from_be_bytes(receive(s, [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)[..4].try_into().unwrap()) + 1;
+    let read = |s: &mut Soc, block: u32, count: u8| {
+        let [a, b, c, d] = block.to_be_bytes();
+        receive(s, [0x28, 0, a, b, c, d, 0, 0, count, 0, 0, 0], count as usize * 2048)
+    };
+    assert_eq!(capacity(&mut s), 2);
+    assert_eq!(read(&mut s, 0, 2), [0; 4096]);
+    // Two layers of one block each.
+    let format = receive(&mut s, [0xAD, 0, 0, 0, 0, 0, 0, 0, 8, 4, 0, 0], 0x804);
+    assert_eq!(format[4..20], [1, 2, 0x31, 0x10, 0, 3, 0, 0, 0, 0xFC, 0xFF, 0xFF, 0, 3, 0, 0]);
+
+    let greeting = receive(&mut s, [0x5A, 0, 0x3E, 0, 0, 0, 0, 0, 0x2A, 0, 0, 0], 0x2A);
+    let vector: [u8; 16] = greeting[26..42].try_into().unwrap();
+    let mut sector = receive(&mut s, [0xAD, 0, 0xFF, 2, 0xFD, 0xFF, 0xFE, 0, 8, 4, 0, 0xC0], 0x804).split_off(4);
+    dvd_auth::decrypt(&session, vector, &mut sector[0x11..0x661]);
+    let word = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    assert_eq!(sector[0], 0xE1);
+    assert_eq!((word(&sector, 4), word(&sector, 12)), (0x3_0000, 0x3_0020));
+    assert_eq!(sector[0x460..0x470], [0xD1; 16]);
+    assert!(sector[0x4DF..].starts_with(NOTE), "says who made it where Microsoft would sign");
+
+    // What the hypervisor wants of the questions: four about the disc, one of
+    // the first kind, and the last.
+    assert_eq!(sector[0x300], 2);
+    let table: Vec<[u8; 12]> = sector[0x304..].as_chunks().0[..sector[0x301] as usize].to_vec();
+    let count = |kinds: &[u8]| table.iter().filter(|q| kinds.contains(&q[0])).count();
+    assert_eq!((count(&[0x14, 0x15, 0x24, 0x25]), count(&[0xE0])), (4, 1));
+    assert!((1..=21).contains(&table.len()) && count(&[1]) > 0);
+    for q in table.iter().filter(|q| q[0] != 0xE0).chain(table.iter().filter(|q| q[0] == 0xE0)) {
+        assert!(!s.dvd.unit.playing());
+        let mut secret = [&[0, 1, 0, 0xE1, 3, q[1]], &q[4..8], &[0; 6]].concat();
+        dvd_auth::encrypt(&session, vector, &mut secret);
+        send(&mut s, &[&[0x3E, 0x20], &secret[..], &vector].concat());
+        let page = receive(&mut s, [0x5A, 0, 0x3E, 0, 0, 0, 0, 0, 0x2A, 0, 0, 0], 0x2A).split_off(10);
+        let mut answer = page[..16].to_vec();
+        dvd_auth::decrypt(&session, page[16..32].try_into().unwrap(), &mut answer);
+        let mut want = q[8..12].to_vec();
+        if q[0] & 0x20 != 0 {
+            want.reverse();
+        }
+        assert_eq!(answer[10..14], want);
+    }
+    assert!(s.dvd.unit.playing());
+
+    // The hypervisor picks pieces of the disc through two tables of hashes.
+    let place = word(&sector, 0x100);
+    assert!(place >= 65 && place + 32 <= capacity(&mut s));
+    let first = read(&mut s, place, 16);
+    assert_eq!(sha1(&[&first]), sector[0x108..0x11C]);
+    let le = |at: usize| u32::from_le_bytes(first[at..at + 4].try_into().unwrap());
+    let (stride, skip, pieces, tables) = (le(4), le(0x10), le(0x14), le(0x1C));
+    assert_eq!((pieces - 12, tables, word(&first, 0xC)), (1, 1, 0));
+    let second = read(&mut s, place + skip * 16, 16);
+    assert_eq!(sha1(&[&second])[..16], first[0x24..0x34]);
+    for (i, hash) in second.as_chunks::<16>().0[..12].iter().enumerate() {
+        let piece = read(&mut s, i as u32 * stride % pieces * 16, 16);
+        assert_eq!(sha1(&[&piece])[..16], *hash);
+    }
+    // One read over the end of the image.
+    let across = read(&mut s, 64, place as u8 - 64 + 1);
+    assert_eq!((&across[..2048], &across[across.len() - 2048..]), (&image[64 * 2048..], &first[..2048]));
+}
+
 /// A game of `blocks` blocks in one piece, as the package a server sends.
 fn game(blocks: usize) -> Vec<u8> {
     let data: Vec<u8> = (0..blocks * 0x1000).map(|i| (i / 0x1000 + i % 251) as u8).collect();

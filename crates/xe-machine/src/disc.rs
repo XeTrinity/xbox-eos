@@ -18,11 +18,12 @@ pub struct Disc {
     pub blocks: u32,
     /// Hash of the size and the first megabyte, to tell discs apart.
     pub id: [u8; 20],
-    /// Set if the disc's security sector is there too, in a file next to the
-    /// image with the ending `.security` or `.ss`.
+    /// Set if there is a game on it. The disc's security sector is in a file
+    /// next to the image with the ending `.security` or `.ss`; without a usable
+    /// one the drive makes its own.
     pub game: Option<Game>,
     /// What READ DVD STRUCTURE returns, by format, from files next to the image
-    /// as redumper names them.
+    /// as redumper names them. A game always has the first.
     pub structures: Vec<(u8, Vec<u8>)>,
     file: File,
 }
@@ -46,10 +47,19 @@ impl Disc {
             }
             Ok(None)
         };
-        let game = beside(["security", "ss"])?.map(|sector| Game::new(&sector, blocks)).transpose()?;
+        let game = match beside(["security", "ss"])?.map(|sector| Game::new(&sector, blocks)) {
+            Some(Ok(game)) => Some(game),
+            unusable => match Game::stand_in(path, blocks)? {
+                Some(game) => Some(game),
+                None => unusable.transpose()?,
+            },
+        };
         let mut structures = Vec::new();
         for (kind, endings) in [(0, ["physical", "pfi"]), (4, ["manufacturer", "dmi"])] {
             structures.extend(beside(endings)?.map(|data| (kind, data)));
+        }
+        if let Some(game) = game.as_ref().filter(|_| structures.iter().all(|s| s.0 != 0)) {
+            structures.push((0, game.physical(blocks)));
         }
         Ok(Disc { path: path.into(), blocks, id: xe_crypto::sha1(&[&len.to_le_bytes(), &start]), game, structures, file })
     }

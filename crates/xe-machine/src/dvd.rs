@@ -123,8 +123,7 @@ impl Dvd {
         let playing = self.playing;
         let disc = self.ready()?;
         Ok(match &disc.game {
-            Some(g) if playing => g.blocks,
-            Some(g) => disc.blocks - g.blocks,
+            Some(g) => g.shown(playing, disc.blocks),
             None => disc.blocks,
         })
     }
@@ -146,10 +145,15 @@ impl Dvd {
         let playing = self.playing;
         let disc = self.ready()?;
         let data = match &disc.game {
-            Some(g) if playing => disc.read(g.start + block, count),
+            Some(g) if playing => {
+                let (at, made) = (g.start + block, g.made(block, count).to_vec());
+                disc.read(at, count - (made.len() / BLOCK) as u32).map(|data| [data, made].concat())
+            }
             Some(g) => {
                 let places: Vec<_> = (block..block + count).map(|b| g.outside(b)).collect();
-                places.iter().map(|&b| disc.read(b, 1)).collect::<std::io::Result<Vec<_>>>().map(|v| v.concat())
+                // With nothing around the game there are empty blocks.
+                let mut one = |b| if b < disc.blocks { disc.read(b, 1) } else { Ok(vec![0; BLOCK]) };
+                places.iter().map(|&b| one(b)).collect::<std::io::Result<Vec<_>>>().map(|v| v.concat())
             }
             None => disc.read(block, count),
         };

@@ -10,6 +10,7 @@ pub mod audio;
 pub mod code;
 pub mod content;
 pub mod disc;
+pub mod disc_volume;
 pub mod disk;
 pub mod disk_image;
 pub mod display;

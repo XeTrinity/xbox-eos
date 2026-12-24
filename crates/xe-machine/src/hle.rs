@@ -1,6 +1,6 @@
 //! High-level stand-ins for guest routines the emulator cannot run as-is.
 //!
-//! Both cover signature checks. The first are those made with the boot ROM's
+//! All cover signature checks. The first are those made with the boot ROM's
 //! RSA public key. That key lives in the CPU's mask ROM, which this
 //! project does not ship, so the checks would fail. Since the emulator
 //! only boots the user's own NAND dump, which already passed those checks
@@ -8,11 +8,18 @@
 //! key can put it in keys.toml (`rom_pubkey`), and then the real check
 //! runs.
 //!
-//! The other is the kernel's check that Microsoft signed the hard drive
+//! The second is the kernel's check that Microsoft signed the hard drive
 //! ([`crate::disk`]). Drive images made by this project say in plain words
 //! that they are not signed, and only those are waved through.
+//!
+//! The third is the hypervisor's check that Microsoft signed a game disc's
+//! security sector. An image without one gets a sector made by the emulated
+//! drive ([`crate::game_disc`]), which says so in the same way. Sectors from
+//! discs go through the real check.
 
 use crate::Machine;
+use crate::{dvd_auth, game_disc};
+use xe_cpu::Bus;
 
 /// Replace the guest routine that starts at a physical address (DRAM,
 /// after view aliases are removed: the hypervisor runs the same code at
@@ -29,10 +36,12 @@ pub struct Hook {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
-    /// An RSA signature check whose public key (r6) should come from the
-    /// boot ROM. When that key is missing (its qword count is not 0x20)
-    /// return 1 (valid) to the caller; with a real key, run the routine.
-    TrustMissingRomKey(&'static str),
+    /// An RSA signature (r3) check with a public key (r6). Return 1 (valid) to
+    /// the caller when the key should come from the boot ROM and is missing
+    /// (its qword count is not 0x20), or when the note of a security sector
+    /// made by this project stands in the signature's place; otherwise run
+    /// the routine.
+    RsaVerify(&'static str),
     /// The kernel's check of a signature (r5) made by Microsoft, with the
     /// hard drive key when r3 is 2. If the note of a drive made by this
     /// project stands in the signature's place, return 1 (valid);
@@ -93,7 +102,7 @@ pub fn trust_cd_signature_checks(m: &mut Machine, cd: &[u8]) -> Result<u64, Stri
     m.hooks.push(Hook {
         phys: pc,
         word: MFLR_R12,
-        kind: HookKind::TrustMissingRomKey("CD: RSA signature check (boot ROM key)"),
+        kind: HookKind::RsaVerify("CD: RSA signature check (boot ROM key)"),
         hits: 0,
     });
     Ok(pc)
@@ -113,7 +122,7 @@ pub fn trust_hv_signature_checks(m: &mut Machine) {
         m.hooks.push(Hook {
             phys,
             word: MFLR_R12,
-            kind: HookKind::TrustMissingRomKey("hypervisor: RSA signature check (boot ROM key)"),
+            kind: HookKind::RsaVerify("hypervisor: RSA signature check (boot ROM key)"),
             hits: 0,
         });
     }
@@ -159,6 +168,54 @@ impl Hook {
     }
 }
 
+/// Whether a plain-text note stands at `ea`.
+fn has_note(m: &Machine, t: usize, ea: u64, note: &[u8]) -> bool {
+    note.iter().enumerate().all(|(i, &b)| {
+        let at = ea + i as u64;
+        let word = m.cpus[t].data_phys(at & !3).and_then(|a| m.soc.peek_u32(a));
+        word.is_some_and(|w| w.to_be_bytes()[at as usize & 3] == b)
+    })
+}
+
+/// How far past r2 the hypervisor keeps the key to a disc's questions, from
+/// what it does once the signature is good: the first thing from there that it
+/// hands to a routine as r4.
+fn find_question_key(code: &[u32]) -> Option<i64> {
+    let signed = |w: u32| w as u16 as i16 as i64;
+    code.iter().enumerate().find_map(|(i, &w)| {
+        // addi r4, rX, low
+        let base = (w >> 16) & 31;
+        if w >> 21 != (14 << 5 | 4) {
+            return None;
+        }
+        // addis rX, r2, high
+        let high = code[..i].iter().rev().take(4).find(|&&h| h >> 16 == 15 << 10 | base << 5 | 2)?;
+        Some((signed(*high) << 16) + signed(w))
+    })
+}
+
+/// Encrypt the questions of a security sector with a note, as the hypervisor
+/// is about to decrypt them. The sector is in its memory.
+fn seal_questions(m: &mut Machine, t: usize) -> Option<()> {
+    const AFTER: u64 = 0x100;
+    let c = &m.cpus[t];
+    let words = |from: u64, bytes: u64| {
+        let word = |ea| c.data_phys(ea).and_then(|a| m.soc.peek_u32(a));
+        (from..from + bytes).step_by(4).map(word).collect::<Option<Vec<u32>>>()
+    };
+    let bytes = |w: Vec<u32>| w.into_iter().flat_map(u32::to_be_bytes).collect::<Vec<u8>>();
+    let key = c.gpr[2].wrapping_add_signed(find_question_key(&words(c.lr, AFTER)?)?);
+    let key = bytes(words(key, 16)?);
+    let at = c.gpr[3] - game_disc::SIGNATURE as u64 + game_disc::QUESTIONS.start as u64;
+    let mut questions = bytes(words(at, game_disc::QUESTIONS.len() as u64)?);
+    dvd_auth::encrypt(key.first_chunk()?, [0; 16], &mut questions);
+    let places = (at..).step_by(4).take(questions.len() / 4).map(|ea| c.data_phys(ea)).collect::<Option<Vec<_>>>()?;
+    for (place, word) in places.into_iter().zip(questions.chunks_exact(4)) {
+        m.soc.write(place, word).ok()?;
+    }
+    Some(())
+}
+
 /// Return 1 to the caller instead of running the hooked routine.
 fn skip(m: &mut Machine, t: usize, hook: usize) {
     m.hooks[hook].hits += 1;
@@ -181,20 +238,26 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
     match m.hooks[idx].kind {
         HookKind::TrustOwnDisk => {
             let c = &m.cpus[t];
-            let has_note = c.gpr[3] == 2
-                && crate::disk::NOTE.iter().enumerate().all(|(i, &b)| {
-                    let at = c.gpr[5] + i as u64;
-                    let word = c.data_phys(at & !3).and_then(|a| m.soc.peek_u32(a));
-                    word.is_some_and(|w| w.to_be_bytes()[at as usize & 3] == b)
-                });
-            if !has_note {
+            if c.gpr[3] != 2 || !has_note(m, t, c.gpr[5], crate::disk::NOTE) {
                 return false;
             }
             skip(m, t, idx);
             m.hle_log.push((m.icount, "kernel: hard drive made by xbox-eos, not signed; reported as signed".into()));
         }
-        HookKind::TrustMissingRomKey(what) => {
+        HookKind::RsaVerify(what) => {
             let c = &m.cpus[t];
+            if has_note(m, t, c.gpr[3], game_disc::NOTE) {
+                let sealed = seal_questions(m, t);
+                skip(m, t, idx);
+                m.hle_log.push((
+                    m.icount,
+                    match sealed {
+                        Some(()) => "hypervisor: disc image without its security sector, not signed; reported as signed".into(),
+                        None => "hypervisor: did not find the key for the questions about a disc; the image will not play".into(),
+                    },
+                ));
+                return true;
+            }
             let key_qwords = c.data_phys(c.gpr[6]).and_then(|a| m.soc.peek_u32(a));
             if key_qwords == Some(0x20) {
                 return false; // A real key: let the routine check for real.
@@ -228,5 +291,21 @@ mod tests {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         assert_eq!(find_rsa_verify(&code), Some(4));
         assert_eq!(find_rsa_verify(&code[..20]), None);
+    }
+
+    #[test]
+    fn finds_the_key_to_the_questions() {
+        let mut code: [u32; 6] = [
+            0x3D42_0001, // addis r10,r2,1
+            0x3881_04E4, // addi r4,r1,0x4E4
+            0x4800_A883, // bla 0xA880
+            0x3D42_0001, // addis r10,r2,1
+            0x3861_0080, // addi r3,r1,0x80
+            0x388A_8EA0, // addi r4,r10,-0x7160
+        ];
+        assert_eq!(find_question_key(&code), Some(0x8EA0));
+        code[3] = 0x3D41_0001; // addis r10,r1,1
+        code[0] = code[3];
+        assert_eq!(find_question_key(&code), None);
     }
 }

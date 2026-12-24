@@ -89,10 +89,14 @@ frames. They are kept for the next time.
 In the launcher, add the folder with your disc images, then press Play on one. An
 image that cannot work says why.
 
-The console checks discs itself, and xbox-eos leaves that check alone. So an
-image has to be of the whole disc (a `.iso`) and needs its security sector next
-to it: the same name with `.security` or `.ss`. redumper with an OmniDrive makes
-both. Your dump must come with the security value from step 1, too.
+You can use an `.iso` of the whole disc or only of the game's part. One made from
+a download instead of a disc does not start. Your dump must come with the security value from step 1, because
+the console needs it to decrypt games.
+
+A real console checks that a disc is genuine. For an image that has no security
+sector the emulated drive makes one up, and the check is told to accept it. If you
+have the real one, put it next to the image under the same name with `.security` or
+`.ss` (redumper with an OmniDrive makes it), and the console does the real check.
 
 Play turns the console on with the disc in its drive. When the
 dashboard is there, the game is already chosen: press A (Enter) to start it.

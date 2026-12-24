@@ -234,6 +234,21 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   0x108. **Stand-in:** the emulated drive takes the answers from the table
   itself, see `game_disc.rs`. An answer that is an angle has its lowest byte
   first.
+- **Images without a security sector.** **Stand-in:** the drive shows them with a
+  sector of its own, which has a note in place of Microsoft's signature. When
+  `hle.rs` finds that note at the hypervisor's check (0x2_0680) it encrypts the
+  sector's questions with the console's key, reports the signature as good and
+  says so in the report. The rest of the check runs. What it needs:
+  - The table has 2 at 0x300, four questions of types 0x14, 0x15, 0x24 or 0x25, one
+    or more of type 1, and one of type 0xE0.
+  - The 16 blocks at 0x100 are the first of two tables of hashes, with 16 bytes
+    of SHA-1 for each piece of 16 blocks. The hypervisor picks up to 12 pieces in a
+    row, and 4 have to match. Repacked images do not have these tables, so the
+    drive shows its own after the end of the image.
+  - The number at 0x460 is the media ID, which programs on the disc have at 0x140 of
+    their security information.
+  - READ DVD STRUCTURE has to return the physical format (0). Without it the
+    dashboard says "This disc is unreadable".
 - **Keys to games.** The hypervisor reads a 64-bit register of the CPU's security
   engine (0x200_0002_50B8, at 0x2DC0) into address 0x18 and makes the keys to
   programs and question tables from it with HMAC-SHA1 (0x3F88), also described

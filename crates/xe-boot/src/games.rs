@@ -1,21 +1,11 @@
 //! What is on a disc image: which game, whether the console can start it, and
 //! why not.
 
-use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
+use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
-use xe_machine::disc::{BLOCK, Disc};
-
-const MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
-const VOLUME: u64 = 32 * BLOCK as u64;
-/// Where the game partition starts: in an image of nothing else, on the three
-/// generations of 360 discs, and on discs of the first Xbox.
-const PARTITIONS: [u64; 5] = [0, 0xFD9_0000, 0x208_0000, 0x89D8_0000, 0x1830_0000];
-const ORIGINAL_XBOX: u64 = 0x1830_0000;
-const DIRECTORY: u8 = 0x10;
-/// More entries than a folder of any game has.
-const MOST_ENTRIES: usize = 65_536;
+use xe_machine::disc::Disc;
+use xe_machine::disc_volume::Volume;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -43,18 +33,8 @@ pub struct Entry {
     pub picture: Option<Vec<u8>>,
 }
 
-struct Volume {
-    file: File,
-    base: u64,
-    root: [u32; 2],
-}
-
 fn invalid(why: &str) -> Error {
     Error::new(ErrorKind::InvalidData, why)
-}
-
-fn le(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
 fn be(b: &[u8], at: usize) -> Option<u32> {
@@ -64,50 +44,6 @@ fn be(b: &[u8], at: usize) -> Option<u32> {
 fn utf16(b: &[u8]) -> String {
     let units = b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).take_while(|&c| c != 0);
     char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect::<String>().trim().to_string()
-}
-
-impl Volume {
-    fn open(path: &Path) -> Result<Option<Volume>> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        for base in PARTITIONS.into_iter().filter(|b| b + VOLUME + BLOCK as u64 <= len) {
-            let mut head = [0; 28];
-            file.seek(SeekFrom::Start(base + VOLUME))?;
-            file.read_exact(&mut head)?;
-            if &head[..20] == MAGIC {
-                return Ok(Some(Volume { file, base, root: [le(&head, 20), le(&head, 24)] }));
-            }
-        }
-        Ok(None)
-    }
-
-    fn read(&mut self, [block, bytes]: [u32; 2], most: usize) -> Result<Vec<u8>> {
-        let mut data = vec![0; (bytes as usize).min(most)];
-        self.file.seek(SeekFrom::Start(self.base + block as u64 * BLOCK as u64))?;
-        self.file.read_exact(&mut data)?;
-        Ok(data)
-    }
-
-    /// Where a file in the root folder is, and its size.
-    fn find(&mut self, name: &str) -> Result<Option<[u32; 2]>> {
-        let folder = self.read(self.root, MOST_ENTRIES * 64)?;
-        // The entries form a tree; a damaged one may lead in circles.
-        let mut left = vec![0usize];
-        for _ in 0..MOST_ENTRIES {
-            let Some(at) = left.pop() else { break };
-            let Some(e) = folder.get(at..at + 14) else { continue };
-            let branch = |at: usize| u16::from_le_bytes([e[at], e[at + 1]]);
-            if branch(0) == 0xFFFF {
-                continue;
-            }
-            let found = folder.get(at + 14..at + 14 + e[13] as usize).is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()));
-            if found && e[12] & DIRECTORY == 0 {
-                return Ok(Some([le(e, 4), le(e, 8)]));
-            }
-            left.extend([branch(0), branch(2)].into_iter().filter(|&b| b != 0).map(|b| b as usize * 4));
-        }
-        Ok(None)
-    }
 }
 
 /// The title's number, the disc's and how many discs there are.
@@ -198,7 +134,7 @@ impl Entry {
         let Some(mut v) = Volume::open(path)? else {
             return disc.map(|_| e);
         };
-        if v.base == ORIGINAL_XBOX || v.find("default.xex")?.is_none() && v.find("default.xbe")?.is_some() {
+        if v.original_xbox() || v.find("default.xex")?.is_none() && v.find("default.xbe")?.is_some() {
             e.kind = Kind::Unplayable("This is a game for the first Xbox. Those have not been tried.".into());
             return Ok(e);
         }
@@ -216,18 +152,9 @@ impl Entry {
             }
             e.picture = picture;
         }
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
         e.kind = match disc {
             Ok(d) if d.game.is_some() => Kind::Game,
-            Ok(_) if v.base == 0 => Kind::Unplayable(
-                "This image holds only the game's own part of the disc. The console also looks at the rest and at the \
-                 disc's security sector, so the disc has to be dumped again, whole."
-                    .into(),
-            ),
-            Ok(_) => Kind::Unplayable(format!(
-                "The disc's security sector is missing. It is a small file that the dumping tool makes, {name}.security or \
-                 {name}.ss, and belongs next to the image. Without it the console takes the disc for a copy."
-            )),
+            Ok(_) => Kind::Unplayable("There is no Xbox 360 program on this disc, or it is damaged.".into()),
             Err(why) => Kind::Unplayable(format!("{}.", capital(&why.to_string()))),
         };
         Ok(e)
@@ -272,6 +199,8 @@ pub fn unreadable(path: &Path, e: &Error) -> Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xe_machine::disc::BLOCK;
+    use xe_machine::disc_volume::MAGIC;
 
     fn entry(folder: &mut Vec<u8>, left: u16, right: u16, block: u32, size: u32, name: &str) -> u16 {
         let at = folder.len();
@@ -289,12 +218,12 @@ mod tests {
         let mut folder = Vec::new();
         entry(&mut folder, 7, if looped { 0 } else { 14 }, 0, 0, "movie.bik");
         folder.resize(28, 0);
-        entry(&mut folder, if looped { 7 } else { 0 }, 0, 34, 0x100, "Default.xex");
+        entry(&mut folder, if looped { 7 } else { 0 }, 0, 34, 0x400, "Default.xex");
         folder.resize(56, 0);
         entry(&mut folder, 0, 0, 35, 0x971A, "nxeart");
-        let mut xex = vec![0; 0x100];
+        let mut xex = vec![0; 0x400];
         xex[..4].copy_from_slice(b"XEX2");
-        for (at, word) in [(0x14, 2u32), (0x18, 0x103FF), (0x20, 0x40006), (0x24, 0x80), (0x8C, 0x1234_5678), (0x90, 0x0000_0102)] {
+        for (at, word) in [(0x10, 0x200u32), (0x14, 2), (0x18, 0x103FF), (0x20, 0x40006), (0x24, 0x80), (0x8C, 0x1234_5678), (0x90, 0x0000_0102)] {
             xex[at..at + 4].copy_from_slice(&word.to_be_bytes());
         }
         let mut art = vec![0; 0x971A];
@@ -326,12 +255,15 @@ mod tests {
         let e = read("whole.iso", &image(0x208_0000, false));
         assert_eq!((e.title.as_str(), e.title_id, e.disc), ("A Game", Some(0x1234_5678), Some([1, 2])));
         assert_eq!(e.picture.unwrap().len(), 8);
-        assert!(matches!(e.kind, Kind::Unplayable(why) if why.contains("security sector is missing")));
+        assert_eq!(e.kind, Kind::Game);
     }
 
     #[test]
-    fn a_partial_dump_a_damaged_one_and_other_discs_are_told_apart() {
-        assert!(matches!(read("part.iso", &image(0, false)).kind, Kind::Unplayable(why) if why.contains("only the game's own part")));
+    fn a_game_by_itself_a_damaged_one_and_other_discs_are_told_apart() {
+        assert_eq!(read("part.iso", &image(0, false)).kind, Kind::Game);
+        let mut damaged = image(0, false);
+        damaged[34 * BLOCK..][..4].fill(0);
+        assert!(matches!(read("damaged.iso", &damaged).kind, Kind::Unplayable(why) if why.contains("no Xbox 360 program")));
         assert_eq!(read("loop.iso", &image(0, true)).title_id, Some(0x1234_5678));
         assert_eq!(read("data.iso", &vec![0; 64 * BLOCK]).kind, Kind::Data);
     }
