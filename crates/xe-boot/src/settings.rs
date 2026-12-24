@@ -180,11 +180,20 @@ fn within(home: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(home).unwrap_or(path).to_path_buf()
 }
 
+/// The file a person starts. An AppImage runs from a folder that is only there
+/// while it does; what is inherited from another AppImage does not count.
+fn file(program: PathBuf, variable: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    // The program's own path has no links in it.
+    let folder = variable("APPDIR").and_then(|d| d.canonicalize().ok());
+    let inside = folder.is_some_and(|d| program.starts_with(d));
+    variable("APPIMAGE").filter(|_| inside).unwrap_or(program)
+}
+
 /// The user's folder: `user` next to the program, which makes it portable, or
 /// that of the project the program is built from; otherwise the system's place
 /// for a program's data.
 pub fn home() -> PathBuf {
-    let program = std::env::current_exe().ok();
+    let program = std::env::current_exe().ok().map(|p| file(p, |name| std::env::var_os(name).map(PathBuf::from)));
     let beside = program.as_deref().and_then(Path::parent).map(|d| d.join("user")).filter(|d| d.is_dir());
     // Any folder above may have one called `user` that is not about this.
     let ours = |d: &Path| d.join("user/keys.toml").exists() || d.join("Cargo.toml").exists() && d.join("user").is_dir();
@@ -212,6 +221,31 @@ mod tests {
         });
         assert_eq!(Settings::load(&home).0.folders.len(), 40);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_appimage_is_the_file_and_not_what_is_in_it() {
+        let at = std::env::temp_dir().join(format!("xe-view-appimage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(at.join("mount")).unwrap();
+        let find = |program: PathBuf, folder: &str| {
+            file(program, |name| match name {
+                "APPIMAGE" => Some("xbox-eos.AppImage".into()),
+                "APPDIR" => Some(if folder.is_empty() { PathBuf::new() } else { at.join(folder) }),
+                _ => None,
+            })
+        };
+        let program = at.canonicalize().unwrap().join("mount/usr/bin/xbox-eos");
+        assert_eq!(find(program.clone(), "mount"), Path::new("xbox-eos.AppImage"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(at.join("mount"), at.join("link")).unwrap();
+            assert_eq!(find(program.clone(), "link"), Path::new("xbox-eos.AppImage"));
+        }
+        assert_eq!(find(program.clone(), ""), program);
+        assert_eq!(find("/opt/xbox-eos".into(), "mount"), Path::new("/opt/xbox-eos"));
+        assert_eq!(file(program.clone(), |_| None), program);
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]
