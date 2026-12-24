@@ -1,0 +1,53 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+
+/* The console's window has the same values in crates/xe-view/src/theme.rs. */
+@theme {
+  --color-*: initial;
+  --color-ground: #0a0a0a;
+  --color-panel: #111111;
+  --color-raised: #1c1c1c;
+  --color-line: #2a2a2a;
+  --color-strong: #4a4a4a;
+  --color-ink: #ededed;
+  --color-muted: #9a9a9a;
+  /* The user's choice, which the app puts here. */
+  --color-accent: #52a8ff;
+  --color-on-accent: #0a0a0a;
+  --color-good: #62c073;
+  --color-warn: #ffb224;
+  --color-bad: #ff6166;
+
+  --radius-*: initial;
+  --radius-ui: 2px;
+
+  --font-sans: "Geist Variable", system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--color-ground);
+    color: var(--color-ink);
+    font-size: 14px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: default;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-line);
+    border: 3px solid var(--color-ground);
+  }
+}

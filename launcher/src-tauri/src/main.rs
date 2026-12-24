@@ -1,0 +1,68 @@
+//! The launcher: the user's games, hard drives, console files and settings in a
+//! web view. The console itself is another program, `xe-view`, which this one
+//! starts in a window of its own.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod console;
+mod drives;
+mod library;
+mod settings;
+mod setup;
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// The folder with the user's settings and their console's files.
+pub struct Home(PathBuf);
+
+/// What is in there stays usable after a command that broke down.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let user = args.next().filter(|a| a == "--user").and_then(|_| args.next());
+    let home = user.map_or_else(xe_boot::settings::home, PathBuf::from);
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(settings::Trouble::look(&home))
+        .manage(Home(home))
+        .manage(console::Console::default())
+        .manage(drives::Drives::default())
+        .manage(library::Pictures::default())
+        .manage(setup::Files::default())
+        .register_uri_scheme_protocol("picture", |ctx, request| library::serve(ctx.app_handle(), &request))
+        .invoke_handler(tauri::generate_handler![
+            console::play,
+            console::running,
+            drives::add_drives,
+            drives::attach_drive,
+            drives::copy_out,
+            drives::drives,
+            drives::forget_drive,
+            drives::format_drive,
+            drives::install,
+            drives::make_drive,
+            library::library,
+            library::reveal,
+            library::set_cover,
+            settings::add_folder,
+            settings::bind_button,
+            settings::bind_key,
+            settings::change_settings,
+            settings::controls,
+            settings::open_home,
+            settings::preferences,
+            settings::remove_folder,
+            settings::reset_controls,
+            setup::add_files,
+            setup::console_files,
+            setup::pick_files,
+            setup::type_key,
+            setup::use_files,
+        ])
+        .run(tauri::generate_context!())
+        .expect("the launcher's window could not be opened");
+}

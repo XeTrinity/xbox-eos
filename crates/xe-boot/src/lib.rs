@@ -3,6 +3,13 @@
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
+pub mod controls;
+pub mod drives;
+pub mod games;
+pub mod settings;
+pub mod setup;
+pub mod shelf;
+
 use std::path::{Path, PathBuf};
 
 use xe_machine::{Machine, Soc, disc::Disc, disk_image::DiskImage, fuses};
@@ -22,7 +29,7 @@ pub struct BootConfig {
     pub stub_regs: Vec<(u64, u64)>,
     /// How many recent instructions the machine remembers.
     pub trace_len: usize,
-    /// A hard drive made by `xeos disk create`.
+    /// A hard drive made by [`DiskImage::create`].
     pub hdd: Option<PathBuf>,
     /// Keep the hard drive file as it is; writes last as long as the machine.
     pub hdd_scratch: bool,
@@ -51,6 +58,23 @@ impl Default for BootConfig {
             disc: None,
             cache: None,
             rtc: None,
+        }
+    }
+}
+
+impl BootConfig {
+    /// Whether the console's files are there.
+    pub fn complete(&self) -> bool {
+        self.nand.exists() && self.keys.exists() && self.fuses.exists()
+    }
+
+    /// The console whose files are in `dir`.
+    pub fn in_folder(dir: &Path) -> Self {
+        BootConfig {
+            nand: find_default_nand(dir).unwrap_or_else(|| dir.join("nand.bin")),
+            keys: dir.join("keys.toml"),
+            fuses: dir.join("fuses.txt"),
+            ..Default::default()
         }
     }
 }

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::input::Controls;
@@ -27,6 +28,9 @@ pub enum Cmd {
     Eject,
     /// Change what is in the tray.
     Disc(Option<PathBuf>),
+    /// Tell the name and the picture of the title with this number, if it is
+    /// running.
+    Name(u32, Sender<(String, Vec<u8>)>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +186,9 @@ pub struct Worker {
     pub tx: Sender<Cmd>,
     pub snap: Arc<Mutex<Snapshot>>,
     pub shown: Arc<Shown>,
+    /// Ends some time after `tx` is dropped, and with it the hold on the
+    /// drives' files.
+    pub thread: JoinHandle<()>,
     pub meter: Arc<Mutex<Meter>>,
 }
 
@@ -217,11 +224,11 @@ pub fn spawn(
     let shared = snap.clone();
     let meter = Arc::new(Mutex::new(Meter::new(cfg.card.as_ref().map(|c| c.timings.clone()))));
     let measured = meter.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("emulator".into())
         .spawn(move || run(cfg, resume, autorun, rx, shared, sound, its, measured))
         .expect("spawn emulator thread");
-    Worker { tx, snap, shown, meter }
+    Worker { tx, snap, shown, thread, meter }
 }
 
 struct Session {
@@ -450,6 +457,11 @@ fn run(
                     }
                     Err(e) => s.message = format!("{}: {e}", p.display()),
                 },
+                Cmd::Name(id, tell) => {
+                    if let Some(found) = xe_boot::games::find_resource(&s.m.soc.ram, id) {
+                        let _ = tell.send(found);
+                    }
+                }
                 Cmd::Controls(c) => s.m.soc.usb.pad.set(c.buttons, c.triggers, c.sticks),
             }
         }

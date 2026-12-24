@@ -3,7 +3,8 @@
 
 use eframe::egui::{Context, Key};
 use gilrs::{Axis, Button, Gilrs};
-use xe_machine::pad;
+use xe_boot::controls::{CONTROLS, Control, Does};
+use xe_boot::settings::Settings;
 
 /// Everything the controller's report holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -13,69 +14,71 @@ pub struct Controls {
     pub sticks: [i16; 4],
 }
 
-const KEYS: [(Key, u16); 13] = [
-    (Key::ArrowUp, pad::UP),
-    (Key::ArrowDown, pad::DOWN),
-    (Key::ArrowLeft, pad::LEFT),
-    (Key::ArrowRight, pad::RIGHT),
-    (Key::Enter, pad::A),
-    (Key::Backspace, pad::B),
-    (Key::X, pad::X),
-    (Key::Y, pad::Y),
-    (Key::Home, pad::GUIDE),
-    (Key::PageUp, pad::LEFT_BUMPER),
-    (Key::PageDown, pad::RIGHT_BUMPER),
-    (Key::End, pad::START),
-    (Key::Delete, pad::BACK),
+const BUTTONS: [Button; 17] = [
+    Button::South, Button::East, Button::North, Button::West,
+    Button::LeftTrigger, Button::LeftTrigger2, Button::RightTrigger, Button::RightTrigger2,
+    Button::Select, Button::Start, Button::Mode, Button::LeftThumb, Button::RightThumb,
+    Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight,
 ];
-const TRIGGER_KEYS: [Key; 2] = [Key::Num1, Key::Num2];
-/// Keys that push the left stick: axis, direction.
-const STICK_KEYS: [(Key, usize, i16); 4] = [(Key::J, 0, -32767), (Key::L, 0, 32767), (Key::K, 1, -32767), (Key::I, 1, 32767)];
 
-/// For the viewer's help line.
-pub const HELP: &str = "arrows, Enter = A, Backspace = B, X, Y, Home = Guide, PgUp/PgDn = bumpers, 1/2 = triggers, IJKL = left stick, \
-                        End = Start, Del = Back";
+/// A gamepad's button by its name in the settings file.
+fn button(name: &str) -> Option<Button> {
+    BUTTONS.into_iter().find(|b| format!("{b:?}") == name)
+}
 
-const BUTTONS: [(Button, u16); 15] = [
-    (Button::DPadUp, pad::UP),
-    (Button::DPadDown, pad::DOWN),
-    (Button::DPadLeft, pad::LEFT),
-    (Button::DPadRight, pad::RIGHT),
-    (Button::Start, pad::START),
-    (Button::Select, pad::BACK),
-    (Button::LeftThumb, pad::LEFT_STICK),
-    (Button::RightThumb, pad::RIGHT_STICK),
-    (Button::LeftTrigger, pad::LEFT_BUMPER),
-    (Button::RightTrigger, pad::RIGHT_BUMPER),
-    (Button::Mode, pad::GUIDE),
-    (Button::South, pad::A),
-    (Button::East, pad::B),
-    (Button::West, pad::X),
-    (Button::North, pad::Y),
-];
+/// What stands for a control.
+struct Binding {
+    does: Does,
+    keys: Vec<Key>,
+    button: Option<Button>,
+    /// When one of the keys last went down.
+    tapped: f64,
+}
+
+/// Seconds a control is held at least. Games look at the controller once per
+/// picture and miss what is shorter.
+const TAP: f64 = 0.1;
 
 pub struct Input {
     /// None where the system has no gamepad support.
     pads: Option<Gilrs>,
     /// The gamepad used last.
     active: Option<gilrs::GamepadId>,
+    bindings: Vec<Binding>,
 }
 
 impl Input {
-    pub fn new() -> Input {
-        Input { pads: Gilrs::new().ok(), active: None }
+    pub fn new(s: &Settings) -> Input {
+        let bind = |c: &Control| Binding {
+            does: c.does,
+            keys: c.keys(s).into_iter().filter_map(Key::from_name).collect(),
+            button: c.button(s).and_then(button),
+            tapped: f64::NEG_INFINITY,
+        };
+        Input { pads: Gilrs::new().ok(), active: None, bindings: CONTROLS.iter().map(bind).collect() }
+    }
+
+    /// The gamepad in use, or the first that is there.
+    pub fn gamepad(&self) -> Option<String> {
+        let pads = self.pads.as_ref()?;
+        let active = self.active.and_then(|id| pads.connected_gamepad(id));
+        active.or_else(|| pads.gamepads().next().map(|g| g.1)).map(|g| g.name().to_string())
     }
 
     pub fn read(&mut self, ctx: &Context) -> Controls {
         let mut c = ctx.input(|i| {
             let mut c = Controls::default();
-            for (_, b) in KEYS.iter().filter(|k| i.key_down(k.0)) {
-                c.buttons |= b;
-            }
-            c.triggers = TRIGGER_KEYS.map(|k| if i.key_down(k) { 255 } else { 0 });
-            for &(k, axis, push) in &STICK_KEYS {
-                if i.key_down(k) {
-                    c.sticks[axis] += push;
+            for b in &mut self.bindings {
+                if b.keys.iter().any(|&k| i.key_pressed(k)) {
+                    b.tapped = i.time;
+                }
+                if i.time - b.tapped >= TAP && !b.keys.iter().any(|&k| i.key_down(k)) {
+                    continue;
+                }
+                match b.does {
+                    Does::Button(bit) => c.buttons |= bit,
+                    Does::Trigger(t) => c.triggers[t] = 255,
+                    Does::Stick(axis, to) => c.sticks[axis] += to,
                 }
             }
             c
@@ -85,11 +88,13 @@ impl Input {
             self.active = Some(e.id);
         }
         let Some(g) = self.active.and_then(|id| pads.connected_gamepad(id)) else { return c };
-        for (_, b) in BUTTONS.iter().filter(|b| g.is_pressed(b.0)) {
-            c.buttons |= b;
-        }
-        for (t, b) in c.triggers.iter_mut().zip([Button::LeftTrigger2, Button::RightTrigger2]) {
-            *t = (*t).max((g.button_data(b).map_or(0.0, |d| d.value()) * 255.0) as u8);
+        for binding in &self.bindings {
+            let Some(b) = binding.button else { continue };
+            match binding.does {
+                Does::Button(bit) if g.is_pressed(b) => c.buttons |= bit,
+                Does::Trigger(t) => c.triggers[t] = c.triggers[t].max((g.button_data(b).map_or(0.0, |d| d.value()) * 255.0) as u8),
+                _ => {}
+            }
         }
         for (s, a) in c.sticks.iter_mut().zip([Axis::LeftStickX, Axis::LeftStickY, Axis::RightStickX, Axis::RightStickY]) {
             if *s == 0 {
@@ -97,5 +102,39 @@ impl Input {
             }
         }
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+    use xe_boot::controls;
+
+    use super::*;
+
+    #[test]
+    fn a_short_tap_lasts_long_enough_for_the_console() {
+        let key = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let ctx = Context::default();
+        let mut input = Input { pads: None, ..Input::new(&Settings::default()) };
+        let mut buttons = |time, events| {
+            let mut read = 0;
+            let raw = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| read = input.read(ui.ctx()).buttons);
+            read
+        };
+        let Does::Button(a) = CONTROLS[0].does else { panic!() };
+        assert_eq!(buttons(1.0, vec![key(true), key(false)]), a);
+        assert_eq!(buttons(1.02, vec![]), a);
+        assert_eq!(buttons(1.5, vec![]), 0);
+    }
+
+    #[test]
+    fn whatever_the_launcher_offers_is_a_key_or_button_here() {
+        for (web, name) in controls::keys() {
+            assert_eq!(Key::from_name(&name).map(Key::name), Some(&*name));
+            assert_eq!(Key::from_name(&web), Key::from_name(&name), "{web}");
+        }
+        assert!(controls::BUTTONS.iter().all(|b| button(b.0).is_some()));
     }
 }

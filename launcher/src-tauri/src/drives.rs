@@ -1,0 +1,174 @@
+//! The user's hard drives.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::{DialogExt, FilePath};
+use xe_boot::drives::{self, Drive};
+use xe_boot::settings::Settings;
+
+use crate::console::Console;
+use crate::{Home, lock};
+
+const OFF_FIRST: &str = "Turn the console off first.";
+
+#[derive(Default)]
+pub struct Drives {
+    /// Held while the launcher has drives open.
+    pub looking: Mutex<()>,
+    working: AtomicBool,
+}
+
+/// How far a long piece of work is. There is no telling while `all` is 0.
+#[derive(Clone, Serialize)]
+pub struct Progress {
+    done: u64,
+    all: u64,
+}
+
+impl Drives {
+    pub fn busy(&self) -> bool {
+        self.working.load(SeqCst)
+    }
+
+    /// Do something that takes long with a drive, one at a time.
+    fn work<T>(
+        &self,
+        on: bool,
+        home: &Path,
+        drive: &Path,
+        progress: &Channel<Progress>,
+        work: impl FnOnce(&mut dyn FnMut(u64, u64)) -> Result<T, String>,
+    ) -> Result<T, String> {
+        /// Lets others work again, also after a panic.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, SeqCst);
+            }
+        }
+        if self.working.swap(true, SeqCst) {
+            return Err("Wait until the other work on a hard drive is done.".into());
+        }
+        let _done = Done(&self.working);
+        let _looking = lock(&self.looking);
+        if on && Settings::load(home).0.attached(home).as_deref() == Some(drive) {
+            return Err(OFF_FIRST.into());
+        }
+        let _ = progress.send(Progress { done: 0, all: 0 });
+        let mut told = Instant::now();
+        work(&mut |done, all| {
+            if told.elapsed() > Duration::from_millis(100) {
+                told = Instant::now();
+                let _ = progress.send(Progress { done, all });
+            }
+        })
+    }
+}
+
+fn paths(picked: Vec<FilePath>) -> Vec<PathBuf> {
+    picked.into_iter().filter_map(|f| f.into_path().ok()).collect()
+}
+
+#[tauri::command(async)]
+pub fn drives(home: State<'_, Home>, console: State<'_, Console>, drives: State<'_, Drives>) -> Vec<Drive> {
+    let _looking = lock(&drives.looking);
+    drives::look(&home.0, &Settings::load(&home.0).0, console.on())
+}
+
+/// Make a drive. It goes into the console if that has none.
+#[tauri::command(async)]
+pub fn make_drive(home: State<'_, Home>, console: State<'_, Console>, name: String, gb: u64) -> Result<(), String> {
+    let path = drives::make(&home.0, &name, gb)?;
+    if console.on() {
+        return Ok(());
+    }
+    let attach = |s: &mut Settings| if s.drive.is_none() { s.attach(&home.0, Some(&path)) };
+    Settings::change(&home.0, attach).map(drop)
+}
+
+/// Put a drive into the console, or none.
+#[tauri::command]
+pub fn attach_drive(home: State<'_, Home>, console: State<'_, Console>, path: Option<PathBuf>) -> Result<(), String> {
+    if console.on() {
+        return Err(OFF_FIRST.into());
+    }
+    Settings::change(&home.0, |s| s.attach(&home.0, path.as_deref())).map(drop)
+}
+
+/// List drives from anywhere. Without files the user is asked for them.
+#[tauri::command(async)]
+pub fn add_drives(app: AppHandle, window: tauri::Window, home: State<'_, Home>, files: Option<Vec<PathBuf>>) -> Result<(), String> {
+    let ask = || {
+        let dialog = app.dialog().file().set_parent(&window).set_title("Hard drive").add_filter("Hard drives of xbox-eos", &["img"]);
+        paths(dialog.blocking_pick_files().unwrap_or_default())
+    };
+    let files = files.unwrap_or_else(ask);
+    if files.is_empty() {
+        return Ok(());
+    }
+    Settings::change(&home.0, |s| s.add_drives(&home.0, &files)).map(drop)
+}
+
+/// Take a drive off the list. Its file stays.
+#[tauri::command]
+pub fn forget_drive(home: State<'_, Home>, path: PathBuf) -> Result<(), String> {
+    Settings::change(&home.0, |s| s.drives.retain(|d| home.0.join(d) != path)).map(drop)
+}
+
+#[tauri::command(async)]
+pub fn format_drive(
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    drives: State<'_, Drives>,
+    drive: PathBuf,
+    progress: Channel<Progress>,
+) -> Result<(), String> {
+    drives.work(console.on(), &home.0, &drive, &progress, |_| drives::format(&drive))
+}
+
+/// Install packages, and tell what came of it. Without files the user is asked
+/// for them, and may choose none.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn install(
+    app: AppHandle,
+    window: tauri::Window,
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    drives: State<'_, Drives>,
+    drive: PathBuf,
+    files: Option<Vec<PathBuf>>,
+    progress: Channel<Progress>,
+) -> Result<Option<String>, String> {
+    let ask = || paths(app.dialog().file().set_parent(&window).set_title("Packages to install").blocking_pick_files().unwrap_or_default());
+    let files = files.unwrap_or_else(ask);
+    if files.is_empty() {
+        return Ok(None);
+    }
+    drives.work(console.on(), &home.0, &drive, &progress, |p| drives::install(&drive, &files, p)).map(Some)
+}
+
+/// Copy something off a drive into a folder the user chooses, and tell which.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn copy_out(
+    app: AppHandle,
+    window: tauri::Window,
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    drives: State<'_, Drives>,
+    drive: PathBuf,
+    path: Vec<String>,
+    progress: Channel<Progress>,
+) -> Result<Option<PathBuf>, String> {
+    let picked = app.dialog().file().set_parent(&window).set_title("Copy it to").blocking_pick_folder();
+    let Some(to) = picked.and_then(|f| f.into_path().ok()) else { return Ok(None) };
+    drives.work(console.on(), &home.0, &drive, &progress, |p| drives::copy_out(&drive, &path, &to, p))?;
+    Ok(Some(to))
+}

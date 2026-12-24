@@ -1,0 +1,338 @@
+//! The user's hard drives: making them, what is on them, and moving things on
+//! and off.
+
+use std::io::{Error, ErrorKind, Result as IoResult};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use xe_machine::content::{self, Content, Kind};
+use xe_machine::disk_image::DiskImage;
+use xe_machine::fatx::{self, Item, STORAGE, Volume};
+use xe_machine::package::Package;
+
+use crate::settings::Settings;
+
+/// The size of the first drive, in GB.
+const USUAL: u64 = 120;
+/// Sizes a drive can have, in GB.
+const SIZES: std::ops::RangeInclusive<u64> = 8..=2000;
+
+/// A file or folder on a drive.
+#[derive(Debug, Serialize)]
+pub struct Node {
+    pub name: String,
+    pub bytes: u64,
+    /// None for a file.
+    pub inside: Option<Vec<Node>>,
+}
+
+/// Something a player would know by its name.
+#[derive(Debug, Serialize)]
+pub struct Thing {
+    pub kind: &'static str,
+    pub name: String,
+    /// The game it belongs to, if it says so.
+    pub game: String,
+    /// The game's number, as folders are called.
+    pub title: String,
+    pub bytes: u64,
+    /// From the drive's root.
+    pub path: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum State {
+    Ready { bytes: u64, free: u64, contents: Vec<Thing>, files: Vec<Node> },
+    /// Made before xbox-eos formatted drives itself.
+    Blank { bytes: u64 },
+    /// A console has it, and nothing else may touch it.
+    InUse,
+    Bad { why: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Drive {
+    pub path: PathBuf,
+    pub name: String,
+    /// Whether it is the one in the console.
+    pub attached: bool,
+    /// Whether it is here because the user listed it, and not for where it is.
+    pub listed: bool,
+    #[serde(flatten)]
+    pub state: State,
+}
+
+fn name(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Every drive there is to know about, the console's first. It is not touched
+/// while the console is `on`.
+pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
+    let attached = s.attached(home);
+    let near = beside(home);
+    let drive = |path: PathBuf| {
+        let mine = attached.as_ref() == Some(&path);
+        Drive { name: name(&path), attached: mine, listed: !near.contains(&path) && s.drives.iter().any(|d| home.join(d) == path), state: if mine && on { State::InUse } else { look_into(&path) }, path }
+    };
+    let mut all: Vec<Drive> = known(home, s).into_iter().map(drive).collect();
+    all.sort_by_key(|d| !d.attached);
+    all
+}
+
+/// The drives in the user's folder.
+fn beside(home: &Path) -> Vec<PathBuf> {
+    [home.to_path_buf(), home.join("drives")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("img")))
+        .collect()
+}
+
+fn known(home: &Path, s: &Settings) -> Vec<PathBuf> {
+    let mut all = beside(home);
+    all.extend(s.drives.iter().chain(&s.drive).map(|d| home.join(d)));
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn look_into(path: &Path) -> State {
+    let look = || {
+        let mut disk = DiskImage::open(path, true)?;
+        if !fatx::formatted(&mut disk) {
+            return Ok(State::Blank { bytes: disk.sectors * 512 });
+        }
+        let mut v = Volume::open(&mut disk, STORAGE)?;
+        let root = v.root()?;
+        let contents = content::contents(&mut v)?.into_iter().map(thing).collect();
+        Ok(State::Ready { bytes: v.bytes(), free: v.free_bytes(), contents, files: tree(&mut v, root)? })
+    };
+    look().unwrap_or_else(|e: Error| match e.kind() {
+        ErrorKind::WouldBlock => State::InUse,
+        ErrorKind::NotFound => State::Bad { why: "The file is not there any more.".into() },
+        _ => State::Bad { why: format!("It cannot be used: {e}.") },
+    })
+}
+
+fn thing(c: Content) -> Thing {
+    let kind = match c.kind {
+        Kind::Game => "game",
+        Kind::AddOn => "add-on",
+        Kind::Update => "update",
+        Kind::Save => "save",
+        Kind::Profile => "profile",
+        Kind::Other => "other",
+    };
+    let title = format!("{:08X}", c.title);
+    let name = [&c.name, &c.game, &title].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_default();
+    Thing { kind, name, game: c.game, title, bytes: c.bytes, path: c.path.into_iter().map(|i| i.name).collect() }
+}
+
+fn tree(v: &mut Volume, items: Vec<Item>) -> IoResult<Vec<Node>> {
+    let mut out = Vec::new();
+    for item in items {
+        let list = v.list(&item)?;
+        let inside = tree(v, list)?;
+        let bytes = item.size as u64 + inside.iter().map(|n| n.bytes).sum::<u64>();
+        out.push(Node { name: item.name, bytes, inside: item.directory.then_some(inside) });
+    }
+    Ok(out)
+}
+
+/// Make a formatted drive in the user's folder.
+pub fn make(home: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('.') || name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c)) {
+        return Err(r#"A name cannot be empty, start with a dot or have any of \ / : * ? " < > |"#.into());
+    }
+    if !SIZES.contains(&gb) {
+        return Err(format!("A drive has from {} to {} GB.", SIZES.start(), SIZES.end()));
+    }
+    let folder = home.join("drives");
+    let path = folder.join(format!("{name}.img"));
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    DiskImage::create(&path, gb * 1_000_000_000 / 512).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => format!("There is a drive called {name} already."),
+        _ => format!("{}: {e}", path.display()),
+    })?;
+    DiskImage::open(&path, false).and_then(|mut d| fatx::format(&mut d)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Give a new console a hard drive, if there is none around.
+pub fn make_first(home: &Path) -> Result<(), String> {
+    if Settings::load(home).0.drive.is_some() || home.join("drives").exists() {
+        return Ok(());
+    }
+    let drive = make(home, "Hard drive", USUAL)?;
+    Settings::change(home, |s| s.attach(home, Some(&drive))).map(drop)
+}
+
+pub fn format(path: &Path) -> Result<(), String> {
+    let run = || {
+        let mut disk = DiskImage::open(path, false)?;
+        if fatx::formatted(&mut disk) { Ok(()) } else { fatx::format(&mut disk) }
+    };
+    run().map_err(|e| format!("{} could not be formatted: {e}.", name(path)))
+}
+
+/// Put packages on a drive. `progress` is told the pieces done of the present
+/// one, and their number.
+pub fn install(drive: &Path, files: &[PathBuf], mut progress: impl FnMut(u64, u64)) -> Result<String, String> {
+    let (mut done, mut unlicensed) = (Vec::new(), Vec::new());
+    for f in files {
+        let mut run = || {
+            let package = Package::open(f)?;
+            let what = (package.name.clone(), package.licensed());
+            let mut disk = DiskImage::open(drive, false)?;
+            package.install(&mut disk, |n, all| progress(n as u64, all as u64))?;
+            Ok(what)
+        };
+        let (name, licensed) = run().map_err(|e: Error| {
+            let before = if done.is_empty() { String::new() } else { format!(" Installed before that: {}.", done.join(", ")) };
+            format!("{} was not installed: {e}.{before}", f.file_name().unwrap_or_default().to_string_lossy())
+        })?;
+        if !licensed {
+            unlicensed.push(name.clone());
+        }
+        done.push(name);
+    }
+    let mut what = format!("Installed: {}.", done.join(", "));
+    if !unlicensed.is_empty() {
+        what += &format!(" No console or profile is named as allowed to play {}, so the console will list that but not start it.", unlicensed.join(", "));
+    }
+    Ok(what)
+}
+
+/// Copy a file or folder of a drive, named from its root, into the folder `to`.
+/// `progress` is told the bytes done and their number.
+pub fn copy_out(drive: &Path, path: &[String], to: &Path, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
+    let what = path.last().map_or("", String::as_str);
+    let mut run = || {
+        let mut disk = DiskImage::open(drive, true)?;
+        let mut v = Volume::open(&mut disk, STORAGE)?;
+        let items = find(&mut v, path)?;
+        let mut all = 0;
+        for i in &items {
+            all += content::bytes(&mut v, i)?;
+        }
+        let mut done = 0;
+        let mut progress = |n| {
+            done += n as u64;
+            progress(done, all);
+        };
+        items.iter().try_for_each(|i| copy(&mut v, i, to, &mut progress))
+    };
+    run().map_err(|e: Error| match e.kind() {
+        ErrorKind::AlreadyExists => format!("{} has a file of that name already.", to.display()),
+        _ => format!("{what} was not copied: {e}."),
+    })
+}
+
+/// The item at `path`, and the folder a large package keeps the rest of its
+/// data in, next to it.
+fn find(v: &mut Volume, path: &[String]) -> IoResult<Vec<Item>> {
+    let gone = || Error::new(ErrorKind::NotFound, "it is not on the drive any more");
+    let (last, above) = path.split_last().ok_or_else(gone)?;
+    let mut list = v.root()?;
+    for name in above {
+        let folder = list.into_iter().find(|i| i.name == *name).ok_or_else(gone)?;
+        list = v.list(&folder)?;
+    }
+    let item = list.iter().find(|i| i.name == *last).ok_or_else(gone)?;
+    let data = format!("{last}.data");
+    let beside = list.iter().find(|i| !item.directory && i.directory && i.name == data);
+    Ok(std::iter::once(item).chain(beside).cloned().collect())
+}
+
+fn copy(v: &mut Volume, item: &Item, to: &Path, progress: &mut dyn FnMut(usize)) -> IoResult<()> {
+    let to = to.join(plain(&item.name));
+    if item.directory {
+        std::fs::create_dir_all(&to)?;
+        return v.list(item)?.iter().try_for_each(|i| copy(v, i, &to, progress));
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+    let copied = v.copy(item, u32::MAX, &mut file, progress);
+    if copied.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&to);
+    }
+    copied
+}
+
+/// A name from the drive as one for the computer.
+fn plain(name: &str) -> String {
+    let n = name.replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "_");
+    if n.trim_matches(['.', ' ']).is_empty() { "_".repeat(n.len()) } else { n }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("xe-boot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn a_new_drive_is_formatted_listed_and_gives_its_files_back() {
+        let home = folder("drives");
+        assert!(make(&home, "a/b", 20).is_err());
+        assert!(make(&home, "Mine", 1).is_err());
+        let path = make(&home, "Mine", 20).unwrap();
+        assert!(make(&home, "Mine", 20).is_err(), "never replaces one");
+        assert_eq!(known(&home, &Settings::default()), [path.clone()]);
+
+        {
+            let mut disk = DiskImage::open(&path, false).unwrap();
+            assert!(matches!(look_into(&path), State::InUse));
+            let mut v = Volume::open(&mut disk, STORAGE).unwrap();
+            let dir = v.make_directory(&["Content", "Deep.data"], &fatx::SOME_DAY).unwrap();
+            v.add_file(dir, "more", b"hello", &fatx::SOME_DAY).unwrap();
+            let dir = v.make_directory(&["Content"], &fatx::SOME_DAY).unwrap();
+            v.add_file(dir, "Deep", b"abc", &fatx::SOME_DAY).unwrap();
+            v.commit().unwrap();
+        }
+        let State::Ready { files, .. } = look_into(&path) else { panic!("not ready") };
+        assert_eq!(files.iter().map(|n| (n.name.as_str(), n.inside.is_some())).collect::<Vec<_>>(), [("name.txt", false), ("Content", true)]);
+        assert_eq!(files[1].bytes, 8);
+
+        let mut told = Vec::new();
+        let file = ["Content".to_string(), "Deep".to_string()];
+        copy_out(&path, &file, &home, |n, all| told.push((n, all))).unwrap();
+        assert_eq!(std::fs::read(home.join("Deep")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(home.join("Deep.data/more")).unwrap(), b"hello", "the rest of its data comes along");
+        assert_eq!(told.last(), Some(&(8, 8)));
+        assert!(copy_out(&path, &file, &home, |_, _| ()).is_err(), "never replaces a file");
+        assert!(copy_out(&path, &["Gone".to_string()], &home, |_, _| ()).is_err());
+        assert_eq!([plain(".."), plain("a:b"), plain("save.dat")], ["__", "a_b", "save.dat"]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_new_console_gets_one_drive_and_it_is_left_alone_while_on() {
+        let home = folder("first-drive");
+        make_first(&home).unwrap();
+        make_first(&home).unwrap();
+        let s = Settings::load(&home).0;
+        let all = look(&home, &s, false);
+        assert!(matches!(&all[..], [Drive { attached: true, state: State::Ready { .. }, .. }]));
+        assert!(matches!(look(&home, &s, true)[0].state, State::InUse));
+
+        let elsewhere = home.join("gone").join("away.img");
+        let s = Settings::change(&home, |s| s.add_drives(&home, std::slice::from_ref(&elsewhere))).unwrap();
+        let listed: Vec<_> = look(&home, &s, false).into_iter().map(|d| (d.path == elsewhere, d.listed)).collect();
+        assert_eq!(listed, [(false, false), (true, true)], "only those from elsewhere can be taken off the list");
+
+        Settings::change(&home, |s| s.attach(&home, None)).unwrap();
+        make_first(&home).unwrap();
+        assert_eq!(Settings::load(&home).0.drive, None, "taking it out is a choice");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}

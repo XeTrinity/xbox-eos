@@ -1,10 +1,16 @@
 # user/
 
-Put your own console files here. This folder is gitignored.
+Your console's files, settings and hard drives are kept here when xbox-eos runs
+from the project. Open the app and drop your backups on its first page, or put
+them here by hand. This folder is gitignored.
 
 | File | What |
 |---|---|
 | `nand.bin` | Raw NAND dump (with or without spare data) |
-| `keys.toml` | Your keys, see `docs/KEYS.md` |
+| `keys.toml`, `fuses.txt` | Your keys and fuses, see `docs/KEYS.md` |
+| `settings.toml` | What you chose in the app |
+| `drives/` | Hard drives; `hdd.img` here is found as well |
+| `cache/` | The console's code and shaders, translated, so that the next start is quicker. It may be deleted |
+| `states/`, `covers/` | Quick saves, and pictures for the library |
 
 Nothing in this folder is ever committed or uploaded anywhere.

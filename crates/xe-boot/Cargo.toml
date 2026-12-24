@@ -8,3 +8,7 @@ license.workspace = true
 [dependencies]
 xe-nand = { path = "../xe-nand" }
 xe-machine = { path = "../xe-machine" }
+xe-crypto = { path = "../xe-crypto" }
+dirs = "7"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"

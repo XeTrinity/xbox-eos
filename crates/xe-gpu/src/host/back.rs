@@ -319,8 +319,9 @@ impl Core {
         for (buffer, reply) in self.reports.drain(..) {
             let (done, mapped) = channel();
             buffer.map_async(MapMode::Read, .., move |r| {
-                r.expect("reading a count back from the graphics card");
-                let _ = done.send(());
+                if r.is_ok() {
+                    let _ = done.send(());
+                }
             });
             let _ = reply.send(Count { buffer, submission: submission.clone(), mapped });
         }
@@ -697,4 +698,25 @@ pub fn compute_with(d: &Device, layout: &BindGroupLayout, module: &ShaderModule,
         compilation_options: Default::default(),
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The console stops, or its memory is replaced, while the window goes on
+    /// using the card.
+    #[test]
+    fn counts_can_be_given_up() {
+        let Ok(card) = Card::open() else {
+            eprintln!("skipped: no graphics card");
+            return;
+        };
+        let mut back = Back::new(card);
+        let (reply, count) = channel();
+        back.core.start_counting();
+        back.core.report(reply);
+        back.core.submit();
+        drop(count.recv().unwrap());
+    }
 }

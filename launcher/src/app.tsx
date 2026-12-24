@@ -1,0 +1,117 @@
+import { useCallback, useEffect, useState } from "react";
+import { DrivesPage } from "./drives";
+import { LibraryPage } from "./library";
+import * as native from "./native";
+import { SettingsPage } from "./settings";
+import { SetupPage } from "./setup";
+import { type PageName, Sidebar } from "./sidebar";
+import { Dialog } from "./ui/dialog";
+import { useDrives } from "./use-drives";
+
+type Told = { title: string; text: string; details?: string };
+
+/** What every page is given. */
+export type PageProps = {
+  prefs: native.Preferences;
+  games: native.Game[] | undefined;
+  running: native.Running | null;
+  go: (page: PageName) => void;
+  change: (change: Partial<native.Settings>) => void;
+  tell: (title: string, text: string, details?: string) => void;
+  /** Wait for something and look again, or tell that it went wrong. Returns
+   * whether it went well. */
+  attempt: (title: string, work: Promise<unknown>) => Promise<boolean>;
+};
+
+export function App() {
+  const [prefs, setPrefs] = useState<native.Preferences>();
+  const [games, setGames] = useState<native.Game[]>();
+  const [running, setRunning] = useState<native.Running | null>(null);
+  const [page, setPage] = useState<PageName>("library");
+  const [told, setTold] = useState<Told>();
+  const [asked, setAsked] = useState(false);
+
+  const tell = useCallback((title: string, text: string, details?: string) => {
+    setTold({ title, text, details });
+    setAsked(true);
+  }, []);
+
+  const lookAtPrefs = useCallback(async () => {
+    const p = await native.preferences();
+    setPrefs(p);
+    if (p.trouble) tell("The settings start afresh", p.trouble);
+  }, [tell]);
+
+  const look = useCallback(async () => {
+    await Promise.all([lookAtPrefs(), native.running().then(setRunning), native.library().then(setGames)]);
+  }, [lookAtPrefs]);
+
+  const attempt = useCallback(
+    async (title: string, work: Promise<unknown>) => {
+      try {
+        await work;
+      } catch (e) {
+        tell(title, e instanceof Error ? e.message : String(e));
+        return false;
+      }
+      await look();
+      return true;
+    },
+    [look, tell],
+  );
+  const drives = useDrives(tell);
+
+  useEffect(() => {
+    void look();
+    // The console's window changes some of what is shown here.
+    window.addEventListener("focus", look);
+    const off = native.onConsole((lastWords) => {
+      void look();
+      if (lastWords !== null) {
+        tell("The console broke down", "This is a fault in xbox-eos, not in your files.", lastWords);
+      }
+    });
+    return () => {
+      window.removeEventListener("focus", look);
+      void off.then((stop) => stop());
+    };
+  }, [look, tell]);
+
+  useEffect(() => {
+    if (!prefs) return;
+    const { style } = document.documentElement;
+    style.setProperty("--color-accent", prefs.accent);
+    style.setProperty("--color-on-accent", prefs.on_accent);
+  }, [prefs]);
+
+  if (!prefs) return null;
+  const change = (change: Partial<native.Settings>) => {
+    setPrefs((p) => p && { ...p, ...change });
+    native.changeSettings(change).then(lookAtPrefs, (e) => tell("The settings were not kept", String(e)));
+  };
+  const props: PageProps = { prefs, games, running, go: setPage, change, tell, attempt };
+
+  return (
+    <div className="flex h-full">
+      <Sidebar
+        page={page}
+        onGo={setPage}
+        on={running !== null}
+        playing={games?.find((g) => g.path === running?.disc)?.title ?? null}
+      />
+      {page === "library" && <LibraryPage {...props} />}
+      {page === "drives" && <DrivesPage {...props} drives={drives} />}
+      {page === "console" && <SetupPage {...props} />}
+      {page === "settings" && <SettingsPage {...props} />}
+
+      <Dialog open={asked} onClose={() => setAsked(false)} title={told?.title ?? ""}>
+        <p className="text-[13px] text-pretty text-muted">{told?.text}</p>
+        {told?.details && (
+          <pre className="max-h-40 overflow-auto rounded-ui border border-line bg-ground p-2.5 font-sans text-[12px] break-all whitespace-pre-wrap text-muted select-text">
+            {told.details}
+          </pre>
+        )}
+      </Dialog>
+    </div>
+  );
+}

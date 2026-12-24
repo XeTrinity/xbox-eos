@@ -8,6 +8,7 @@
 pub mod ata;
 pub mod audio;
 pub mod code;
+pub mod content;
 pub mod disc;
 pub mod disk;
 pub mod disk_image;

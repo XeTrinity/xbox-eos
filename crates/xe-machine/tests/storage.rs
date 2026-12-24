@@ -5,7 +5,7 @@ use xe_cpu::Bus;
 use xe_crypto::sha1;
 use xe_machine::disk_image::DiskImage;
 use xe_machine::disc::Disc;
-use xe_machine::fatx::STORAGE;
+use xe_machine::fatx::{self, STORAGE, Volume};
 use xe_machine::package::Package;
 use xe_machine::{Soc, State, dvd_auth, sata};
 
@@ -72,6 +72,20 @@ fn a_file_that_is_not_our_drive_is_refused_and_left_alone() {
     assert!(DiskImage::open(&t.0, false).is_err());
     assert!(DiskImage::create(&t.0, 1 << 11).is_err(), "never replaces a file");
     assert_eq!(std::fs::read(&t.0).unwrap(), before);
+}
+
+#[test]
+fn a_drive_in_use_says_so() {
+    let t = Temp::new("in-use");
+    DiskImage::create(&t.0, 1 << 11).unwrap();
+    let d = DiskImage::open(&t.0, false).unwrap();
+    for scratch in [false, true] {
+        assert_eq!(DiskImage::open(&t.0, scratch).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+    }
+    drop(d);
+    let _reader = DiskImage::open(&t.0, true).unwrap();
+    assert!(DiskImage::open(&t.0, true).is_ok(), "any number may only read it");
+    assert_eq!(DiskImage::open(&t.0, false).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -424,19 +438,13 @@ fn a_game_is_installed_whole_or_not_at_all() {
     let (img, xcp) = (Temp::new("install"), Temp::new("game"));
     DiskImage::create(&img.0, 8_000_000_000 / 512).unwrap();
     let mut d = DiskImage::open(&img.0, false).unwrap();
-    // What the console's own formatting leaves: a table with the root
-    // directory in cluster 1, which is empty.
+    fatx::format(&mut d).unwrap();
     let start = STORAGE / 512;
-    let sectors = d.sectors - start;
-    let table = (sectors / 32 * 4).next_multiple_of(4096) / 512;
-    let mut header = [0xFF; 512];
-    header[..16].copy_from_slice(b"XTAF\x12\x34\x56\x78\0\0\0\x20\0\0\0\x01");
-    d.write(start, &header).unwrap();
-    let mut first = [0; 512];
-    first[..8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
-    d.write(start + 8, &first).unwrap();
+    let table = ((d.sectors - start) / 32 * 4).next_multiple_of(4096) / 512;
     let root = start + 8 + table;
-    d.write(root, &[0xFF; 0x4000]).unwrap();
+    let (mut first, mut empty) = (vec![0; 512], vec![0; 0x4000]);
+    d.read(start + 8, &mut first).unwrap();
+    d.read(root, &mut empty).unwrap();
 
     let good = game(9);
     let mut bad = good.clone();
@@ -452,7 +460,7 @@ fn a_game_is_installed_whole_or_not_at_all() {
     let (r, fat, data) = install(&bad);
     assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(fat, first);
-    assert!(data[..0x4000].iter().all(|&b| b == 0xFF));
+    assert!(data[..0x4000] == empty);
 
     let (r, fat, data) = install(&good);
     r.unwrap();
@@ -469,4 +477,73 @@ fn a_game_is_installed_whole_or_not_at_all() {
     }
 
     assert_eq!(install(&good).0.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+/// Every byte a format leaves on a drive of 20 GB, as the console leaves it
+/// apart from the volume's number and the dates.
+#[test]
+fn a_format_is_the_one_the_console_makes() {
+    let img = Temp::new("format");
+    DiskImage::create(&img.0, 20_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    // Left over from before.
+    d.write((STORAGE + 0x2000) / 512, &[0xAA; 512]).unwrap();
+    assert!(!fatx::formatted(&mut d));
+    fatx::format(&mut d).unwrap();
+    assert!(fatx::formatted(&mut d));
+    let mut page = |at: u64| {
+        let mut p = vec![0; 0x1000];
+        d.read(at / 512, &mut p).unwrap();
+        p
+    };
+    let header = page(STORAGE);
+    assert_eq!((&header[..4], &header[8..18]), (&b"XTAF"[..], &[0, 0, 0, 0x20, 0, 0, 0, 1, 0, 0][..]));
+    assert!(header[18..].iter().all(|&b| b == 0xFF));
+    let table = page(STORAGE + 0x1000);
+    assert_eq!(table[..12], [0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(table[12..].iter().chain(&page(STORAGE + 0x2000)).all(|&b| b == 0));
+    let root = page(0x1_3122_9000);
+    assert_eq!(root[..10], *b"\x08\0name.txt");
+    assert!(root[10..44].iter().chain(&root[64..]).all(|&b| b == 0xFF));
+    assert_eq!(root[44..52], [0, 0, 0, 2, 0, 0, 0, 0x16]);
+    assert_eq!(page(0x1_3122_D000)[..0x16], *b"\xFE\xFF\0H\0a\0r\0d\0 \0D\0r\0i\0v\0e");
+}
+
+#[test]
+fn files_come_back_from_a_drive_as_they_went_in() {
+    let img = Temp::new("copy");
+    DiskImage::create(&img.0, 8_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    fatx::format(&mut d).unwrap();
+    let content = |n: usize| (0..n).map(|i| (i / 0x4000 * 7 + i % 253) as u8).collect::<Vec<u8>>();
+    let mut v = Volume::open(&mut d, STORAGE).unwrap();
+    let before = v.free_bytes();
+    // More names than one cluster has room for, so the directory's second
+    // cluster comes between those of files.
+    let dir = v.make_directory(&["Content", "Many"], &fatx::SOME_DAY).unwrap();
+    for n in 0..300 {
+        v.add_file(dir, &format!("file {n}"), &content(n), &fatx::SOME_DAY).unwrap();
+    }
+    v.add_file(dir, "large", &content(3_000_001), &fatx::SOME_DAY).unwrap();
+    v.commit().unwrap();
+
+    let mut v = Volume::open(&mut d, STORAGE).unwrap();
+    assert_eq!(before - v.free_bytes(), (300 + 184 + 1 + 2) * 0x4000);
+    assert!(v.free_bytes() < v.bytes());
+    let mut names = Vec::new();
+    let mut list = v.root().unwrap();
+    for name in ["Content", "Many"] {
+        let at = list.iter().find(|i| i.name == name).unwrap().clone();
+        assert!(at.directory);
+        list = v.list(&at).unwrap();
+    }
+    for i in &list {
+        let mut out = Vec::new();
+        let mut told = 0;
+        v.copy(i, u32::MAX, &mut out, |n| told += n).unwrap();
+        assert!(out == content(i.size as usize), "{}", i.name);
+        assert_eq!(told, out.len());
+        names.push(i.name.as_str());
+    }
+    assert_eq!((names.len(), names[299], names[300]), (301, "file 299", "large"));
 }
