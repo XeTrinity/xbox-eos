@@ -312,3 +312,22 @@ and differ in 17559; the routines checked in the hypervisor have not moved, but 
 The images were not dumped: xeBuild made them as type `retail` from the same consoles'
 17511 dumps and Microsoft's update. The update number has to be the one in the
 fuses, so that no new fuse is needed.
+
+## Images for a glitch chip (RGH)
+
+Seen on the images xeBuild made for the user's three consoles (type `glitch2`, 17559).
+
+- **What stops them.** CB_A (10918 on the Coronas, 9188 on the Trinity) hashes CB_B and
+  compares the result with the hash it carries, between POST 0xDA and 0xDB. CB_B is
+  changed in these images, so CB_A panics with 0xF2. On the console a chip disturbs the
+  CPU at that moment. **Stand-in:** `hle.rs` makes the result of the comparison
+  "equal", and the report says so. CB_A 13181 and 9231 of the stock images
+  do not have this code, so nothing changes for them.
+- **Coronas have a stage more.** CB_A loads a CB of 0x400 bytes (15432), which loads
+  the real CB_B (13121). It does so by a key scheme `xeos nand` does not know, so
+  the tool shows the loaders after CB_A as encrypted.
+- **CD's signature check** is the same as in stock images, but built differently: CD
+  12905 returns 0 for a valid signature and -1 for a bad one, CD 9452 and 13181 return
+  1 and 0. The stand-in goes by what the routine returns for a key of the wrong size.
+- After that nothing else is needed. The kernel, DashLaunch and the dashboard run, and so
+  do game discs.

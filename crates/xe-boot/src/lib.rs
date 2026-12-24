@@ -201,14 +201,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     let key = cb.key.ok_or("CB has no key")?;
     let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
     xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
-    if keys.rom_pubkey.is_none() {
-        let cd = n.chain.loaders.iter().find(|l| l.header.name() == "CD").and_then(|l| l.decrypted.as_ref());
-        match cd.map(|cd| xe_machine::hle::trust_cd_signature_checks(&mut m, cd)) {
-            Some(Ok(pc)) => notes.push(format!("HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted")),
-            Some(Err(e)) => notes.push(format!("warning: {e}")),
-            None => {}
-        }
-    }
+    xe_machine::hle::glitch_cb_b_check(&mut m, dec);
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
     Ok(Prepared { machine: m, notes, chain })
