@@ -774,3 +774,15 @@ fn tlb_counts_know_entries_of_every_size() {
         assert!(counts.nothing_for(rb) && t.tlb.is_empty());
     }
 }
+
+#[test]
+fn the_next_address_is_32_bits_long_once_sf_is_clear() {
+    const HIGH: u64 = 1 << 63;
+    let mut ram = FlatRam::new(0, 0x10000);
+    ram.load_words(CODE, &[mtmsrd(3, false)]);
+    let mut t = thread();
+    t.pc = HIGH | CODE;
+    t.gpr[3] = t.msr & !msr::SF;
+    t.run(&mut ram, 1).unwrap();
+    assert_eq!(t.pc, CODE + 4);
+}

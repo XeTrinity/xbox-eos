@@ -10,15 +10,12 @@ const COUNT: u64 = 0x9000;
 const EACH: i16 = 20_000;
 
 const LWSYNC: u32 = 0x7C20_04AC;
+const PTESYNC: u32 = 0x7C40_04AC;
 const PAUSE: u32 = 0x7FFF_FB78;
 
 /// `threads` threads at `prog` with r3 = LOCK, r4 = COUNT and r5 their
-/// number, run until r31 of each is 1.
-fn run(threads: usize, prog: &[u32]) -> Machine {
-    run_until(threads, prog, |_| false)
-}
-
-fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) -> Machine {
+/// number.
+fn machine(threads: usize, prog: &[u32]) -> Machine {
     let mut soc = Soc::new(vec![], [0; 12]);
     for (i, w) in prog.iter().enumerate() {
         soc.write(CODE + 4 * i as u64, &w.to_be_bytes()).unwrap();
@@ -32,6 +29,16 @@ fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) ->
         c.pc = CODE;
         (c.gpr[3], c.gpr[4], c.gpr[5]) = (LOCK, COUNT, n as u64);
     }
+    m
+}
+
+/// Run a [`machine`] until r31 of each thread is 1.
+fn run(threads: usize, prog: &[u32]) -> Machine {
+    run_until(threads, prog, |_| false)
+}
+
+fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) -> Machine {
+    let mut m = machine(threads, prog);
     while !enough(&m) && m.cpus[..threads].iter().any(|c| c.gpr[31] != 1) {
         assert!(m.icount < 2_000_000_000, "stuck: {:x?}", m.cpus.iter().map(|c| c.pc).collect::<Vec<_>>());
         assert!(matches!(m.run(1_000_000, &[]), Stop::Limit));
@@ -126,6 +133,15 @@ fn time_is_not_skipped_while_threads_answer_each_other() {
 
 #[test]
 fn sync_orders_a_load_after_a_store() {
+    orders_a_load_after_a_store(sync());
+}
+
+#[test]
+fn ptesync_orders_a_load_after_a_store() {
+    orders_a_load_after_a_store(PTESYNC);
+}
+
+fn orders_a_load_after_a_store(fence: u32) {
     // Each of two threads stores to its own word and reads the other's. At
     // least one must see the other's store. They meet before every turn.
     let meet = |at: i16| {
@@ -134,7 +150,7 @@ fn sync_orders_a_load_after_a_store() {
             // other's.
             addi(9, 10, at),
             stwx(12, 9, 3),
-            sync(),
+            fence,
             addi(9, 11, at),
             lwzx(7, 9, 3),
             cmpw(0, 7, 12),
@@ -154,7 +170,7 @@ fn sync_orders_a_load_after_a_store() {
     ];
     let top = prog.len() as i32 - 3;
     prog.extend(meet(0));
-    prog.extend([li(8, 1), stwx(8, 10, 4), sync(), lwzx(13, 11, 4)]);
+    prog.extend([li(8, 1), stwx(8, 10, 4), fence, lwzx(13, 11, 4)]);
     // Leave what was seen for the other, meet, and count turns where
     // neither saw anything.
     prog.extend([addi(9, 10, 0x40), stwx(13, 9, 4)]);
@@ -206,7 +222,7 @@ fn others_call_new_code_once_it_is_announced() {
         blt(0, -8),
         isync(),
         // Often enough for it to be compiled again before the next patch.
-        li(15, 200),
+        li(15, 2000),
         bcctr(20, 0, true),
         cmpw(0, 7, 12),
         beq(0, 8),
@@ -288,4 +304,69 @@ fn a_flush_reaches_the_other_thread_before_what_follows_it() {
             assert_eq!((c.gpr[15], c.gpr[14]), (turns as u64, 0));
         }
     }
+}
+
+/// The count after two threads have added 1 to it. The second does so in a
+/// parallel round while the first has a reservation; then comes `change`.
+fn count_after(change: impl Fn(Machine) -> Machine) -> Option<u32> {
+    let prog = [
+        cmpwi(0, 5, 0),
+        bne(0, 44),
+        // Thread 0 takes long between its load and its store.
+        li(6, 30_000),
+        mtctr(6),
+        lwarx(7, 0, 4),
+        bdnz(0),
+        addi(7, 7, 1),
+        stwcx_(7, 0, 4),
+        bne(0, -24),
+        li(31, 1),
+        b(0),
+        nop(),
+        // Thread 1.
+        li(6, 1000),
+        mtctr(6),
+        bdnz(0),
+        lwarx(7, 0, 4),
+        addi(7, 7, 1),
+        stwcx_(7, 0, 4),
+        bne(0, -12),
+        li(31, 1),
+        b(0),
+    ];
+    let mut m = machine(2, &prog);
+    while m.cpus[1].gpr[31] != 1 {
+        m.run(500, &[]);
+    }
+    assert_eq!((m.cpus[0].gpr[31] == 1, m.cpus[0].reservation), (false, Some(COUNT)));
+    m = change(m);
+    while m.cpus[0].gpr[31] != 1 {
+        assert!(m.icount < 10_000_000, "stuck");
+        m.run(1000, &[]);
+    }
+    m.soc.peek_u32(COUNT)
+}
+
+#[test]
+fn a_reservation_from_a_round_is_good_for_nothing_after_it() {
+    let serial = |mut m: Machine| {
+        m.parallel = false;
+        m
+    };
+    assert_eq!(count_after(serial), Some(2));
+}
+
+#[test]
+fn a_reservation_does_not_outlive_a_saved_state() {
+    let load = |mut m: Machine| {
+        let path = std::env::temp_dir().join(format!("xe-reservation-{}", std::process::id()));
+        m.save_file(&path).unwrap();
+        // Goes on one thread at a time until it has seen the kernel run.
+        let mut m = machine(0, &[]);
+        m.stages.clear();
+        m.load_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        m
+    };
+    assert_eq!(count_after(load), Some(2));
 }

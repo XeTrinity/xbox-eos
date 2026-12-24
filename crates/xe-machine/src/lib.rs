@@ -574,8 +574,14 @@ impl Machine {
 
     /// Have the code at `key` compiled, which is at `pa`.
     fn request_code(&mut self, key: Key, pa: u64) {
+        if self.jit.as_ref().unwrap().requested(key) {
+            return;
+        }
         let page = soc::unalias(pa) & !0xFFF;
-        let words = std::array::from_fn(|i| self.soc.peek_u32(page + 4 * i as u64).unwrap_or(0));
+        let at = key.at as usize & !0xFFF;
+        let memory = if at < self.soc.ram.len() { &self.soc.ram[at..] } else { &self.soc.sram[at - self.soc.ram.len()..] };
+        let (memory, _) = memory.as_chunks::<4>();
+        let words = std::array::from_fn(|i| memory.get(i).map_or(0, |w| u32::from_be_bytes(*w)));
         let (hooks, stops) = (&self.hooks, &self.jit_stops);
         let jit = self.jit.as_mut().unwrap();
         let start = key.ea & !0xFFF;
@@ -606,6 +612,7 @@ impl Machine {
         while let Some(line) = self.soc.code.stale.pop() {
             jit.invalidate(line);
         }
+        jit.settle();
         let claims = self.soc.gpu.renderer.claimed();
         if claims != Claims::default() {
             let revoke = |f: &mut Fast| {
@@ -915,7 +922,10 @@ impl Machine {
         if format != STATE_FORMAT {
             return Err(xe_state::bad("made by another version"));
         }
-        self.load(&mut r)
+        self.load(&mut r)?;
+        // Whether others wrote there since is not in the file.
+        self.cpus.iter_mut().for_each(|c| c.reservation = None);
+        Ok(())
     }
 
     /// The physical address of an instruction fetch on thread `t`.
