@@ -51,6 +51,7 @@ target/release/xeos setup PATH... --to user    # find out what files are, and ke
 target/release/xeos nand                       # inspect and verify the dump
 target/release/xeos boot --lax --steps 7000000000 --frame out.png   # to the dashboard, no window
 target/release/xeos disk create user/hdd.img   # an empty hard drive
+target/release/xeos disk copy user/hdd.img FOLDER   # with a folder of yours on it
 target/release/xe-view --hdd user/hdd.img --disc FILE.iso   # straight into the console
 ```
 
