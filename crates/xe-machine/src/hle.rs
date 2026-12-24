@@ -16,6 +16,12 @@
 //! security sector. An image without one gets a sector made by the emulated
 //! drive ([`crate::game_disc`]), which says so in the same way. Sectors from
 //! discs go through the real check.
+//!
+//! The fourth is for images made for a console with a glitch chip (RGH). Their
+//! CB_B is not the one CB_A has the hash of. On the console the chip disturbs
+//! the CPU while CB_A compares the two, so that they pass for equal. There is no
+//! chip here, so the emulator changes the result of that comparison. Only
+//! versions of CB_A that such chips work on have it.
 
 use crate::Machine;
 use crate::{dvd_auth, game_disc};
@@ -36,21 +42,25 @@ pub struct Hook {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
-    /// An RSA signature (r3) check with a public key (r6). Return 1 (valid) to
+    /// An RSA signature (r3) check with a public key (r6). Return `valid` to
     /// the caller when the key should come from the boot ROM and is missing
     /// (its qword count is not 0x20), or when the note of a security sector
     /// made by this project stands in the signature's place; otherwise run
     /// the routine.
-    RsaVerify(&'static str),
+    RsaVerify { what: &'static str, valid: u64 },
     /// The kernel's check of a signature (r5) made by Microsoft, with the
     /// hard drive key when r3 is 2. If the note of a drive made by this
     /// project stands in the signature's place, return 1 (valid);
     /// otherwise run the routine.
     TrustOwnDisk,
+    /// Where CB_A looks at the result (r3) of comparing the hash of CB_B with
+    /// its own. If they differ, make it 0 (equal), as a glitch chip does.
+    Glitch,
 }
 
-/// Where CB_B maps and runs CD (EA; see `soc::phys::CD_LOAD`).
-pub const CD_EA: u64 = 0x0400_0000;
+/// Where CB_B puts CD in DRAM (`soc::phys::CD_LOAD` without the view).
+const CD_PHYS: u64 = 0x0400_0000;
+const CD_SIZE: usize = 0x1_0000;
 /// The hypervisor's image in DRAM.
 pub const HV_PHYS: u64 = 0;
 pub const HV_SIZE: usize = 0x4_0000;
@@ -58,16 +68,12 @@ pub const HV_SIZE: usize = 0x4_0000;
 /// `mflr r12`, the first instruction of the routines we look for.
 const MFLR_R12: u32 = 0x7D88_02A6;
 
-/// Find CD's RSA signature verify routine: the function that begins by
-/// loading the first word of the key structure passed in r6 and requiring
-/// it to be 0x20 (the qword count of a 2048-bit key). Returns its offset
-/// in the decrypted CD image.
-pub fn find_rsa_verify(code: &[u8]) -> Option<usize> {
-    find_rsa_verify_all(code).into_iter().next()
-}
-
-/// Every routine with the shape [`find_rsa_verify`] looks for.
-pub fn find_rsa_verify_all(code: &[u8]) -> Vec<usize> {
+/// Find RSA signature verify routines: functions that begin by loading the
+/// first word of the key structure passed in r6 and requiring it to be 0x20 (the
+/// qword count of a 2048-bit key). Returns their offsets in the code, and what they
+/// return for a valid signature: some give 1 for that and 0 for a bad one, others
+/// 0 and -1. What they return for a key of another size tells which.
+fn find_rsa_verify(code: &[u8]) -> Vec<(usize, u64)> {
     let mut found = Vec::new();
     let word = |o: usize| u32::from_be_bytes(code[o..o + 4].try_into().unwrap());
     let n = code.len() / 4;
@@ -78,45 +84,75 @@ pub fn find_rsa_verify_all(code: &[u8]) -> Vec<usize> {
             continue;
         }
         let ra = (w >> 21) & 31;
-        // cmplwi crN, rA, 0x20 within the next three instructions.
-        let cmp = (1..=3).filter(|k| i + k < n).any(|k| {
+        // cmplwi crN, rA, 0x20 soon after: how many moves stand in between depends on the version.
+        let cmp = (1..=5).filter(|k| i + k < n).find(|k| {
             let c = word((i + k) * 4);
             c >> 26 == 10 && (c >> 21) & 1 == 0 && (c >> 16) & 31 == ra && c & 0xFFFF == 0x20
         });
-        if !cmp {
-            continue;
-        }
+        let Some(cmp) = cmp else { continue };
+        let refused = i + cmp + 1;
+        // bne crN, to an li r3
+        let refusal = (refused < n && word(refused * 4) >> 21 == (16 << 5 | 4))
+            .then(|| refused + (word(refused * 4) as usize & 0x7FFC) / 4)
+            .filter(|&to| to < n && word(to * 4) >> 16 == 0x3860)
+            .map(|to| word(to * 4) as u16);
+        let valid = u64::from(refusal.is_none_or(|v| v == 0));
         // Walk back to the prologue.
         if let Some(j) = (i.saturating_sub(12)..i).rev().find(|&j| word(j * 4) == MFLR_R12)
-            && !found.contains(&(j * 4))
+            && !found.iter().any(|&(at, _)| at == j * 4)
         {
-            found.push(j * 4);
+            found.push((j * 4, valid));
         }
     }
     found
 }
 
-/// Stand in for CD's checks against the boot ROM's public key.
-pub fn trust_cd_signature_checks(m: &mut Machine, cd: &[u8]) -> Result<u64, String> {
-    let off = find_rsa_verify(cd).ok_or("could not find CD's signature check routine")?;
-    let pc = CD_EA + off as u64;
-    m.hooks.push(Hook { phys: pc, word: MFLR_R12, kind: HookKind::RsaVerify("CD: RSA signature check (boot ROM key)"), hits: 0 });
-    Ok(pc)
+/// Stand in for the checks against the boot ROM's public key in code that has
+/// just been put in DRAM.
+fn trust_rom_key_checks(m: &mut Machine, base: u64, size: usize, what: &'static str) {
+    let from = base as usize;
+    for (off, valid) in find_rsa_verify(&m.soc.ram[from..from + size]) {
+        let phys = base + off as u64;
+        if !m.hooks.iter().any(|h| h.phys == phys) {
+            m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::RsaVerify { what, valid }, hits: 0 });
+        }
+    }
+}
+
+/// Called on first arrival in CD.
+pub fn trust_cd_signature_checks(m: &mut Machine) {
+    trust_rom_key_checks(m, CD_PHYS, CD_SIZE, "CD: RSA signature check (boot ROM key)");
+}
+
+/// Where CB_A compares r3 with 0 and panics with POST code 0xF2 if it differs.
+fn find_glitch(cb_a: &[u8]) -> Option<usize> {
+    const CHECK: [u32; 3] = [
+        CMPWI_R3_0,
+        0x419A_0014, // beq cr6,+0x14
+        0x3880_00F2, // li r4,0xF2
+    ];
+    let words: Vec<u32> = cb_a.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w)).collect();
+    words.windows(CHECK.len()).position(|w| w == CHECK).map(|i| 4 * i)
+}
+
+/// `cmpwi cr6,r3,0`
+const CMPWI_R3_0: u32 = 0x2F03_0000;
+/// Where in SRAM CB_A moves itself to before it loads CB_B.
+const CB_A_MOVED: u64 = 0xC000;
+
+/// Stand in for a glitch chip, if this CB_A is one that such chips work on.
+pub fn glitch_cb_b_check(m: &mut Machine, cb_a: &[u8]) {
+    if let Some(off) = find_glitch(cb_a) {
+        let phys = crate::soc::phys::SRAM + CB_A_MOVED + off as u64;
+        m.hooks.push(Hook { phys, word: CMPWI_R3_0, kind: HookKind::Glitch, hits: 0 });
+    }
 }
 
 /// The hypervisor also checks signatures with the boot ROM key (CB_B
 /// hands the key over in its boot info block). Called on first arrival in
 /// the hypervisor, once CD has put it in DRAM.
 pub fn trust_hv_signature_checks(m: &mut Machine) {
-    let base = HV_PHYS as usize;
-    let image = m.soc.ram[base..base + HV_SIZE].to_vec();
-    for off in find_rsa_verify_all(&image) {
-        let phys = HV_PHYS + off as u64;
-        if m.hooks.iter().any(|h| h.phys == phys) {
-            continue;
-        }
-        m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::RsaVerify("hypervisor: RSA signature check (boot ROM key)"), hits: 0 });
-    }
+    trust_rom_key_checks(m, HV_PHYS, HV_SIZE, "hypervisor: RSA signature check (boot ROM key)");
 }
 
 /// Where the kernel's image starts in DRAM.
@@ -206,11 +242,11 @@ fn seal_questions(m: &mut Machine, t: usize) -> Option<()> {
     Some(())
 }
 
-/// Return 1 to the caller instead of running the hooked routine.
-fn skip(m: &mut Machine, t: usize, hook: usize) {
+/// Return `value` to the caller instead of running the hooked routine.
+fn skip(m: &mut Machine, t: usize, hook: usize, value: u64) {
     m.hooks[hook].hits += 1;
     let c = &mut m.cpus[t];
-    c.gpr[3] = 1;
+    c.gpr[3] = value;
     c.pc = c.lr;
     c.icount += 1;
     m.icount += 1;
@@ -226,19 +262,27 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
         return false;
     }
     match m.hooks[idx].kind {
+        HookKind::Glitch => {
+            if m.cpus[t].gpr[3] != 0 {
+                m.cpus[t].gpr[3] = 0;
+                m.hooks[idx].hits += 1;
+                m.hle_log.push((m.icount, "CB_A: CB_B is not the original; reported as original, as a glitch chip does".into()));
+            }
+            return false; // The comparison itself runs.
+        }
         HookKind::TrustOwnDisk => {
             let c = &m.cpus[t];
             if c.gpr[3] != 2 || !has_note(m, t, c.gpr[5], crate::disk::NOTE) {
                 return false;
             }
-            skip(m, t, idx);
+            skip(m, t, idx, 1);
             m.hle_log.push((m.icount, "kernel: hard drive made by xbox-eos, not signed; reported as signed".into()));
         }
-        HookKind::RsaVerify(what) => {
+        HookKind::RsaVerify { what, valid } => {
             let c = &m.cpus[t];
             if has_note(m, t, c.gpr[3], game_disc::NOTE) {
                 let sealed = seal_questions(m, t);
-                skip(m, t, idx);
+                skip(m, t, idx, valid);
                 m.hle_log.push((
                     m.icount,
                     match sealed {
@@ -252,7 +296,7 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
             if key_qwords == Some(0x20) {
                 return false; // A real key: let the routine check for real.
             }
-            skip(m, t, idx);
+            skip(m, t, idx, valid);
             if m.hooks[idx].hits <= 8 {
                 m.hle_log.push((m.icount, format!("{what}: no ROM key, reported as passed (trusting the user's own dump)")));
             }
@@ -276,8 +320,55 @@ mod tests {
             0x2B0A_0020, // cmplwi cr6,r10,0x20
         ];
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-        assert_eq!(find_rsa_verify(&code), Some(4));
-        assert_eq!(find_rsa_verify(&code[..20]), None);
+        assert_eq!(find_rsa_verify(&code), [(4, 1)]);
+        assert!(find_rsa_verify(&code[..20]).is_empty());
+    }
+
+    /// CB_A at the check, with a result of comparing the hashes in r3.
+    fn at_the_check(differ: u64) -> Machine {
+        use crate::soc::{Soc, phys};
+        let cb_a: Vec<u8> = [0x6000_0000u32, CMPWI_R3_0, 0x419A_0014, 0x3880_00F2].iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut m = Machine::new(Soc::new(vec![0; 0x1000], [0; 12]));
+        let at = CB_A_MOVED as usize;
+        m.soc.sram[at..at + cb_a.len()].copy_from_slice(&cb_a);
+        glitch_cb_b_check(&mut m, &cb_a);
+        m.cpus[0].sprs[xe_cpu::spr::HRMOR as usize] = phys::SOC_PREFIX;
+        m.cpus[0].context_sync();
+        m.cpus[0].pc = crate::CB_WINDOW + CB_A_MOVED + 4;
+        m.cpus[0].gpr[3] = differ;
+        m.run(2, &[]);
+        m
+    }
+
+    #[test]
+    fn a_changed_cb_b_starts_and_is_reported() {
+        let passed = crate::CB_WINDOW + CB_A_MOVED + 8 + 0x14;
+        let m = at_the_check(0xFF);
+        assert_eq!((m.cpus[0].pc, m.hle_log.len()), (passed, 1));
+        let m = at_the_check(0);
+        assert_eq!((m.cpus[0].pc, m.hle_log.len()), (passed, 0), "an original one needs no help");
+    }
+
+    #[test]
+    fn finds_verify_that_gives_0_for_valid() {
+        let mut words: [u32; 12] = [
+            MFLR_R12,
+            0x4800_2DCD, // bl (saves registers)
+            0xF821_FE71, // stdu r1,-0x190(r1)
+            0x8166_0000, // lwz r11,0(r6)
+            0x7C7F_1B78, // mr r31,r3
+            0x83C6_0004, // lwz r30,4(r6)
+            0x7C9B_2378, // mr r27,r4
+            0x7CBA_2B78, // mr r26,r5
+            0x2B0B_0020, // cmplwi cr6,r11,0x20
+            0x409A_0008, // bne cr6,+8
+            0x6000_0000, // nop
+            0x3860_FFFF, // li r3,-1
+        ];
+        let code = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        assert_eq!(find_rsa_verify(&code(&words)), [(0, 0)]);
+        words[11] = 0x3860_0000; // li r3,0
+        assert_eq!(find_rsa_verify(&code(&words)), [(0, 1)]);
     }
 
     #[test]

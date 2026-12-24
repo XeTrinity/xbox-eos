@@ -893,6 +893,9 @@ impl Machine {
         // system calls), so only the first arrival at each stage is kept.
         if !self.stages.iter().any(|s| s.1 == st) {
             self.stages.push((self.icount, st));
+            if st == Stage::Cd {
+                hle::trust_cd_signature_checks(self);
+            }
             if st == Stage::Hypervisor {
                 hle::trust_hv_signature_checks(self);
             }
