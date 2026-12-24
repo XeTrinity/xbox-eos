@@ -674,10 +674,23 @@ impl Gpu {
             _ => match (h >> 8 & 0x7F) as u8 {
                 op::DRAW_INDX | op::DRAW_INDX_2 if self.regs[reg::RB_MODECONTROL as usize] & 7 != 6 => Next::Draw,
                 op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => quiet(word(1) & 0xFFFF),
-                op::NOP | op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_PFD | op::SET_CONSTANT | op::LOAD_ALU_CONSTANT
-                | op::IM_LOAD | op::IM_LOAD_IMMEDIATE | op::INVALIDATE_STATE | op::WAIT_FOR_IDLE | op::CONTEXT_UPDATE
-                | op::EVENT_WRITE | op::SET_BIN_MASK | op::SET_BIN_SELECT | op::SET_BIN_MASK_LO | op::SET_BIN_MASK_HI
-                | op::SET_BIN_SELECT_LO | op::SET_BIN_SELECT_HI => Next::Quiet,
+                op::NOP
+                | op::INDIRECT_BUFFER
+                | op::INDIRECT_BUFFER_PFD
+                | op::SET_CONSTANT
+                | op::LOAD_ALU_CONSTANT
+                | op::IM_LOAD
+                | op::IM_LOAD_IMMEDIATE
+                | op::INVALIDATE_STATE
+                | op::WAIT_FOR_IDLE
+                | op::CONTEXT_UPDATE
+                | op::EVENT_WRITE
+                | op::SET_BIN_MASK
+                | op::SET_BIN_SELECT
+                | op::SET_BIN_MASK_LO
+                | op::SET_BIN_MASK_HI
+                | op::SET_BIN_SELECT_LO
+                | op::SET_BIN_SELECT_HI => Next::Quiet,
                 _ => Next::Loud,
             },
         }
@@ -810,8 +823,16 @@ impl Gpu {
             self.renderer.memory_changed(ram);
         }
         match opc {
-            op::ME_INIT | op::NOP | op::INVALIDATE_STATE | op::WAIT_FOR_IDLE | op::CONTEXT_UPDATE
-            | op::WAIT_UNTIL_READ | op::WAIT_IB_PFD_COMPLETE | op::SET_SHADER_BASES | op::VIZ_QUERY | op::SET_STATE => {}
+            op::ME_INIT
+            | op::NOP
+            | op::INVALIDATE_STATE
+            | op::WAIT_FOR_IDLE
+            | op::CONTEXT_UPDATE
+            | op::WAIT_UNTIL_READ
+            | op::WAIT_IB_PFD_COMPLETE
+            | op::SET_SHADER_BASES
+            | op::VIZ_QUERY
+            | op::SET_STATE => {}
             op::SET_BIN_MASK => self.bin_mask = (at(0) as u64) << 32 | at(1) as u64,
             op::SET_BIN_SELECT => self.bin_select = (at(0) as u64) << 32 | at(1) as u64,
             op::SET_BIN_MASK_LO => self.bin_mask = self.bin_mask >> 32 << 32 | at(0) as u64,

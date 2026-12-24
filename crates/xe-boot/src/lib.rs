@@ -123,9 +123,10 @@ pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
     }
     if dumps.len() > 1
         && let Some(cpu) = load_keys(&user.join("keys.toml")).ok().and_then(|k| k.cpu)
-        && let Some(ours) = dumps.iter().find(|p| setup::opens_backup(p, &cpu)) {
-            return Some(ours.clone());
-        }
+        && let Some(ours) = dumps.iter().find(|p| setup::opens_backup(p, &cpu))
+    {
+        return Some(ours.clone());
+    }
     dumps.into_iter().next().or(fallback)
 }
 
@@ -141,18 +142,13 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     let rows = fuses::parse(&std::fs::read_to_string(&cfg.fuses).map_err(|e| format!("{}: {e}", cfg.fuses.display()))?)?;
     let mut notes = Vec::new();
     if let Some(cpu) = keys.cpu
-        && fuses::cpu_key(&rows) != cpu {
-            notes.push("warning: the CPU key in the fuses does not match keys.toml".into());
-        }
+        && fuses::cpu_key(&rows) != cpu
+    {
+        notes.push("warning: the CPU key in the fuses does not match keys.toml".into());
+    }
     let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
     let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
-    let chain = n
-        .chain
-        .loaders
-        .iter()
-        .map(|l| format!("{} {}", l.header.name(), l.header.build))
-        .collect::<Vec<_>>()
-        .join(" / ");
+    let chain = n.chain.loaders.iter().map(|l| format!("{} {}", l.header.name(), l.header.build)).collect::<Vec<_>>().join(" / ");
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;
@@ -201,19 +197,12 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     if keys.rom_pubkey.is_none() {
         let cd = n.chain.loaders.iter().find(|l| l.header.name() == "CD").and_then(|l| l.decrypted.as_ref());
         match cd.map(|cd| xe_machine::hle::trust_cd_signature_checks(&mut m, cd)) {
-            Some(Ok(pc)) => notes.push(format!(
-                "HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted"
-            )),
+            Some(Ok(pc)) => notes.push(format!("HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted")),
             Some(Err(e)) => notes.push(format!("warning: {e}")),
             None => {}
         }
     }
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
-    notes.push(format!(
-        "1BL (HLE): {} {} placed in SRAM, entry {:#x}",
-        cb.header.name(),
-        cb.header.build,
-        m.cpus[0].pc
-    ));
+    notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
     Ok(Prepared { machine: m, notes, chain })
 }

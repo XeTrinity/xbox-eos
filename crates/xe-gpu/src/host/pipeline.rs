@@ -202,7 +202,10 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     }
     s += "var<private> po0: vec4f; var<private> po1: vec4f; var<private> po2: vec4f; var<private> po3: vec4f;\n";
     let each = |f: &dyn Fn(u32) -> String| (0..interps).map(f).collect::<String>();
-    let _ = writeln!(s, "struct Out {{ @builtin(position) @invariant pos: vec4f, @builtin(clip_distances) clip: array<f32, 8>,\n{varyings}{st}}}");
+    let _ = writeln!(
+        s,
+        "struct Out {{ @builtin(position) @invariant pos: vec4f, @builtin(clip_distances) clip: array<f32, 8>,\n{varyings}{st}}}"
+    );
     // WGSL has no empty structs.
     let _ = writeln!(s, "struct Held {{ none: f32,\n{}}}", each(&|n| format!("i{n}: vec4f,\n")));
     let _ = writeln!(s, "fn hold() -> Held {{ return Held(0.0, {}); }}", each(&|n| format!("vo{n}, ")));

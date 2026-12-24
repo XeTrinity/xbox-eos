@@ -108,19 +108,8 @@ impl Scene {
     fn draw_again(&mut self, prim: u32, count: u32) {
         // Position goes out as x, y, 0, 1 and texture coordinates as u, v, 0, 1.
         // The third float can take the place of the 0.
-        let position = if self.z {
-            [1 << 19 | 1 << 12, 57 << 16 | 0b101_010_001_000, 4]
-        } else {
-            vfetch2(1, 4, 0, 0b101_100_001_000)
-        };
-        let vs = [
-            cf(exec_end(1, 4, 0b0101), 0),
-            position,
-            vfetch2(2, 4, 2, 0b101_100_001_000),
-            mov(62, 1),
-            mov(0, 2),
-        ]
-        .concat();
+        let position = if self.z { [1 << 19 | 1 << 12, 57 << 16 | 0b101_010_001_000, 4] } else { vfetch2(1, 4, 0, 0b101_100_001_000) };
+        let vs = [cf(exec_end(1, 4, 0b0101), 0), position, vfetch2(2, 4, 2, 0b101_100_001_000), mov(62, 1), mov(0, 2)].concat();
         self.regs[0x2208] = if self.regs[0x2208] == 6 { 6 } else { 4 };
         let code = [vs, self.ps.clone()];
         self.r.draw(&self.regs, &code, prim, Indices::Auto(count), &mut self.ram);
@@ -188,10 +177,7 @@ fn a_textured_quad_comes_back_exactly() {
                 w[0] |= slot << 20;
                 w
             };
-            let code = [
-                [cf(exec_end(1, 4, 0b0101), 0), vs(1, 1, 0), vs(1, 2, 2), mov(62, 1), mov(0, 2)].concat(),
-                s.ps.clone(),
-            ];
+            let code = [[cf(exec_end(1, 4, 0b0101), 0), vs(1, 1, 0), vs(1, 2, 2), mov(62, 1), mov(0, 2)].concat(), s.ps.clone()];
             s.vertices(&quad(64.0, 32.0));
             s.regs[0x2208] = 4;
             s.r.draw(&s.regs, &code, 6, Indices::Auto(4), &mut s.ram);
@@ -460,18 +446,7 @@ fn loops_predicates_and_relative_constants() {
         // Predicate on r0.x being zero.
         pred = [27 << 26 | 1 << 20 | 3 << 8, 1 << 6, pred[2]];
         let on = |w: [u32; 3], p: u32| [w[0], w[1] | 1 << 28 | p << 27, w[2]];
-        let ps = [
-            cf(start, body),
-            cf(end, last),
-            [0; 3],
-            [0; 3],
-            sum,
-            pred,
-            on(mov(0, 1), 1),
-            on(mov(0, 0), 0),
-            mov(1, 1),
-        ]
-        .concat();
+        let ps = [cf(start, body), cf(end, last), [0; 3], [0; 3], sum, pred, on(mov(0, 1), 1), on(mov(0, 0), 0), mov(1, 1)].concat();
         let mut s = new(32, 32);
         s.ps = ps;
         s.regs[0x4908] = 4 | 2 << 16; // four times, aL = 0, 2, 4, 6
@@ -635,7 +610,8 @@ fn blending_agrees() {
     for n in 0..240 {
         // Target format, the texture format it resolves to, its fields.
         let (target, dest, fields): (u32, u32, &[u32]) =
-            [(0, 6, &[8; 4][..]), (2, 7, &[10, 10, 10, 2]), (1, 6, &[8; 4]), (6, 31, &[16; 2]), (3, 7, &[10, 10, 10, 2]), (14, 36, &[32])][n % 6];
+            [(0, 6, &[8; 4][..]), (2, 7, &[10, 10, 10, 2]), (1, 6, &[8; 4]), (6, 31, &[16; 2]), (3, 7, &[10, 10, 10, 2]), (14, 36, &[32])]
+                [n % 6];
         let mut control = 0;
         for part in [0, 16] {
             let pick = |noise: &mut Noise| loop {
@@ -755,7 +731,8 @@ fn texture_formats_agree() {
     let mut noise = Noise(3);
     let mut bad = Vec::new();
     let formats = [
-        0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 49, 58, 59, 60, 61,
+        0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 49, 58, 59, 60,
+        61,
     ];
     for n in 0..formats.len() as u32 * 8 {
         let format = formats[n as usize % formats.len()];
@@ -770,15 +747,18 @@ fn texture_formats_agree() {
         let seed = noise.next();
         let run = |s: &mut Scene| {
             let mut noise = Noise(seed);
-            let bytes: Vec<u8> = (0..0x8000).flat_map(|_| {
-                // Floats stay near 1, where the comparison means something.
-                let v = noise.next();
-                match format {
-                    36..=38 => (v & 0x807F_FFFF | 0x3F00_0000).swap_bytes(),
-                    30..=32 => v & 0x83FF_83FF | 0x3800_3800,
-                    _ => v,
-                }.to_le_bytes()
-            }).collect();
+            let bytes: Vec<u8> = (0..0x8000)
+                .flat_map(|_| {
+                    // Floats stay near 1, where the comparison means something.
+                    let v = noise.next();
+                    match format {
+                        36..=38 => (v & 0x807F_FFFF | 0x3F00_0000).swap_bytes(),
+                        30..=32 => v & 0x83FF_83FF | 0x3800_3800,
+                        _ => v,
+                    }
+                    .to_le_bytes()
+                })
+                .collect();
             let endian = match format {
                 36..=38 => 2,
                 30..=32 => 0,

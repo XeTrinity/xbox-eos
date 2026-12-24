@@ -24,16 +24,16 @@ pub mod fatx;
 pub mod fuses;
 pub mod game_disc;
 pub mod gpu;
-pub mod smc;
 pub mod hle;
 pub mod iic;
-pub mod pad;
 pub mod package;
+pub mod pad;
 mod parallel;
 pub mod pci;
 mod pool;
 pub mod sata;
 pub mod sfcx;
+pub mod smc;
 pub mod soc;
 pub mod tray;
 pub mod usb;
@@ -229,8 +229,7 @@ impl Stage {
     /// given MSR.
     pub fn of(ea: u64, pa: u64, msr_bits: u64) -> Stage {
         use soc::phys;
-        if (phys::SRAM..phys::SRAM + phys::SRAM_SIZE).contains(&pa)
-            || (phys::SRAM_ALIAS..phys::SRAM_ALIAS + phys::SRAM_SIZE).contains(&pa)
+        if (phys::SRAM..phys::SRAM + phys::SRAM_SIZE).contains(&pa) || (phys::SRAM_ALIAS..phys::SRAM_ALIAS + phys::SRAM_SIZE).contains(&pa)
         {
             // CB_A relocates itself to SRAM+0xC000; CB_B runs from the start.
             if pa & 0xFFFF >= 0xC000 { Stage::CbA } else { Stage::CbBSram }
@@ -478,10 +477,7 @@ impl Machine {
             let result = self.cpus[t].step(&mut self.soc);
             let w = self.cpus[t].insn;
             let ran = self.cpus[t].icount - before;
-            if self.trace_len > 0
-                && (ran != 0 || result.is_err())
-                && !self.trace_skip.iter().any(|&(lo, hi)| pc >= lo && pc < hi)
-            {
+            if self.trace_len > 0 && (ran != 0 || result.is_err()) && !self.trace_skip.iter().any(|&(lo, hi)| pc >= lo && pc < hi) {
                 if self.trace.len() == self.trace_len {
                     self.trace.pop_front();
                 }
@@ -866,7 +862,11 @@ impl Machine {
             .filter(|&d| d >= 0)
             .map(|d| d as u64 + 1)
             .min();
-        let mut waits: Vec<u64> = [clock, gpu, display, self.soc.usb.next_event(), self.soc.audio.next_event(), self.soc.sata_next_event(), dec].into_iter().flatten().collect();
+        let mut waits: Vec<u64> =
+            [clock, gpu, display, self.soc.usb.next_event(), self.soc.audio.next_event(), self.soc.sata_next_event(), dec]
+                .into_iter()
+                .flatten()
+                .collect();
         waits.sort();
         let mut gone = 0;
         for w in waits {
@@ -937,10 +937,7 @@ impl Machine {
     }
 
     pub fn trace_dump(&self) -> String {
-        self.trace
-            .iter()
-            .map(|&(t, pc, w)| format!("  t{t} {pc:016x}: {w:08x}  {}\n", xe_cpu::disasm::disasm(pc, w)))
-            .collect()
+        self.trace.iter().map(|&(t, pc, w)| format!("  t{t} {pc:016x}: {w:08x}  {}\n", xe_cpu::disasm::disasm(pc, w))).collect()
     }
 }
 
@@ -955,13 +952,7 @@ impl Machine {
 /// plus its size). CB checks it is 16-byte aligned and inside the flash.
 /// The ROM also replaces the salt at header+0x10 with the derived RC4 key:
 /// CB reads its own key from there to derive the next loader's key.
-pub fn hle_1bl(
-    m: &mut Machine,
-    cb_decrypted: &[u8],
-    cb_key: &[u8; 16],
-    entry: u32,
-    next_offset: u64,
-) -> Result<(), String> {
+pub fn hle_1bl(m: &mut Machine, cb_decrypted: &[u8], cb_key: &[u8; 16], entry: u32, next_offset: u64) -> Result<(), String> {
     if cb_decrypted.len() > soc::phys::SRAM_SIZE as usize {
         return Err(format!("CB is {:#x} bytes, larger than SRAM", cb_decrypted.len()));
     }

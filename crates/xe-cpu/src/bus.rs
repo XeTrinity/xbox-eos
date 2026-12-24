@@ -13,13 +13,7 @@ pub struct BusFault {
 
 impl std::fmt::Display for BusFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} of {} bytes at physical {:#018x}",
-            if self.write { "write" } else { "read" },
-            self.size,
-            self.addr
-        )
+        write!(f, "{} of {} bytes at physical {:#018x}", if self.write { "write" } else { "read" }, self.size, self.addr)
     }
 }
 

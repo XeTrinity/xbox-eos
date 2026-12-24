@@ -39,7 +39,6 @@ use wgpu::*;
 pub use device::{BACKENDS, Card, Timings, descriptor, rank, suits};
 pub use pages::{Claims, Held, Pages, Slots};
 
-use back::{Back, Batch, Count, Slot, What, Work};
 use crate::draw::{self, Indices, Offset, Resolve, Window, bits, reg, sbits};
 use crate::edram::Edram;
 use crate::fetch::Texture;
@@ -47,6 +46,7 @@ use crate::format::{Endian, target as rt};
 use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
+use back::{Back, Batch, Count, Slot, What, Work};
 use history::{History, Line};
 use pipeline::{Builders, Pixels, Queue, Shape};
 

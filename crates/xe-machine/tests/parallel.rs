@@ -46,20 +46,9 @@ fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) ->
     m
 }
 
-
 #[test]
 fn no_reserved_store_gets_lost() {
-    let prog = [
-        li(6, EACH),
-        mtctr(6),
-        lwarx(7, 0, 4),
-        addi(7, 7, 1),
-        stwcx_(7, 0, 4),
-        bne(0, -12),
-        bdnz(-16),
-        li(31, 1),
-        b(0),
-    ];
+    let prog = [li(6, EACH), mtctr(6), lwarx(7, 0, 4), addi(7, 7, 1), stwcx_(7, 0, 4), bne(0, -12), bdnz(-16), li(31, 1), b(0)];
     let m = run(THREADS, &prog);
     assert_eq!(m.soc.peek_u32(COUNT), Some(THREADS as u32 * EACH as u32));
 }
@@ -252,19 +241,8 @@ fn a_flush_reaches_the_other_thread_before_what_follows_it() {
     // One that waits without a pause does not look up until its part of the
     // round is over.
     for pause in [PAUSE, nop()] {
-        let meet = |at: i16| {
-            [
-                addi(9, 16, at),
-                stwx(12, 9, 3),
-                sync(),
-                addi(9, 17, at),
-                pause,
-                lwzx(7, 9, 3),
-                cmpw(0, 7, 12),
-                blt(0, -12),
-                LWSYNC,
-            ]
-        };
+        let meet =
+            |at: i16| [addi(9, 16, at), stwx(12, 9, 3), sync(), addi(9, 17, at), pause, lwzx(7, 9, 3), cmpw(0, 7, 12), blt(0, -12), LWSYNC];
         let turns = 3000;
         let mut prog = vec![
             li(6, turns),

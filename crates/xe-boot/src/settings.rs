@@ -205,7 +205,9 @@ mod tests {
         std::thread::scope(|s| {
             for t in 0..4 {
                 let home = &home;
-                s.spawn(move || (0..10).for_each(|n| drop(Settings::change(home, |s| s.add_folders(vec![format!("{t}-{n}").into()])).unwrap())));
+                s.spawn(move || {
+                    (0..10).for_each(|n| drop(Settings::change(home, |s| s.add_folders(vec![format!("{t}-{n}").into()])).unwrap()))
+                });
             }
         });
         assert_eq!(Settings::load(&home).0.folders.len(), 40);

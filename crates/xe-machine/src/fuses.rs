@@ -6,9 +6,7 @@ pub fn parse(text: &str) -> Result<[u64; 12], String> {
     for line in text.lines() {
         let line = line.trim();
         let Some(rest) = line.strip_prefix("fuseset") else { continue };
-        let (idx, val) = rest
-            .split_once(':')
-            .ok_or_else(|| format!("bad fuse line `{line}`"))?;
+        let (idx, val) = rest.split_once(':').ok_or_else(|| format!("bad fuse line `{line}`"))?;
         let idx: usize = idx.trim().parse().map_err(|e| format!("bad fuse index in `{line}`: {e}"))?;
         if idx >= 12 {
             return Err(format!("fuse index {idx} out of range"));

@@ -141,7 +141,9 @@ fn setup(o: &Opts, paths: &[&str]) -> Result<(), String> {
     }
     let v = c.verdict();
     println!();
-    for (name, state) in [("NAND backup", &v.nand), ("Fuses", &v.fuses), ("1BL key", &v.onebl), ("Security value (for games)", &v.security_value)] {
+    for (name, state) in
+        [("NAND backup", &v.nand), ("Fuses", &v.fuses), ("1BL key", &v.onebl), ("Security value (for games)", &v.security_value)]
+    {
         match state {
             State::Good(what) => println!("{name}: ok. {what}"),
             State::Missing => println!("{name}: missing"),
@@ -190,11 +192,7 @@ fn nand_info(o: &Opts) -> Result<(), String> {
                     r.good,
                     r.erased,
                     r.bad_pages.len(),
-                    if r.bad_pages.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (first: page {:#x})", r.bad_pages[0])
-                    }
+                    if r.bad_pages.is_empty() { String::new() } else { format!(" (first: page {:#x})", r.bad_pages[0]) }
                 );
             }
             let bad = img.bad_blocks();
@@ -342,7 +340,9 @@ fn disk_install(file: &str, game: &str) -> Result<(), String> {
     if !package.licensed() {
         println!("note: the package holds no license for any console or profile, so the console will not play it");
     }
-    package.install(&mut disk, |done, all| eprint!("\r{done} of {all} pieces{}", if done == all { "\n" } else { "" })).map_err(|e| format!("{game}: {e}"))?;
+    package
+        .install(&mut disk, |done, all| eprint!("\r{done} of {all} pieces{}", if done == all { "\n" } else { "" }))
+        .map_err(|e| format!("{game}: {e}"))?;
     println!("installed on {file}");
     Ok(())
 }
@@ -353,11 +353,14 @@ fn parse_time(s: &str) -> Result<u64, String> {
         let (date, time) = s.split_once('T').unwrap_or((s, "0:0"));
         let numbers = |s: &str, sep| s.split(sep).map(|n| n.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
         let (date, time) = (numbers(date, '-')?, numbers(time, ':')?);
-        let ([y, m, d], [h, min, sec]) = (date[..].try_into().ok()?, match time[..] {
-            [h, min] => [h, min, 0],
-            [h, min, sec] => [h, min, sec],
-            _ => return None,
-        });
+        let ([y, m, d], [h, min, sec]) = (
+            date[..].try_into().ok()?,
+            match time[..] {
+                [h, min] => [h, min, 0],
+                [h, min, sec] => [h, min, sec],
+                _ => return None,
+            },
+        );
         let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
         let months = [31, 28 + leap(y) as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
         let days = *months.get(m.checked_sub(1)? as usize)?;
@@ -573,10 +576,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         }
     }
     if m.soc.sfcx.commands > 0 {
-        println!(
-            "\n-- flash controller: {} commands, {} bytes by DMA",
-            m.soc.sfcx.commands, m.soc.sfcx.dma_bytes
-        );
+        println!("\n-- flash controller: {} commands, {} bytes by DMA", m.soc.sfcx.commands, m.soc.sfcx.dma_bytes);
         for (c, a) in m.soc.sfcx.log.iter().take(8) {
             println!("  cmd {c:#04x} at {a:#x}");
         }
@@ -601,7 +601,11 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  {t}");
         }
         for (cdb, sense) in &dvd.unit.log {
-            println!("  {} {}", cdb.map(|b| format!("{b:02x}")).join(" "), if *sense == 0 { String::new() } else { format!("sense {sense}") });
+            println!(
+                "  {} {}",
+                cdb.map(|b| format!("{b:02x}")).join(" "),
+                if *sense == 0 { String::new() } else { format!("sense {sense}") }
+            );
         }
     }
     let g = &m.soc.gpu;
@@ -631,10 +635,7 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  @{at:>10}  {what}");
         }
     }
-    println!(
-        "\n-- clock interrupts: {}  (IIC raises: {}, idle ticks skipped: {})",
-        m.clock_ticks, m.soc.iic.raised_count, m.skipped_ticks
-    );
+    println!("\n-- clock interrupts: {}  (IIC raises: {}, idle ticks skipped: {})", m.clock_ticks, m.soc.iic.raised_count, m.skipped_ticks);
     if !m.thread_log.is_empty() {
         println!("\n-- threads");
         for (at, what) in &m.thread_log {
@@ -655,10 +656,7 @@ fn boot(o: &Opts) -> Result<(), String> {
     let c = m.cpu();
     println!("\n-- registers (thread {})\n{}", m.cur, c.reg_summary());
     println!("srr0={:016x} srr1={:016x} hrmor={:016x}", c.sprs[26], c.sprs[27], c.sprs[313]);
-    println!(
-        "sdr1={:016x} lpcr={:016x} hid6={:016x} rmor={:016x}",
-        c.sprs[25], c.sprs[318], c.sprs[1017], c.sprs[312]
-    );
+    println!("sdr1={:016x} lpcr={:016x} hid6={:016x} rmor={:016x}", c.sprs[25], c.sprs[318], c.sprs[1017], c.sprs[312]);
     if o.get("show-mmu").is_some() {
         for s in &c.slb {
             println!("  slb[{:2}] esid {:#x} -> vsid {:#x} flags {:#05x}", s.index, s.esid, s.vsid, s.flags);

@@ -207,8 +207,8 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
         }
         16 => {
             let xo = g.pick(&[
-                21, 23, 87, 279, 341, 343, 149, 151, 215, 407, 532, 534, 790, 660, 662, 918, 535, 599, 663, 727, 983, 20, 150, 84, 214, 1014, 86,
-                246, 278, 598, 533,
+                21, 23, 87, 279, 341, 343, 149, 151, 215, 407, 532, 534, 790, 660, 662, 918, 535, 599, 663, 727, 983, 20, 150, 84, 214,
+                1014, 86, 246, 278, 598, 533,
             ]);
             form(31, reg(g), base(g), 4, xo << 1 | matches!(xo, 150 | 214) as u32)
         }
@@ -253,8 +253,8 @@ fn vector(g: &mut Rng, base: u32) -> u32 {
             let xo = g.pick(&[
                 0, 64, 128, 1024, 1088, 1152, 384, 512, 768, 2, 66, 130, 258, 322, 386, 514, 578, 642, 770, 834, 898, 132, 388, 644, 900,
                 452, 708, 1036, 1100, 1028, 1092, 1156, 1220, 1284, 12, 76, 140, 268, 332, 396, 524, 588, 652, 780, 844, 908, 14, 78, 10,
-                74, 1034, 1098, 266, 330, 522, 586, 650, 714, 778, 842, 906, 970, 1540, 576, 640, 832, 896, 1536, 1600, 1664, 1792, 1856, 1920, 1026, 1090,
-                142, 206, 270, 334, 398, 462, 526, 590, 654, 718,
+                74, 1034, 1098, 266, 330, 522, 586, 650, 714, 778, 842, 906, 970, 1540, 576, 640, 832, 896, 1536, 1600, 1664, 1792, 1856,
+                1920, 1026, 1090, 142, 206, 270, 334, 398, 462, 526, 590, 654, 718,
             ]);
             4 << 26 | any & 0x03FF_F800 | xo
         }
@@ -391,7 +391,9 @@ fn check(seed: u64, jit: &mut Jit) {
         jit.clear();
         let x = a.run(&mut ram_a, steps).map(|_| ());
         let y = run_compiled(jit, &mut b, &mut ram_b, steps, &mut Rng(seed | 1));
-        let same = format!("{x:?}") == format!("{y:?}") && a.icount == b.icount && state(&mut a) == state(&mut b) 
+        let same = format!("{x:?}") == format!("{y:?}")
+            && a.icount == b.icount
+            && state(&mut a) == state(&mut b)
             && ram_a.flat.mem == ram_b.flat.mem
             && ram_a.heard == ram_b.heard
             && a.reservation == b.reservation;
@@ -425,7 +427,20 @@ fn check(seed: u64, jit: &mut Jit) {
         "seed {seed}, step {first}: {:x}: {}\ninterpreter / compiled:\n{diff}pc {:x} / {:x}, cr {:x} / {:x}, xer {:x} / {:x}, fpscr {:x} / {:x}, lr {:x} / {:x}, ctr {:x} / {:x}, icount {} / {}\n{x:?} / {y:?}\nbefore:\n{}",
         before.pc,
         xe_cpu::disasm::disasm(before.pc, w),
-        a.pc, b.pc, a.cr, b.cr, a.xer.to_u64(), b.xer.to_u64(), a.fpscr, b.fpscr, a.lr, b.lr, a.ctr, b.ctr, a.icount, b.icount,
+        a.pc,
+        b.pc,
+        a.cr,
+        b.cr,
+        a.xer.to_u64(),
+        b.xer.to_u64(),
+        a.fpscr,
+        b.fpscr,
+        a.lr,
+        b.lr,
+        a.ctr,
+        b.ctr,
+        a.icount,
+        b.icount,
         before.reg_summary(),
     );
 }

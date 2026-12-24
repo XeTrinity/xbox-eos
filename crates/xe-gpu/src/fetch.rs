@@ -186,14 +186,12 @@ impl State {
                 out
             }
             TexOp::Lod => [tex.lod(t, &coord, None); 4],
-            TexOp::Gradients => {
-                [(0, 1), (0, 2), (1, 1), (1, 2)].map(|(c, to)| {
-                    std::array::from_fn(|i| {
-                        let first = i & !(QUAD - 1);
-                        coord[c][first + to] - coord[c][first]
-                    })
+            TexOp::Gradients => [(0, 1), (0, 2), (1, 1), (1, 2)].map(|(c, to)| {
+                std::array::from_fn(|i| {
+                    let first = i & !(QUAD - 1);
+                    coord[c][first + to] - coord[c][first]
                 })
-            }
+            }),
             TexOp::Weights => {
                 let size = tex.size.map(|n| n as f32);
                 let frac = |c: usize| {

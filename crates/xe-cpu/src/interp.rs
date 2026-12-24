@@ -1,15 +1,14 @@
 //! The interpreter: fetch, decode and execute one instruction at a time.
 
+use crate::Halt;
 use crate::bus::Bus;
 use crate::insn::{Insn, mask64};
 use crate::state::{Event, Thread, Xer, irq, msr, spr};
-use crate::Halt;
 
 pub mod d3d;
 mod fpu;
 mod round;
 mod vmx;
-
 
 /// Interrupt vector offsets.
 #[allow(dead_code)]
@@ -43,9 +42,16 @@ mod srr1 {
 /// Everything that can interrupt normal sequential execution.
 pub(crate) enum Exc {
     Halt(Halt),
-    Interrupt { vector: u64, srr1: u64, hv: bool },
+    Interrupt {
+        vector: u64,
+        srr1: u64,
+        hv: bool,
+    },
     /// Data storage interrupt: DAR and DSISR to report.
-    Dsi { dar: u64, dsisr: u64 },
+    Dsi {
+        dar: u64,
+        dsisr: u64,
+    },
 }
 
 impl From<Halt> for Exc {
@@ -154,16 +160,13 @@ impl Thread {
     /// The hypervisor decrementer is enabled by LPCR[HDICE] and fires
     /// whenever not in HV, or in HV with EE.
     fn hdec_due(&self) -> bool {
-        self.irq & irq::HDECREMENTER != 0
-            && self.sprs[spr::LPCR as usize] & 1 != 0
-            && (self.msr & msr::HV == 0 || self.msr & msr::EE != 0)
+        self.irq & irq::HDECREMENTER != 0 && self.sprs[spr::LPCR as usize] & 1 != 0 && (self.msr & msr::HV == 0 || self.msr & msr::EE != 0)
     }
 
     /// Whether an interrupt will be taken before the next instruction.
     #[inline]
     pub fn interrupt_due(&self) -> bool {
-        self.irq != 0
-            && (self.hdec_due() || self.msr & msr::EE != 0 && self.irq & (irq::EXTERNAL | irq::DECREMENTER) != 0)
+        self.irq != 0 && (self.hdec_due() || self.msr & msr::EE != 0 && self.irq & (irq::EXTERNAL | irq::DECREMENTER) != 0)
     }
 
     pub fn take_pending_interrupt(&mut self) -> bool {
@@ -241,11 +244,7 @@ impl Thread {
         let page = ea & !0xFFF;
         let tag = page | self.fast_mode();
         let add = (host as u64).wrapping_sub(page);
-        self.fast[slot] = crate::Fast {
-            read: tag,
-            write: if writable { tag } else { 0 },
-            add,
-        };
+        self.fast[slot] = crate::Fast { read: tag, write: if writable { tag } else { 0 }, add };
     }
 
     /// The physical address of a data access that is all in one page of
@@ -480,19 +479,11 @@ impl Thread {
     }
 
     fn priv_check(&self) -> R<()> {
-        if self.msr & msr::PR != 0 {
-            Err(program(srr1::PRIVILEGED))
-        } else {
-            Ok(())
-        }
+        if self.msr & msr::PR != 0 { Err(program(srr1::PRIVILEGED)) } else { Ok(()) }
     }
 
     fn fp_check(&self) -> R<()> {
-        if self.msr & msr::FP == 0 {
-            Err(Exc::Interrupt { vector: vector::FP_UNAVAILABLE, srr1: 0, hv: false })
-        } else {
-            Ok(())
-        }
+        if self.msr & msr::FP == 0 { Err(Exc::Interrupt { vector: vector::FP_UNAVAILABLE, srr1: 0, hv: false }) } else { Ok(()) }
     }
 
     fn trap_cond(to: u32, a: i64, b: i64) -> bool {
@@ -897,7 +888,11 @@ impl Thread {
         let target = match target {
             Some(t) => t & !3,
             None => {
-                if i.aa() { i.bd() as u64 } else { pc.wrapping_add(i.bd() as u64) }
+                if i.aa() {
+                    i.bd() as u64
+                } else {
+                    pc.wrapping_add(i.bd() as u64)
+                }
             }
         };
         if i.lk() {
@@ -951,15 +946,15 @@ impl Thread {
                 self.context_sync();
                 return Ok(self.ea(self.sprs[spr::HSRR0 as usize] & !3));
             }
-            150 => self.context_sync(), // isync
-            257 => cr_op(self, |a, b| a & b),      // crand
-            449 => cr_op(self, |a, b| a | b),      // cror
-            193 => cr_op(self, |a, b| a ^ b),      // crxor
-            225 => cr_op(self, |a, b| !(a & b)),   // crnand
-            33 => cr_op(self, |a, b| !(a | b)),    // crnor
-            289 => cr_op(self, |a, b| a == b),     // creqv
-            129 => cr_op(self, |a, b| a & !b),     // crandc
-            417 => cr_op(self, |a, b| a | !b),     // crorc
+            150 => self.context_sync(),          // isync
+            257 => cr_op(self, |a, b| a & b),    // crand
+            449 => cr_op(self, |a, b| a | b),    // cror
+            193 => cr_op(self, |a, b| a ^ b),    // crxor
+            225 => cr_op(self, |a, b| !(a & b)), // crnand
+            33 => cr_op(self, |a, b| !(a | b)),  // crnor
+            289 => cr_op(self, |a, b| a == b),   // creqv
+            129 => cr_op(self, |a, b| a & !b),   // crandc
+            417 => cr_op(self, |a, b| a | !b),   // crorc
             _ => return Err(program(srr1::ILLEGAL)),
         }
         Ok(next)
@@ -970,8 +965,8 @@ impl Thread {
         let s = self.gpr[rs];
         let mb = i.mb6();
         let r = match (i.0 >> 2) & 7 {
-            0 => s.rotate_left(i.sh6()) & mask64(mb, 63),          // rldicl
-            1 => s.rotate_left(i.sh6()) & mask64(0, mb),           // rldicr (mb field holds me)
+            0 => s.rotate_left(i.sh6()) & mask64(mb, 63),           // rldicl
+            1 => s.rotate_left(i.sh6()) & mask64(0, mb),            // rldicr (mb field holds me)
             2 => s.rotate_left(i.sh6()) & mask64(mb, 63 - i.sh6()), // rldic
             3 => {
                 // rldimi
@@ -1005,9 +1000,7 @@ impl Thread {
         let ea_x = self.ra0(i).wrapping_add(self.gpr[rb]);
         let ea_ux = self.gpr[ra].wrapping_add(self.gpr[rb]);
         // Loads/stores with update require RA != 0 (and RA != RT for loads).
-        let check_update = |load: bool| -> R<()> {
-            if ra == 0 || (load && ra == rt) { Err(program(srr1::ILLEGAL)) } else { Ok(()) }
-        };
+        let check_update = |load: bool| -> R<()> { if ra == 0 || (load && ra == rt) { Err(program(srr1::ILLEGAL)) } else { Ok(()) } };
         match x {
             0 => {
                 // cmp
@@ -1020,11 +1013,8 @@ impl Thread {
             }
             32 => {
                 // cmpl
-                let (a, b) = if i.cmp_l() {
-                    (self.gpr[ra], self.gpr[rb])
-                } else {
-                    (self.gpr[ra] as u32 as u64, self.gpr[rb] as u32 as u64)
-                };
+                let (a, b) =
+                    if i.cmp_l() { (self.gpr[ra], self.gpr[rb]) } else { (self.gpr[ra] as u32 as u64, self.gpr[rb] as u32 as u64) };
                 self.set_cr_cmp_unsigned(i.crfd(), a, b);
             }
             4 => {
@@ -1040,17 +1030,16 @@ impl Thread {
                 }
             }
             // ---- logical / shift / count
-            28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 24 | 27 | 536 | 539 | 792 | 794 | 824 | 826 | 827
-            | 26 | 58 | 922 | 954 | 986 => {
+            28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 24 | 27 | 536 | 539 | 792 | 794 | 824 | 826 | 827 | 26 | 58 | 922 | 954 | 986 => {
                 let s = self.gpr[rt];
                 let b = self.gpr[rb];
                 let r = match x {
-                    28 => s & b,             // and
-                    60 => s & !b,            // andc
-                    124 => !(s | b),         // nor
-                    284 => !(s ^ b),         // eqv
-                    316 => s ^ b,            // xor
-                    412 => s | !b,           // orc
+                    28 => s & b,     // and
+                    60 => s & !b,    // andc
+                    124 => !(s | b), // nor
+                    284 => !(s ^ b), // eqv
+                    316 => s ^ b,    // xor
+                    412 => s | !b,   // orc
                     444 => {
                         // or (mr). `or 1,1,1` and `or 31,31,31` lower the
                         // thread's priority: a spin-wait hint.
@@ -1059,7 +1048,7 @@ impl Thread {
                         }
                         s | b
                     }
-                    476 => !(s & b),         // nand
+                    476 => !(s & b), // nand
                     24 => {
                         // slw
                         let n = b & 0x3F;
@@ -1084,11 +1073,8 @@ impl Thread {
                         // sraw
                         let n = (b & 0x3F) as u32;
                         let v = s as u32 as i32;
-                        let (r, lost) = if n > 31 {
-                            ((v >> 31) as i64, v != 0)
-                        } else {
-                            ((v >> n) as i64, n > 0 && (v as u32) << (32 - n) != 0)
-                        };
+                        let (r, lost) =
+                            if n > 31 { ((v >> 31) as i64, v != 0) } else { ((v >> n) as i64, n > 0 && (v as u32) << (32 - n) != 0) };
                         self.xer.ca = v < 0 && lost;
                         r as u64
                     }
@@ -1104,11 +1090,7 @@ impl Thread {
                         // srad
                         let n = (b & 0x7F) as u32;
                         let v = s as i64;
-                        let (r, lost) = if n > 63 {
-                            (v >> 63, v != 0)
-                        } else {
-                            (v >> n, n > 0 && (v as u64) << (64 - n) != 0)
-                        };
+                        let (r, lost) = if n > 63 { (v >> 63, v != 0) } else { (v >> n, n > 0 && (v as u64) << (64 - n) != 0) };
                         self.xer.ca = v < 0 && lost;
                         r as u64
                     }
@@ -1210,12 +1192,12 @@ impl Thread {
             // ---- indexed loads
             21 | 23 | 87 | 279 | 341 | 343 => {
                 let (size, sign) = match x {
-                    21 => (8, false), // ldx
-                    23 => (4, false), // lwzx
-                    87 => (1, false), // lbzx
+                    21 => (8, false),  // ldx
+                    23 => (4, false),  // lwzx
+                    87 => (1, false),  // lbzx
                     279 => (2, false), // lhzx
-                    341 => (4, true), // lwax
-                    343 => (2, true), // lhax
+                    341 => (4, true),  // lwax
+                    343 => (2, true),  // lhax
                     _ => unreachable!(),
                 };
                 self.gpr[rt] = self.load(bus, ea_x, size, sign)?;
@@ -1223,12 +1205,12 @@ impl Thread {
             53 | 55 | 119 | 311 | 373 | 375 => {
                 check_update(true)?;
                 let (size, sign) = match x {
-                    53 => (8, false), // ldux
-                    55 => (4, false), // lwzux
+                    53 => (8, false),  // ldux
+                    55 => (4, false),  // lwzux
                     119 => (1, false), // lbzux
                     311 => (2, false), // lhzux
-                    373 => (4, true), // lwaux
-                    375 => (2, true), // lhaux
+                    373 => (4, true),  // lwaux
+                    375 => (2, true),  // lhaux
                     _ => unreachable!(),
                 };
                 self.gpr[rt] = self.load(bus, ea_ux, size, sign)?;
@@ -1267,11 +1249,8 @@ impl Thread {
             // ---- strings: bytes packed into successive registers, r31
             // wrapping to r0
             597 | 533 | 725 | 661 => {
-                let (ea, n) = if matches!(x, 597 | 725) {
-                    (self.ra0(i), if rb == 0 { 32 } else { rb })
-                } else {
-                    (ea_x, self.xer.bc as usize)
-                };
+                let (ea, n) =
+                    if matches!(x, 597 | 725) { (self.ra0(i), if rb == 0 { 32 } else { rb }) } else { (ea_x, self.xer.bc as usize) };
                 let mut b = [0u8; 128];
                 if matches!(x, 597 | 533) {
                     self.read_n(bus, ea, &mut b[..n])?;
@@ -1329,7 +1308,7 @@ impl Thread {
                     bus.code_changed(pa & !127);
                 }
             }
-            470 => self.priv_check()?,                  // dcbi
+            470 => self.priv_check()?, // dcbi
             1014 => {
                 // dcbz and dcbz128 (RT = 1) both clear the 128-byte line:
                 // Xenon has no 32-byte mode, and titles' plain dcbz loops
@@ -1477,9 +1456,9 @@ impl Thread {
                 p as u64
             }
             75 => (((a as i32 as i64) * (b as i32 as i64)) >> 32) as u64, // mulhw
-            11 => ((a as u32 as u64) * (b as u32 as u64)) >> 32,           // mulhwu
+            11 => ((a as u32 as u64) * (b as u32 as u64)) >> 32,          // mulhwu
             73 => (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64, // mulhd
-            9 => (((a as u128) * (b as u128)) >> 64) as u64,               // mulhdu
+            9 => (((a as u128) * (b as u128)) >> 64) as u64,              // mulhdu
             491 => {
                 // divw (high word undefined; sign-extended here)
                 let (n, d) = (a as i32, b as i32);

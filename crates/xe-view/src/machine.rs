@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Stroke, Ui, vec2};
 use xe_machine::Stage;
 
-use crate::theme::{BAD as RED, MUTED as DIM, INK as TEXT, LINE, GROUND as BG, PANEL as CARD, WARN as AMBER};
+use crate::theme::{BAD as RED, GROUND as BG, INK as TEXT, LINE, MUTED as DIM, PANEL as CARD, WARN as AMBER};
 use crate::worker::{Cmd, RunState, Snapshot};
 
 const TEAL: Color32 = Color32::from_rgb(0x57, 0xc7, 0xb3);

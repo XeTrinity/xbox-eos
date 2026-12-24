@@ -73,30 +73,32 @@ impl Shader {
             }
         }
         let k = if self.kind == Kind::Vertex { 'v' } else { 'p' };
-        let mut w = Writer {
-            sh: self,
-            k,
-            out: Code::default(),
-            indexed_temps: temps,
-            indexed_consts: consts,
-            used: 0,
-            al: "0".into(),
-            volumes,
-        };
+        let mut w =
+            Writer { sh: self, k, out: Code::default(), indexed_temps: temps, indexed_consts: consts, used: 0, al: "0".into(), volumes };
         if consts {
             w.out.constants = (0..512).collect();
         }
         let body = w.body();
         let mut text = format!("fn guest_{k}() {{\n");
         for n in 0..64 {
-            let init = if k == 'p' && n < 16 { format!("pi{n}") } else if k == 'v' && n == 0 { "vec4f(v_index, 0, 0, 0)".into() } else { "vec4f()".into() };
+            let init = if k == 'p' && n < 16 {
+                format!("pi{n}")
+            } else if k == 'v' && n == 0 {
+                "vec4f(v_index, 0, 0, 0)".into()
+            } else {
+                "vec4f()".into()
+            };
             if !temps && w.used >> n & 1 != 0 {
                 let _ = writeln!(text, "var r{n} = {init};");
             }
         }
         if temps {
             text += "var r: array<vec4f, 64>;\n";
-            text += &if k == 'v' { "r[0] = vec4f(v_index, 0, 0, 0);\n".into() } else { (0..16).map(|n| format!("r[{n}] = pi{n};\n")).collect::<String>() };
+            text += &if k == 'v' {
+                "r[0] = vec4f(v_index, 0, 0, 0);\n".into()
+            } else {
+                (0..16).map(|n| format!("r[{n}] = pi{n};\n")).collect::<String>()
+            };
         }
         text += "var ps = 0.0; var a0 = 0; var p0 = false; var lod = 0.0; var gx = vec3f(); var gy = vec3f();\n";
         text += &body;
@@ -363,9 +365,7 @@ impl Writer<'_> {
 
     fn vector(&mut self, op: u8) -> String {
         let push = |test: &str| {
-            format!(
-                "var v = vec4f(a.x + 1.0); if a.x == 0.0 && b.x {test} 0.0 {{ v = vec4f(); }} p0 = a.w == 0.0 && b.w {test} 0.0; "
-            )
+            format!("var v = vec4f(a.x + 1.0); if a.x == 0.0 && b.x {test} 0.0 {{ v = vec4f(); }} p0 = a.w == 0.0 && b.w {test} 0.0; ")
         };
         let e = match op {
             0 => "a + b",
@@ -541,7 +541,13 @@ impl Writer<'_> {
         let [x, y, z] = t.offset.map(float);
         let offset = format!("vec3f({x}, {y}, {z})");
         let across = if t.unnormalized { "sign(i.across)" } else { "i.across" };
-        let slope = if t.register_gradients { format!("level(gx * {across}, gy * {across})") } else if k == 'v' { "0.0".into() } else { format!("slope(c * {across})") };
+        let slope = if t.register_gradients {
+            format!("level(gx * {across}, gy * {across})")
+        } else if k == 'v' {
+            "0.0".into()
+        } else {
+            format!("slope(c * {across})")
+        };
         let e = match t.op {
             TexOp::Sample => {
                 let sampler = slot(&mut self.out.samplers, Sampler { slot: t.slot, mag: t.mag, min: t.min, mip: t.mip });

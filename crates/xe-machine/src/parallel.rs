@@ -147,7 +147,14 @@ impl Waits {
 impl Parallel {
     fn new() -> std::io::Result<Parallel> {
         let hosts = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Ok(Parallel { pool: Pool::new(hosts.min(THREADS + 1) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS], waits: Default::default(), flushes: Default::default(), tlbs: Default::default() })
+        Ok(Parallel {
+            pool: Pool::new(hosts.min(THREADS + 1) - 1)?,
+            marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(),
+            spinning: [false; THREADS],
+            waits: Default::default(),
+            flushes: Default::default(),
+            tlbs: Default::default(),
+        })
     }
 }
 
@@ -510,7 +517,10 @@ impl Slice<'_> {
                 (0..16).for_each(|_| std::hint::spin_loop());
             }
             let mut stuck = false;
-            if !inside && !self.t.interrupt_due() && let Some((key, pa)) = self.place() {
+            if !inside
+                && !self.t.interrupt_due()
+                && let Some((key, pa)) = self.place()
+            {
                 match round.jit.find(self.t, key) {
                     Found::Code(code) => {
                         let ran = round.jit.run(code, self.t, port, limit - self.n);

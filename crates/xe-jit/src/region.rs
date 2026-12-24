@@ -108,7 +108,13 @@ impl Region {
 
     /// `stop(i)`: whether word `i` has to be left to the interpreter.
     /// `elsewhere(i)`: whether to go on at `i` in code of its own.
-    pub fn find(words: &[u32; PAGE], entry: usize, real_mode_fetch: bool, stop: impl Fn(usize) -> bool, elsewhere: impl Fn(usize) -> bool) -> Region {
+    pub fn find(
+        words: &[u32; PAGE],
+        entry: usize,
+        real_mode_fetch: bool,
+        stop: impl Fn(usize) -> bool,
+        elsewhere: impl Fn(usize) -> bool,
+    ) -> Region {
         let mut seen = [false; PAGE];
         let mut leader = [false; PAGE];
         let mut queue = std::collections::VecDeque::from([entry]);

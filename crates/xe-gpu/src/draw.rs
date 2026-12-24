@@ -10,8 +10,8 @@ use rayon::prelude::*;
 use crate::edram::{Edram, Surface};
 use crate::fetch::{Image, Texture, tiled_2d, tiled_3d};
 use crate::format::{self, Endian, target};
-use crate::simd::{self, F};
 use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, V, export};
+use crate::simd::{self, F};
 
 pub(crate) mod reg {
     pub const SCREEN_SCISSOR_TL: usize = 0x200E;
@@ -690,11 +690,7 @@ impl Renderer {
     fn depth_test(&self, d: &Depth, x: u32, y: u32, z: f32, back: bool) -> bool {
         let old = self.edram.load(&d.surface, x, y) as u32;
         let (old_z, old_s) = (old >> 8, old & 0xFF);
-        let new_z = if d.float {
-            format::half::to_20e4(z.max(0.0))
-        } else {
-            (z.clamp(0.0, 1.0) as f64 * 0xFF_FFFF as f64).round() as u32
-        };
+        let new_z = if d.float { format::half::to_20e4(z.max(0.0)) } else { (z.clamp(0.0, 1.0) as f64 * 0xFF_FFFF as f64).round() as u32 };
         let c = d.control;
         let z_ok = c & 2 == 0 || compare(bits(c, 4, 3), new_z, old_z);
         let mut stencil = old_s;
@@ -802,8 +798,21 @@ impl Renderer {
 
     /// Copy a rectangle of embedded DRAM to memory and/or clear it.
     fn resolve(&mut self, regs: &[u32], window: &Window, verts: &HashMap<u32, Vertex>, ram: &mut [u8]) {
-        let Some(Resolve { area: [x0, y0, x1, y1], msaa, command, picks, color, depth, float, format, dest, scale, swap, clear_color, clear_depth }) =
-            Resolve::new(regs, window, verts)
+        let Some(Resolve {
+            area: [x0, y0, x1, y1],
+            msaa,
+            command,
+            picks,
+            color,
+            depth,
+            float,
+            format,
+            dest,
+            scale,
+            swap,
+            clear_color,
+            clear_depth,
+        }) = Resolve::new(regs, window, verts)
         else {
             return;
         };
@@ -989,11 +998,7 @@ impl Dest {
     /// The address of a pixel of `size` bytes.
     pub fn at(&self, x: u32, y: u32, size: u32) -> usize {
         let log2 = size.trailing_zeros();
-        let at = if self.volume {
-            tiled_3d(x, y, self.slice, self.pitch, self.height, log2)
-        } else {
-            tiled_2d(x, y, self.pitch, log2)
-        };
+        let at = if self.volume { tiled_3d(x, y, self.slice, self.pitch, self.height, log2) } else { tiled_2d(x, y, self.pitch, log2) };
         (self.base.wrapping_add(at) & 0x1FFF_FFFF) as usize
     }
 

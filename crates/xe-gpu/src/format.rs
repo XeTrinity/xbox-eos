@@ -181,9 +181,7 @@ fn dxt_colors(b: &[u8], four: bool) -> [[f32; 4]; 4] {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
     let (p, q) = (rgb565(c0), rgb565(c1));
-    let mix = |a: f32, b: f32| -> [f32; 4] {
-        [p[0] * a + q[0] * b, p[1] * a + q[1] * b, p[2] * a + q[2] * b, 1.0]
-    };
+    let mix = |a: f32, b: f32| -> [f32; 4] { [p[0] * a + q[0] * b, p[1] * a + q[1] * b, p[2] * a + q[2] * b, 1.0] };
     let rest = if four || c0 > c1 { [mix(2.0 / 3.0, 1.0 / 3.0), mix(1.0 / 3.0, 2.0 / 3.0)] } else { [mix(0.5, 0.5), [0.0; 4]] };
     [mix(1.0, 0.0), mix(0.0, 1.0), rest[0], rest[1]]
 }

@@ -216,7 +216,11 @@ impl Textures {
                     lod_min_clamp: if mip == 2 { 0.0 } else { first as f32 },
                     // Above 0, or the minifying filter would never apply.
                     lod_max_clamp: if mip == 2 { 0.25 } else { last as f32 },
-                    border_color: modes.iter().any(|m| m & 6 == 6).then_some(if white != 0 { SamplerBorderColor::OpaqueWhite } else { SamplerBorderColor::TransparentBlack }),
+                    border_color: modes.iter().any(|m| m & 6 == 6).then_some(if white != 0 {
+                        SamplerBorderColor::OpaqueWhite
+                    } else {
+                        SamplerBorderColor::TransparentBlack
+                    }),
                     ..Default::default()
                 });
                 (sampler, next)

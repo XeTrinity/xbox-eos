@@ -125,11 +125,7 @@ fn rot_words(v: u128, z: u32) -> u128 {
 
 impl Thread {
     fn vmx_check(&self) -> R<()> {
-        if self.msr & msr::VMX == 0 {
-            Err(Exc::Interrupt { vector: vector::VMX_UNAVAILABLE, srr1: 0, hv: false })
-        } else {
-            Ok(())
-        }
+        if self.msr & msr::VMX == 0 { Err(Exc::Interrupt { vector: vector::VMX_UNAVAILABLE, srr1: 0, hv: false }) } else { Ok(()) }
     }
 
     fn vsat(&mut self, flag: bool) {
@@ -140,11 +136,7 @@ impl Thread {
 
     /// Flush a denormal to a signed zero in non-Java mode.
     fn fz(&self, w: u32) -> u32 {
-        if self.vscr & NJ != 0 && w & 0x7F80_0000 == 0 {
-            w & 0x8000_0000
-        } else {
-            w
-        }
+        if self.vscr & NJ != 0 && w & 0x7F80_0000 == 0 { w & 0x8000_0000 } else { w }
     }
 
     /// Element-wise float operation with VMX NaN rules: the first NaN
@@ -173,7 +165,13 @@ impl Thread {
 
     /// CR6 for a recorded compare: all true -> 8, none true -> 2.
     fn cmp_cr6(&mut self, r: u128) {
-        let v = if r == u128::MAX { 8 } else if r == 0 { 2 } else { 0 };
+        let v = if r == u128::MAX {
+            8
+        } else if r == 0 {
+            2
+        } else {
+            0
+        };
         self.set_cr_field(6, v);
     }
 
@@ -182,11 +180,7 @@ impl Thread {
         let (a, b) = (words(a), words(b));
         let r = from_words(std::array::from_fn(|i| {
             let (x, y) = (f32::from_bits(self.fz(a[i])), f32::from_bits(self.fz(b[i])));
-            if x.is_nan() || y.is_nan() {
-                0xC000_0000
-            } else {
-                ((!(x <= y)) as u32) << 31 | ((!(x >= -y)) as u32) << 30
-            }
+            if x.is_nan() || y.is_nan() { 0xC000_0000 } else { ((!(x <= y)) as u32) << 31 | ((!(x >= -y)) as u32) << 30 }
         }));
         if rc {
             self.set_cr_field(6, if r == 0 { 2 } else { 0 });
@@ -205,9 +199,31 @@ impl Thread {
             }
             let x = (f32::from_bits(w) as f64 * scale).trunc();
             if signed {
-                sat(if x.is_finite() { x.clamp(-1e19, 1e19) as i64 } else if x > 0.0 { i64::MAX } else { i64::MIN }, i32::MIN as i64, i32::MAX as i64, &mut s) as i32 as u32
+                sat(
+                    if x.is_finite() {
+                        x.clamp(-1e19, 1e19) as i64
+                    } else if x > 0.0 {
+                        i64::MAX
+                    } else {
+                        i64::MIN
+                    },
+                    i32::MIN as i64,
+                    i32::MAX as i64,
+                    &mut s,
+                ) as i32 as u32
             } else {
-                sat(if x.is_finite() { x.clamp(-1e19, 1e19) as i64 } else if x > 0.0 { i64::MAX } else { i64::MIN }, 0, u32::MAX as i64, &mut s) as u32
+                sat(
+                    if x.is_finite() {
+                        x.clamp(-1e19, 1e19) as i64
+                    } else if x > 0.0 {
+                        i64::MAX
+                    } else {
+                        i64::MIN
+                    },
+                    0,
+                    u32::MAX as i64,
+                    &mut s,
+                ) as u32
             }
         });
         self.vsat(s);
@@ -232,16 +248,10 @@ impl Thread {
         };
         let bits = 8 * from as u32 / 2;
         let (lo, hi) = if dst_signed { (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1) } else { (0, (1i64 << bits) - 1) };
-        let out: Vec<u64> = src
-            .iter()
-            .map(|&v| if saturate { sat(v, lo, hi, &mut s) as u64 } else { v as u64 } & ((1u64 << bits) - 1))
-            .collect();
+        let out: Vec<u64> =
+            src.iter().map(|&v| if saturate { sat(v, lo, hi, &mut s) as u64 } else { v as u64 } & ((1u64 << bits) - 1)).collect();
         self.vsat(s);
-        if from == 2 {
-            from_bytes(std::array::from_fn(|i| out[i] as u8))
-        } else {
-            from_halves(std::array::from_fn(|i| out[i] as u16))
-        }
+        if from == 2 { from_bytes(std::array::from_fn(|i| out[i] as u8)) } else { from_halves(std::array::from_fn(|i| out[i] as u16)) }
     }
 
     fn unpack_signed(&self, v: u128, from: usize, high: bool) -> u128 {
@@ -458,10 +468,10 @@ impl Thread {
                     }
                 }))
             }
-            42 => (a & !c) | (b & c), // vsel
-            43 => perm(a, b, c),      // vperm
-            44 => shift_concat(a, b, ((w >> 6) & 15) as usize), // vsldoi
-            46 => self.fmap([a, b, c], |f| f[0].mul_add(f[2], f[1])), // vmaddfp
+            42 => (a & !c) | (b & c),                                     // vsel
+            43 => perm(a, b, c),                                          // vperm
+            44 => shift_concat(a, b, ((w >> 6) & 15) as usize),           // vsldoi
+            46 => self.fmap([a, b, c], |f| f[0].mul_add(f[2], f[1])),     // vmaddfp
             47 => self.fmap([a, b, c], |f| -(f[0].mul_add(f[2], -f[1]))), // vnmsubfp
             _ => return Err(program(srr1::ILLEGAL)),
         };
@@ -482,7 +492,7 @@ impl Thread {
             1088 => map_h(a, b, u16::wrapping_sub),
             1152 => map_w(a, b, u32::wrapping_sub),
             384 => map_w(a, b, |x, y| x.overflowing_add(y).1 as u32), // vaddcuw
-            1408 => map_w(a, b, |x, y| (x >= y) as u32),             // vsubcuw
+            1408 => map_w(a, b, |x, y| (x >= y) as u32),              // vsubcuw
             // saturating add/sub
             512 => map_b(a, b, |x, y| sat(x as i64 + y as i64, 0, 255, &mut s) as u8),
             576 => map_h(a, b, |x, y| sat(x as i64 + y as i64, 0, 65535, &mut s) as u16),
@@ -529,9 +539,9 @@ impl Thread {
             772 => map_b(a, b, |x, y| ((x as i8) >> (y & 7)) as u8),
             836 => map_h(a, b, |x, y| ((x as i16) >> (y & 15)) as u16),
             900 => map_w(a, b, |x, y| ((x as i32) >> (y & 31)) as u32),
-            452 => a << (b as u32 & 7),                      // vsl
-            708 => a >> (b as u32 & 7),                      // vsr
-            1036 => shift_left_octets(a, (b as u32 >> 3) & 15), // vslo
+            452 => a << (b as u32 & 7),                          // vsl
+            708 => a >> (b as u32 & 7),                          // vsr
+            1036 => shift_left_octets(a, (b as u32 >> 3) & 15),  // vslo
             1100 => shift_right_octets(a, (b as u32 >> 3) & 15), // vsro
             // logic
             1028 => a & b,
@@ -613,7 +623,11 @@ impl Thread {
                     for k in 0..4 {
                         sum += if signed { a[4 * i + k] as i8 as i64 } else { a[4 * i + k] as i64 };
                     }
-                    if signed { sat(sum, i32::MIN as i64, i32::MAX as i64, &mut s) as u32 } else { sat(sum, 0, u32::MAX as i64, &mut s) as u32 }
+                    if signed {
+                        sat(sum, i32::MIN as i64, i32::MAX as i64, &mut s) as u32
+                    } else {
+                        sat(sum, 0, u32::MAX as i64, &mut s) as u32
+                    }
                 }))
             }
             1608 => {
@@ -708,14 +722,14 @@ impl Thread {
             0x350 => (va & !vd) | (vb & vd), // vsel128: vD is the selector
             0x390 => shift_left_octets(va, (vb as u32 >> 3) & 15),
             0x3D0 => shift_right_octets(va, (vb as u32 >> 3) & 15),
-            0x200 => self.pack(va, vb, 2, true, true, true),   // vpkshss128
-            0x240 => self.pack(va, vb, 2, true, false, true),  // vpkshus128
-            0x280 => self.pack(va, vb, 4, true, true, true),   // vpkswss128
-            0x2C0 => self.pack(va, vb, 4, true, false, true),  // vpkswus128
+            0x200 => self.pack(va, vb, 2, true, true, true),    // vpkshss128
+            0x240 => self.pack(va, vb, 2, true, false, true),   // vpkshus128
+            0x280 => self.pack(va, vb, 4, true, true, true),    // vpkswss128
+            0x2C0 => self.pack(va, vb, 4, true, false, true),   // vpkswus128
             0x300 => self.pack(va, vb, 2, false, false, false), // vpkuhum128
-            0x340 => self.pack(va, vb, 2, false, false, true), // vpkuhus128
+            0x340 => self.pack(va, vb, 2, false, false, true),  // vpkuhus128
             0x380 => self.pack(va, vb, 4, false, false, false), // vpkuwum128
-            0x3C0 => self.pack(va, vb, 4, false, false, true), // vpkuwus128
+            0x3C0 => self.pack(va, vb, 4, false, false, true),  // vpkuwus128
             _ => return Err(program(srr1::ILLEGAL)),
         };
         self.vr[d] = r;
@@ -749,7 +763,7 @@ impl Thread {
                 0x670 => self.fmap([vb], |f| 1.0 / f[0].sqrt()),
                 0x6B0 => self.fmap([vb], |f| f[0].exp2()),
                 0x6F0 => self.fmap([vb], |f| f[0].log2()),
-                0x730 => splat(vb, 4, imm as usize & 3), // vspltw128
+                0x730 => splat(vb, 4, imm as usize & 3),                       // vspltw128
                 0x770 => from_words([(((imm as i32) << 27) >> 27) as u32; 4]), // vspltisw128
                 0x7F0 => d3d::unpack(imm >> 2, vb).ok_or_else(|| self.no_format(w, "vupkd3d128"))?,
                 _ => return Err(program(srr1::ILLEGAL)),

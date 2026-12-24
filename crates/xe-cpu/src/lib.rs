@@ -9,9 +9,11 @@
 //! with a [`Halt`] that says exactly what was hit, so a boot attempt always
 //! tells us what to build next.
 
+#[rustfmt::skip]
 pub mod asm;
 pub mod bus;
 pub mod disasm;
+#[rustfmt::skip]
 pub mod insn;
 mod interp;
 pub use interp::d3d;
@@ -38,11 +40,9 @@ pub enum Halt {
 impl std::fmt::Display for Halt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Halt::Unimplemented { pc, insn, what } => write!(
-                f,
-                "unimplemented at {pc:#018x}: {insn:08x} ({what}) `{}`",
-                disasm::disasm(*pc, *insn)
-            ),
+            Halt::Unimplemented { pc, insn, what } => {
+                write!(f, "unimplemented at {pc:#018x}: {insn:08x} ({what}) `{}`", disasm::disasm(*pc, *insn))
+            }
             Halt::Bus { pc, fault } => write!(f, "bus fault at pc {pc:#018x}: {fault}"),
             Halt::Unsupported { pc, what } => write!(f, "unsupported at {pc:#018x}: {what}"),
         }

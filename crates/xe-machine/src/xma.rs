@@ -24,7 +24,7 @@
 use crate::dma::Dma;
 use std::collections::BTreeMap;
 
-use xe_xma::{Format, Header, FRAME, HEADER_BITS, LENGTH_BITS, PACKET_BITS, PACKET_BYTES, Tail, decode};
+use xe_xma::{FRAME, Format, HEADER_BITS, Header, LENGTH_BITS, PACKET_BITS, PACKET_BYTES, Tail, decode};
 
 pub const BASE: u64 = 0x200_EA00_1800;
 const BANK: u64 = 0x100;
@@ -174,9 +174,8 @@ impl Context {
         }
         let next = Place { buffer: p.buffer ^ 1, packet: packet - count, bit: HEADER_BITS };
         let current = self.get(field::BUFFER) as usize;
-        let there = next.buffer != current
-            && self.get(field::VALID[next.buffer]) != 0
-            && next.packet < self.get(field::PACKETS[next.buffer]);
+        let there =
+            next.buffer != current && self.get(field::VALID[next.buffer]) != 0 && next.packet < self.get(field::PACKETS[next.buffer]);
         if there { Ok(next) } else { Err(next) }
     }
 
@@ -217,11 +216,7 @@ impl Context {
 
     fn place(&self) -> Place {
         let at = self.get(field::POSITION) as usize;
-        Place {
-            buffer: self.get(field::BUFFER) as usize,
-            packet: (at / PACKET_BITS) as u32,
-            bit: (at % PACKET_BITS).max(HEADER_BITS),
-        }
+        Place { buffer: self.get(field::BUFFER) as usize, packet: (at / PACKET_BITS) as u32, bit: (at % PACKET_BITS).max(HEADER_BITS) }
     }
 
     /// Continue at `p`, giving back the buffer it has left.
@@ -378,8 +373,7 @@ impl Xma {
 
             let decoded = decode(&frame.data, frame.start, frame.len, format, &voice.tail);
             let damaged = decoded.is_err();
-            let (samples, tail) =
-                decoded.map_or_else(|_| ([[0; FRAME]; 2], Tail::default()), |d| (d.samples, d.tail));
+            let (samples, tail) = decoded.map_or_else(|_| ([[0; FRAME]; 2], Tail::default()), |d| (d.samples, d.tail));
             let looping = c.get(field::LOOPS) != 0 && c.get(field::POSITION) == c.get(field::LOOP_END);
             let end = if looping { c.get(field::LOOP_LAST_PART) + 1 } else { PARTS };
             let mut part = c.get(field::START_PART);
@@ -528,8 +522,7 @@ mod tests {
 
     #[test]
     fn a_stream_comes_out_whole_however_it_is_fed_and_drained() {
-        for (channels, skip, blocks, per_buffer) in
-            [(2, 0, 30, 5), (1, 0, 8, 1), (2, 0, 7, 2), (1, 2, 31, 4), (2, 1, 16, 3), (2, 0, 2, 1)]
+        for (channels, skip, blocks, per_buffer) in [(2, 0, 30, 5), (1, 0, 8, 1), (2, 0, 7, 2), (1, 2, 31, 4), (2, 1, 16, 3), (2, 0, 2, 1)]
         {
             let (format, frames) = stream(channels, 60, 40.0);
             let data = encode::packets(&frames, skip);
@@ -564,8 +557,14 @@ mod tests {
     fn a_frame_that_runs_on_waits_for_the_next_buffer() {
         let (format, frames) = stream(1, 40, 40.0);
         let data = encode::packets(&frames, 0);
-        let whole = frames.iter().scan(0, |at, f| { *at += f.len; Some(*at) })
-            .take_while(|&at| at <= PACKET_BITS - HEADER_BITS).count();
+        let whole = frames
+            .iter()
+            .scan(0, |at, f| {
+                *at += f.len;
+                Some(*at)
+            })
+            .take_while(|&at| at <= PACKET_BITS - HEADER_BITS)
+            .count();
         let mut p = Player::new(format, 31);
         p.feed(0, &data[..PACKET_BYTES]);
         let mut out = Vec::new();

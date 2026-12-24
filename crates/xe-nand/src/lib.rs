@@ -30,9 +30,7 @@ impl Nand {
 
         let keyvault = keys.cpu.as_ref().map(|cpu| {
             let len = if (0x1000..=0x10000).contains(&header.kv_length) { header.kv_length } else { 0x4000 };
-            image
-                .slice(header.kv_offset as usize, len as usize)
-                .map(|enc| Keyvault::open(enc, cpu, keys.dvd.as_ref()))
+            image.slice(header.kv_offset as usize, len as usize).map(|enc| Keyvault::open(enc, cpu, keys.dvd.as_ref()))
         });
 
         let patch = (header.cf1_offset != 0 && (header.cf1_offset as usize) < image.data.len())
@@ -71,7 +69,8 @@ mod tests {
             *b = salt_byte;
         }
         // Plausible code at the entry point.
-        let code = [lis(3, 0x200), ori(3, 3, 0x1000), mtspr(313, 3), li(4, 0), stw(4, 3, 0), addi(4, 4, 1), cmpwi(0, 4, 16), bne(0, -8), blr()];
+        let code =
+            [lis(3, 0x200), ori(3, 3, 0x1000), mtspr(313, 3), li(4, 0), stw(4, 3, 0), addi(4, 4, 1), cmpwi(0, 4, 16), bne(0, -8), blr()];
         for (i, w) in code.iter().cycle().take(64).enumerate() {
             let o = entry as usize + 4 * i;
             if o + 4 <= size {
@@ -144,10 +143,7 @@ mod tests {
         let names: Vec<_> = n.chain.loaders.iter().map(|l| l.header.name()).collect();
         assert_eq!(names, ["CB", "CD"]);
         assert!(n.chain.loaders.iter().all(|l| l.decrypted.is_some()), "{:?}", n.chain.notes);
-        assert_eq!(
-            n.chain.loaders[1].key_source.as_ref().unwrap().to_string(),
-            "HMAC-SHA1(CB#0 key, salt || CPU key)"
-        );
+        assert_eq!(n.chain.loaders[1].key_source.as_ref().unwrap().to_string(), "HMAC-SHA1(CB#0 key, salt || CPU key)");
     }
 
     #[test]

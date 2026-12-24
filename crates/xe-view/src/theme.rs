@@ -3,8 +3,8 @@
 //! `launcher/src/app.css`.
 
 use eframe::egui::{
-    self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
-    epaint, vec2,
+    self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Response, RichText, Sense, Stroke,
+    TextStyle, Ui, epaint, vec2,
 };
 pub use lucide_icons::Icon;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};

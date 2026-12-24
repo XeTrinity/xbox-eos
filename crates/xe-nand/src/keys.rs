@@ -28,9 +28,7 @@ impl Keys {
             if line.is_empty() {
                 continue;
             }
-            let (name, value) = line
-                .split_once('=')
-                .ok_or_else(|| format!("keys.toml line {}: expected name = \"hex\"", n + 1))?;
+            let (name, value) = line.split_once('=').ok_or_else(|| format!("keys.toml line {}: expected name = \"hex\"", n + 1))?;
             let value = value.trim().trim_matches('"').trim_matches('\'');
             let bytes = parse_hex(value).map_err(|e| format!("keys.toml line {}: {e}", n + 1))?;
             if matches!(name.trim(), "rom_pubkey" | "1bl_pubkey") {
@@ -41,13 +39,14 @@ impl Keys {
                 continue;
             }
             if name.trim() == "security_value" {
-                let eight = bytes.try_into().map_err(|b: Vec<u8>| format!("keys.toml line {}: security_value is {} bytes, expected 8", n + 1, b.len()))?;
+                let eight = bytes
+                    .try_into()
+                    .map_err(|b: Vec<u8>| format!("keys.toml line {}: security_value is {} bytes, expected 8", n + 1, b.len()))?;
                 k.security_value = Some(u64::from_be_bytes(eight));
                 continue;
             }
-            let key: [u8; 16] = bytes
-                .try_into()
-                .map_err(|b: Vec<u8>| format!("keys.toml line {}: key is {} bytes, expected 16", n + 1, b.len()))?;
+            let key: [u8; 16] =
+                bytes.try_into().map_err(|b: Vec<u8>| format!("keys.toml line {}: key is {} bytes, expected 16", n + 1, b.len()))?;
             match name.trim() {
                 "cpu_key" | "cpukey" => k.cpu = Some(key),
                 "dvd_key" | "dvdkey" => k.dvd = Some(key),

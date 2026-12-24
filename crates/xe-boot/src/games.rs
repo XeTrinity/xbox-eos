@@ -70,7 +70,12 @@ fn package_header(p: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
 /// The name and picture of a running game, from the resource it has in the
 /// console's memory. On the disc that is encrypted.
 pub fn find_resource(ram: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
-    ram.as_chunks::<0x1000>().0.iter().enumerate().filter(|(_, page)| page.starts_with(b"XDBF")).find_map(|(n, _)| resource(&ram[n * 0x1000..], title_id))
+    ram.as_chunks::<0x1000>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, page)| page.starts_with(b"XDBF"))
+        .find_map(|(n, _)| resource(&ram[n * 0x1000..], title_id))
 }
 
 fn resource(r: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
@@ -128,7 +133,16 @@ fn from_name(path: &Path) -> String {
 impl Entry {
     pub fn read(path: &Path) -> Result<Entry> {
         let bytes = std::fs::metadata(path)?.len();
-        let mut e = Entry { path: path.into(), bytes, kind: Kind::Data, title: from_name(path), guessed: true, title_id: None, disc: None, picture: None };
+        let mut e = Entry {
+            path: path.into(),
+            bytes,
+            kind: Kind::Data,
+            title: from_name(path),
+            guessed: true,
+            title_id: None,
+            disc: None,
+            picture: None,
+        };
         // Whatever the machine would refuse, in its own words.
         let disc = Disc::open(path);
         let Some(mut v) = Volume::open(path)? else {
@@ -193,7 +207,16 @@ pub fn images(folder: &Path, depth: usize) -> Vec<PathBuf> {
 /// The error for a file that is no image at all.
 pub fn unreadable(path: &Path, e: &Error) -> Entry {
     let why = if e.kind() == ErrorKind::UnexpectedEof { invalid("the image is cut off").to_string() } else { e.to_string() };
-    Entry { path: path.into(), bytes: 0, kind: Kind::Unplayable(format!("{}.", capital(&why))), title: from_name(path), guessed: true, title_id: None, disc: None, picture: None }
+    Entry {
+        path: path.into(),
+        bytes: 0,
+        kind: Kind::Unplayable(format!("{}.", capital(&why))),
+        title: from_name(path),
+        guessed: true,
+        title_id: None,
+        disc: None,
+        picture: None,
+    }
 }
 
 #[cfg(test)]
@@ -223,7 +246,9 @@ mod tests {
         entry(&mut folder, 0, 0, 35, 0x971A, "nxeart");
         let mut xex = vec![0; 0x400];
         xex[..4].copy_from_slice(b"XEX2");
-        for (at, word) in [(0x10, 0x200u32), (0x14, 2), (0x18, 0x103FF), (0x20, 0x40006), (0x24, 0x80), (0x8C, 0x1234_5678), (0x90, 0x0000_0102)] {
+        for (at, word) in
+            [(0x10, 0x200u32), (0x14, 2), (0x18, 0x103FF), (0x20, 0x40006), (0x24, 0x80), (0x8C, 0x1234_5678), (0x90, 0x0000_0102)]
+        {
             xex[at..at + 4].copy_from_slice(&word.to_be_bytes());
         }
         let mut art = vec![0; 0x971A];
@@ -272,7 +297,8 @@ mod tests {
     fn a_running_game_is_recognised_by_its_number() {
         let text = |t: &str| [&b"XSTR\0\0\0\x01\0\0\0\0\0\x02"[..], &[0, 5, 0, 1, b'x', 0x80, 0, 0, t.len() as u8], t.as_bytes()].concat();
         let head = [&b"XTHD\0\0\0\x01\0\0\0\0"[..], &0x1234_5678u32.to_be_bytes()].concat();
-        let parts = [(1u16, u32::from_be_bytes(*b"XTHD"), head), (2, 0x8000, b"\x89PNG".to_vec()), (3, 2, text("Un jeu")), (3, 1, text("A Game"))];
+        let parts =
+            [(1u16, u32::from_be_bytes(*b"XTHD"), head), (2, 0x8000, b"\x89PNG".to_vec()), (3, 2, text("Un jeu")), (3, 1, text("A Game"))];
         let mut r = b"XDBF\0\x01\0\0\0\0\0\x08\0\0\0\x04\0\0\0\x01\0\0\0\0".to_vec();
         let mut data = Vec::<u8>::new();
         for (kind, id, d) in &parts {

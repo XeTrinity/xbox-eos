@@ -98,7 +98,14 @@ fn tools(ui: &mut Ui, f: &Facts, sound: &mut Sound, wide: bool, acts: &mut Vec<A
     divide(ui);
     tool(ui, acts, Icon::RotateCcw, "Restart the console", true, Act::AskRestart);
     let paused = c.snap.state == RunState::Paused;
-    tool(ui, acts, if paused { Icon::Play } else { Icon::Pause }, if paused { "Go on (F8)" } else { "Pause (F8)" }, alive, Act::TogglePause);
+    tool(
+        ui,
+        acts,
+        if paused { Icon::Play } else { Icon::Pause },
+        if paused { "Go on (F8)" } else { "Pause (F8)" },
+        alive,
+        Act::TogglePause,
+    );
 }
 
 /// Returns whether the user has settled on another volume.
@@ -126,10 +133,9 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
         theme::menu_note(ui, Icon::HardDrive, f.drive.unwrap_or("No hard drive"));
         theme::menu_note(ui, Icon::Gamepad2, f.gamepad.unwrap_or("Keyboard"));
         ui.separator();
-        for (enabled, text, key, act) in [
-            (f.console.has_picture(), "Use this picture in the library", "", Act::Cover),
-            (true, "Developer view", "F12", Act::Developer),
-        ] {
+        for (enabled, text, key, act) in
+            [(f.console.has_picture(), "Use this picture in the library", "", Act::Cover), (true, "Developer view", "F12", Act::Developer)]
+        {
             if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(RichText::new(key).color(MUTED))).clicked() {
                 acts.push(act);
             }

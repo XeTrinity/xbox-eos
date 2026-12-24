@@ -92,9 +92,7 @@ impl Plan {
 /// decoder as sample `n`.
 pub fn frames(format: Format, input: &[Vec<f64>], plans: &[Plan]) -> Vec<Bits> {
     // Each channel's blocks in the whole stream, to know their neighbours.
-    let layout: Vec<Vec<usize>> = (0..format.channels)
-        .map(|c| plans.iter().flat_map(|p| p.blocks[c].iter().copied()).collect())
-        .collect();
+    let layout: Vec<Vec<usize>> = (0..format.channels).map(|c| plans.iter().flat_map(|p| p.blocks[c].iter().copied()).collect()).collect();
     let mut index = vec![0; format.channels];
     plans
         .iter()
@@ -126,7 +124,13 @@ pub fn frames(format: Format, input: &[Vec<f64>], plans: &[Plan]) -> Vec<Bits> {
 fn forward(input: &[f64], at: usize, n: usize, rise: usize, fall: usize) -> Vec<f64> {
     let ramp = |i: f64, len: usize| {
         let x = (i + 0.5) / len as f64;
-        if x <= 0.0 { 0.0 } else if x >= 1.0 { 1.0 } else { (x * PI / 2.0).sin() }
+        if x <= 0.0 {
+            0.0
+        } else if x >= 1.0 {
+            1.0
+        } else {
+            (x * PI / 2.0).sin()
+        }
     };
     let windowed: Vec<f64> = (0..2 * n)
         .map(|i| {
@@ -290,8 +294,7 @@ fn block(
         for (e, &joint) in edges.windows(2).zip(joint) {
             for k in e[0]..e[1] {
                 let (l, r) = (q[0][k], q[1][k]);
-                (q[0][k], q[1][k]) =
-                    if joint { ((l + r) / 2.0, (r - l) / 2.0) } else { (l * 128.0 / 181.0, r * 128.0 / 181.0) };
+                (q[0][k], q[1][k]) = if joint { ((l + r) / 2.0, (r - l) / 2.0) } else { (l * 128.0 / 181.0, r * 128.0 / 181.0) };
             }
         }
     }
@@ -303,10 +306,8 @@ fn block(
     }
 
     b.push(plan.limited as u32, 1);
-    let grouped: Vec<usize> = q
-        .iter()
-        .map(|q| if plan.limited { q.iter().rposition(|v| v.abs() > 1).map_or(0, |p| p / 4 * 4 + 4) } else { n })
-        .collect();
+    let grouped: Vec<usize> =
+        q.iter().map(|q| if plan.limited { q.iter().rposition(|v| v.abs() > 1).map_or(0, |p| p / 4 * 4 + 4) } else { n }).collect();
     if plan.limited {
         grouped.iter().for_each(|&g| b.push(g as u32 / 4, (n / 4).ilog2() as usize + 1));
     }

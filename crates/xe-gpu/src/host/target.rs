@@ -172,8 +172,8 @@ impl Targets {
                     let p = soon(move || load_pipeline(&d, &layout, &shader, &key, bit));
                     loads.insert((key.host(), key.samples(), bit), p.clone());
                     all.push(Box::new(move || {
-                    LazyLock::force(&p);
-                }));
+                        LazyLock::force(&p);
+                    }));
                 }
             }
         }
@@ -273,7 +273,11 @@ impl Targets {
             view_formats: &[],
         });
         let part = |aspect| texture.create_view(&TextureViewDescriptor { aspect, ..Default::default() });
-        let read = if key.depth() { vec![part(TextureAspect::DepthOnly), part(TextureAspect::StencilOnly)] } else { vec![part(TextureAspect::All)] };
+        let read = if key.depth() {
+            vec![part(TextureAspect::DepthOnly), part(TextureAspect::StencilOnly)]
+        } else {
+            vec![part(TextureAspect::All)]
+        };
         Target { key, view: part(TextureAspect::All), read, valid: Box::new([false; N]) }
     }
 
@@ -342,12 +346,18 @@ pub fn begin<'a>(
     fn keep<T>() -> Operations<T> {
         Operations { load: LoadOp::Load, store: StoreOp::Store }
     }
-    let colors: Vec<_> =
-        colors.iter().map(|c| c.map(|view| RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: keep() })).collect();
+    let colors: Vec<_> = colors
+        .iter()
+        .map(|c| c.map(|view| RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: keep() }))
+        .collect();
     e.begin_render_pass(&RenderPassDescriptor {
         label: None,
         color_attachments: &colors,
-        depth_stencil_attachment: depth.map(|view| RenderPassDepthStencilAttachment { view, depth_ops: Some(keep()), stencil_ops: Some(keep()) }),
+        depth_stencil_attachment: depth.map(|view| RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(keep()),
+            stencil_ops: Some(keep()),
+        }),
         occlusion_query_set,
         ..Default::default()
     })
@@ -414,7 +424,12 @@ fn store_name(depth: bool) -> &'static str {
 }
 
 fn load_pipeline(d: &Device, layout: &BindGroupLayout, module: &ShaderModule, key: &Key, bit: u32) -> RenderPipeline {
-    let face = |pass_op| StencilFaceState { compare: CompareFunction::Always, fail_op: StencilOperation::Keep, depth_fail_op: StencilOperation::Keep, pass_op };
+    let face = |pass_op| StencilFaceState {
+        compare: CompareFunction::Always,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op,
+    };
     let depth_stencil = key.depth().then(|| DepthStencilState {
         format: key.host(),
         depth_write_enabled: Some(bit == 0),
@@ -427,7 +442,8 @@ fn load_pipeline(d: &Device, layout: &BindGroupLayout, module: &ShaderModule, ke
         },
         bias: Default::default(),
     });
-    let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+    let layout =
+        d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
     let target = [Some(ColorTargetState { format: key.host(), blend: None, write_mask: ColorWrites::ALL })];
     d.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("load"),

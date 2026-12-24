@@ -55,30 +55,21 @@ fn check(format: Format, plans: &[Plan], least: f64) {
 }
 
 fn splits() -> Vec<Vec<usize>> {
-    vec![
-        vec![512],
-        vec![256, 256],
-        vec![128, 128, 256],
-        vec![256, 128, 128],
-        vec![128, 256, 128],
-        vec![128; 4],
-    ]
+    vec![vec![512], vec![256, 256], vec![128, 128, 256], vec![256, 128, 128], vec![128, 256, 128], vec![128; 4]]
 }
 
 #[test]
 fn every_way_to_cut_a_frame_comes_back() {
     for rate in [24_000, 32_000, 44_100, 48_000] {
-        let plans: Vec<Plan> =
-            (0..12).map(|i| Plan { blocks: vec![splits()[i * 5 % 6].clone()], ..Plan::new(1) }).collect();
+        let plans: Vec<Plan> = (0..12).map(|i| Plan { blocks: vec![splits()[i * 5 % 6].clone()], ..Plan::new(1) }).collect();
         check(Format { channels: 1, rate }, &plans, 30.0);
     }
 }
 
 #[test]
 fn channels_can_be_cut_differently() {
-    let plans: Vec<Plan> = (0..36)
-        .map(|i| Plan { blocks: vec![splits()[i % 6].clone(), splits()[i / 6].clone()], ..Plan::new(2) })
-        .collect();
+    let plans: Vec<Plan> =
+        (0..36).map(|i| Plan { blocks: vec![splits()[i % 6].clone(), splits()[i / 6].clone()], ..Plan::new(2) }).collect();
     check(Format { channels: 2, rate: 48_000 }, &plans, 30.0);
 }
 
@@ -141,8 +132,15 @@ fn packets_say_where_frames_begin() {
     let data = encode::packets(&frames, 2);
     let head = |p: usize| Header::parse(u32::from_be_bytes(data[p * PACKET_BYTES..][..4].try_into().unwrap()));
     assert_eq!(head(0), Header { first: Some(HEADER_BITS), skip: 2 });
-    let before: usize = frames.iter().map(|f| f.len).scan(0, |at, n| { *at += n; Some(*at) })
-        .find(|&at| at >= PACKET_BITS - HEADER_BITS).unwrap();
+    let before: usize = frames
+        .iter()
+        .map(|f| f.len)
+        .scan(0, |at, n| {
+            *at += n;
+            Some(*at)
+        })
+        .find(|&at| at >= PACKET_BITS - HEADER_BITS)
+        .unwrap();
     assert_eq!(head(3).first, Some(before - (PACKET_BITS - HEADER_BITS) + HEADER_BITS));
     assert_eq!(Header::parse(1 << 11 | 0x7FFF << 11 | 0xFF), Header { first: None, skip: 0 });
 }
@@ -154,11 +152,8 @@ fn the_transform_matches_its_definition() {
         let mut y = x.clone();
         crate::transform::inverse(&mut y);
         for (i, &y) in y.iter().enumerate() {
-            let sum: f64 = x
-                .iter()
-                .enumerate()
-                .map(|(k, &x)| x as f64 * (PI / n as f64 * ((i + n) as f64 + 0.5) * (k as f64 + 0.5)).cos())
-                .sum();
+            let sum: f64 =
+                x.iter().enumerate().map(|(k, &x)| x as f64 * (PI / n as f64 * ((i + n) as f64 + 0.5) * (k as f64 + 0.5)).cos()).sum();
             let want = -2.0 / n as f64 * sum;
             assert!((y as f64 - want).abs() < 0.01, "{n}: sample {i} is {y}, not {want}");
         }
@@ -168,8 +163,7 @@ fn the_transform_matches_its_definition() {
 #[test]
 fn a_pure_tone_comes_back() {
     let format = Format { channels: 1, rate: 48_000 };
-    let input: Vec<Vec<f64>> =
-        vec![(0..60 * FRAME).map(|i| 9000.0 * (i as f64 * 0.03 + (i as f64 / 3e3).powi(2)).sin()).collect()];
+    let input: Vec<Vec<f64>> = vec![(0..60 * FRAME).map(|i| 9000.0 * (i as f64 * 0.03 + (i as f64 / 3e3).powi(2)).sin()).collect()];
     let frames = encode::frames(format, &input, &vec![Plan::new(1); 60]);
     for (i, f) in frames.iter().enumerate() {
         if let Err(e) = decode(&f.data, 0, f.len, format, &Tail::default()) {

@@ -111,7 +111,11 @@ impl Smc {
             TX_STATUS => READY,
             INT_STATUS => self.int_status,
             RX_STATUS => {
-                if self.rx.is_empty() { 0 } else { READY }
+                if self.rx.is_empty() {
+                    0
+                } else {
+                    READY
+                }
             }
             RX_DATA => {
                 let Some(msg) = self.rx.front() else { return 0 };

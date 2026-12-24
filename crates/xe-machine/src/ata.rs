@@ -60,8 +60,14 @@ pub enum Reply {
     Fail(u8),
     /// Wants a 12-byte packet.
     Packet,
-    In { data: Vec<u8>, dma: bool },
-    Out { len: usize, dma: bool },
+    In {
+        data: Vec<u8>,
+        dma: bool,
+    },
+    Out {
+        len: usize,
+        dma: bool,
+    },
 }
 
 pub trait Unit: State {
@@ -474,8 +480,24 @@ xe_state::state!(Task { feature, count, lba, device, error });
 impl<U: Unit> State for Port<U> {
     fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
         let Port {
-            unit, task, status, control, link_control, link_irq, bm_command, bm_status, bm_table, phase, wait, data, pos, block,
-            irq_request, commands, read_bytes, written_bytes,
+            unit,
+            task,
+            status,
+            control,
+            link_control,
+            link_irq,
+            bm_command,
+            bm_status,
+            bm_table,
+            phase,
+            wait,
+            data,
+            pos,
+            block,
+            irq_request,
+            commands,
+            read_bytes,
+            written_bytes,
         } = self;
         unit.save(w)?;
         task.save(w)?;

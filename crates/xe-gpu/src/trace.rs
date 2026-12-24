@@ -279,7 +279,13 @@ impl Trace {
             host.wait();
             (recording, start.elapsed())
         };
-        let mut s = Speed { frames: frames * times, draws: draws * times, software: Duration::ZERO, host: Duration::ZERO, recording: Duration::ZERO };
+        let mut s = Speed {
+            frames: frames * times,
+            draws: draws * times,
+            software: Duration::ZERO,
+            host: Duration::ZERO,
+            recording: Duration::ZERO,
+        };
         // The first round compiles shaders and is not counted.
         for round in 0..=times {
             software(before);

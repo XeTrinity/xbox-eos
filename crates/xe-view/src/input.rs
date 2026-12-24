@@ -15,10 +15,23 @@ pub struct Controls {
 }
 
 const BUTTONS: [Button; 17] = [
-    Button::South, Button::East, Button::North, Button::West,
-    Button::LeftTrigger, Button::LeftTrigger2, Button::RightTrigger, Button::RightTrigger2,
-    Button::Select, Button::Start, Button::Mode, Button::LeftThumb, Button::RightThumb,
-    Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight,
+    Button::South,
+    Button::East,
+    Button::North,
+    Button::West,
+    Button::LeftTrigger,
+    Button::LeftTrigger2,
+    Button::RightTrigger,
+    Button::RightTrigger2,
+    Button::Select,
+    Button::Start,
+    Button::Mode,
+    Button::LeftThumb,
+    Button::RightThumb,
+    Button::DPadUp,
+    Button::DPadDown,
+    Button::DPadLeft,
+    Button::DPadRight,
 ];
 
 /// A gamepad's button by its name in the settings file.

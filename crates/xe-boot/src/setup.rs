@@ -177,7 +177,11 @@ impl Collection {
         let opened = std::fs::File::open(path).and_then(|f| Ok((f.metadata()?.len(), f)));
         let (len, file) = match opened {
             Ok(f) => f,
-            Err(e) => return if asked_for { refuse(format!("it cannot be read: {e}")) },
+            Err(e) => {
+                return if asked_for {
+                    refuse(format!("it cannot be read: {e}"))
+                };
+            }
         };
         let mut start = Vec::new();
         if (&file).take(0x8000).read_to_end(&mut start).is_err() {
@@ -252,7 +256,11 @@ impl Collection {
             self.fuses.push(rows);
             what.push("fuses".to_string());
         }
-        let mut note = |s: &str| if !what.iter().any(|w| w == s) { what.push(s.to_string()) };
+        let mut note = |s: &str| {
+            if !what.iter().any(|w| w == s) {
+                what.push(s.to_string())
+            }
+        };
         for line in text.lines() {
             let lower = line.to_ascii_lowercase();
             let mut from = 0;
@@ -294,16 +302,17 @@ impl Collection {
             return Err("A key has only the digits 0 to 9 and the letters A to F.".into());
         }
         let digits = written.count();
-        self.bare(text, Label::Typed).map(str::to_string).ok_or_else(|| {
-            format!("That has {digits} digits. The CPU key and the 1BL key have 32, the security value has 16.")
-        })
+        self.bare(text, Label::Typed)
+            .map(str::to_string)
+            .ok_or_else(|| format!("That has {digits} digits. The CPU key and the 1BL key have 32, the security value has 16."))
     }
 
     /// A key with nothing around it to say what it is.
     fn bare(&mut self, text: &str, unknown: Label) -> Option<&'static str> {
         let bytes = parse_hex(text).ok()?;
         if unknown == Label::Typed
-            && let Ok(eight) = <[u8; 8]>::try_from(&bytes[..]) {
+            && let Ok(eight) = <[u8; 8]>::try_from(&bytes[..])
+        {
             self.security_values.push(u64::from_be_bytes(eight));
             return Some("security value");
         }
@@ -358,7 +367,10 @@ impl Collection {
                     ));
                 }
                 if b.odd_size {
-                    warnings.push(format!("The backup has {} MB, which is not the size of any console's NAND. It may be cut off.", b.megabytes));
+                    warnings.push(format!(
+                        "The backup has {} MB, which is not the size of any console's NAND. It may be cut off.",
+                        b.megabytes
+                    ));
                 }
                 State::Good(format!("{} MB", b.megabytes))
             }
@@ -388,7 +400,8 @@ impl Collection {
             nand,
             fuses,
             onebl: onebl_state,
-            security_value: security.map_or(State::Missing, |_| State::Good("It is only put to use when a game starts, so it cannot be checked here.".into())),
+            security_value: security
+                .map_or(State::Missing, |_| State::Good("It is only put to use when a game starts, so it cannot be checked here.".into())),
             warnings,
             backup,
             rows,

@@ -78,10 +78,7 @@ fn subtract_family() {
 #[test]
 fn subfe_borrow_chain() {
     // 128-bit 0x1_0000000000000000 - 1 = 0x0_FFFFFFFFFFFFFFFF
-    let t = exec(
-        &[(3, 0), (4, 1), (5, 1), (6, 0)],
-        &[subfc(7, 5, 3), subfe(8, 6, 4)],
-    );
+    let t = exec(&[(3, 0), (4, 1), (5, 1), (6, 0)], &[subfc(7, 5, 3), subfe(8, 6, 4)]);
     assert_eq!(t.gpr[7], u64::MAX);
     assert_eq!(t.gpr[8], 0);
 }
@@ -124,10 +121,7 @@ fn mullwo_overflow() {
 
 #[test]
 fn divide() {
-    let t = exec(
-        &[(3, (-7i64) as u64), (4, 2), (5, 0xFFFF_FFFF)],
-        &[divw(6, 3, 4), divwu(7, 5, 4), divd(8, 3, 4), divdu(9, 3, 4)],
-    );
+    let t = exec(&[(3, (-7i64) as u64), (4, 2), (5, 0xFFFF_FFFF)], &[divw(6, 3, 4), divwu(7, 5, 4), divd(8, 3, 4), divdu(9, 3, 4)]);
     assert_eq!(t.gpr[6] as i64, -3);
     assert_eq!(t.gpr[7], 0x7FFF_FFFF);
     assert_eq!(t.gpr[8] as i64, -3);
@@ -165,10 +159,7 @@ fn andi_records() {
 
 #[test]
 fn shifts_32() {
-    let t = exec(
-        &[(3, 0x8000_0001), (4, 4), (5, 40)],
-        &[slw(6, 3, 4), srw(7, 3, 4), slw(8, 3, 5), sraw(9, 3, 4), srawi(10, 3, 1)],
-    );
+    let t = exec(&[(3, 0x8000_0001), (4, 4), (5, 40)], &[slw(6, 3, 4), srw(7, 3, 4), slw(8, 3, 5), sraw(9, 3, 4), srawi(10, 3, 1)]);
     assert_eq!(t.gpr[6], 0x10);
     assert_eq!(t.gpr[7], 0x0800_0000);
     assert_eq!(t.gpr[8], 0);

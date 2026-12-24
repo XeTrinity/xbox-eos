@@ -370,9 +370,8 @@ impl Builder {
         while n < moves.len() {
             let (d, t) = moves[n];
             let from = (start..self.ops.len()).rev().find(|&p| self.ops[p].d == t);
-            let free = |p: usize| {
-                self.ops[p + 1..].iter().all(|o| o.d != d && ![o.a, o.b, o.c].contains(&d)) && !moves.iter().any(|m| m.1 == d)
-            };
+            let free =
+                |p: usize| self.ops[p + 1..].iter().all(|o| o.d != d && ![o.a, o.b, o.c].contains(&d)) && !moves.iter().any(|m| m.1 == d);
             let Some(p) = from.filter(|&p| t >= TEMP && free(p)) else {
                 n += 1;
                 continue;
@@ -412,7 +411,9 @@ impl Program {
                     Instr::Alu(a) => {
                         // Assume another block reads the scalar result.
                         let next = sh.code[n + 1..range.end].iter().find_map(|i| match i {
-                            Instr::Alu(a) if matches!(a.sop, 1 | 3 | 4 | 26 | 41 | 51..) || a.sop == 50 && (a.smask != 0 || a.sclamp) => Some(true),
+                            Instr::Alu(a) if matches!(a.sop, 1 | 3 | 4 | 26 | 41 | 51..) || a.sop == 50 && (a.smask != 0 || a.sclamp) => {
+                                Some(true)
+                            }
                             Instr::Alu(a) if a.sop != 50 && a.pred.is_none() => Some(false),
                             _ => None,
                         });
@@ -516,7 +517,14 @@ mod tests {
             };
             let (x, y) = (bits(&a), bits(&b));
             let wrong = x.iter().zip(&y).position(|(x, y)| x != y);
-            assert!(wrong.is_none(), "round {round}: slot {:?} {:x} {:x}\n{:#?}", wrong.map(|n| (n / LANES, n % LANES)), x[wrong.unwrap()], y[wrong.unwrap()], sh.code);
+            assert!(
+                wrong.is_none(),
+                "round {round}: slot {:?} {:x} {:x}\n{:#?}",
+                wrong.map(|n| (n / LANES, n % LANES)),
+                x[wrong.unwrap()],
+                y[wrong.unwrap()],
+                sh.code
+            );
             assert_eq!((a.killed, a.pred), (b.killed, b.pred), "round {round}");
         }
         assert!(simple > 10_000, "most instructions should not need the interpreter: {simple}");

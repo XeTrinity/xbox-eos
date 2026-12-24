@@ -121,11 +121,15 @@ fn entry_name(e: &[u8]) -> Option<&[u8]> {
 impl<'a> Volume<'a> {
     pub fn open(disk: &'a mut DiskImage, base: u64) -> Result<Self> {
         let mut h = [0; SECTOR];
-        disk.read(base / SECTOR as u64, &mut h).ok().filter(|_| &h[..4] == b"XTAF")
+        disk.read(base / SECTOR as u64, &mut h)
+            .ok()
+            .filter(|_| &h[..4] == b"XTAF")
             .ok_or_else(|| invalid("the hard drive is not formatted".into()))?;
         let cluster = be32(&h, 8) as usize * SECTOR;
         let good = cluster.is_power_of_two() && cluster >= PAGE as usize && be32(&h, 12) == 1;
-        let Layout { table, data, entries } = Some(cluster).filter(|_| good).and_then(|c| Layout::new(disk, base, c))
+        let Layout { table, data, entries } = Some(cluster)
+            .filter(|_| good)
+            .and_then(|c| Layout::new(disk, base, c))
             .ok_or_else(|| invalid("the hard drive's storage has a layout that is not supported".into()))?;
         let mut raw = vec![0; table as usize];
         disk.read((base + PAGE) / SECTOR as u64, &mut raw)?;
@@ -181,10 +185,12 @@ impl<'a> Volume<'a> {
         }
         let clusters = self.directory(dir)?;
         let entries = clusters.iter().flat_map(|(_, bytes)| bytes.chunks_exact(ENTRY)).take_while(|e| !matches!(e[0], 0 | 0xFF));
-        Ok(entries.filter_map(|e| {
-            let name = String::from_utf8_lossy(entry_name(e)?).into_owned();
-            Some(Item { name, directory: e[1] & DIRECTORY != 0, size: be32(e, 48), first: be32(e, 44), depth })
-        }).collect())
+        Ok(entries
+            .filter_map(|e| {
+                let name = String::from_utf8_lossy(entry_name(e)?).into_owned();
+                Some(Item { name, directory: e[1] & DIRECTORY != 0, size: be32(e, 48), first: be32(e, 44), depth })
+            })
+            .collect())
     }
 
     fn find(&mut self, dir: u32, name: &str) -> Result<Option<Item>> {
@@ -212,7 +218,11 @@ impl<'a> Volume<'a> {
             let mut run = 0;
             let first = at;
             while at == first + run && (run as usize) * self.cluster < left.min(1 << 20) {
-                at = self.fat.get(at as usize).copied().filter(|&next| first != 0 && next != 0)
+                at = self
+                    .fat
+                    .get(at as usize)
+                    .copied()
+                    .filter(|&next| first != 0 && next != 0)
                     .ok_or_else(|| invalid("the hard drive's file table is damaged".into()))?;
                 run += 1;
             }

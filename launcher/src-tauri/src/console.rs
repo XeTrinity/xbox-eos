@@ -73,7 +73,13 @@ impl Console {
 
 /// Start the console, with a disc or without.
 #[tauri::command(async)]
-pub fn play(app: AppHandle, home: State<'_, Home>, console: State<'_, Console>, drives: State<'_, Drives>, disc: Option<PathBuf>) -> Result<(), String> {
+pub fn play(
+    app: AppHandle,
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    drives: State<'_, Drives>,
+    disc: Option<PathBuf>,
+) -> Result<(), String> {
     if drives.busy() {
         return Err("Wait until the work on the hard drive is done.".into());
     }

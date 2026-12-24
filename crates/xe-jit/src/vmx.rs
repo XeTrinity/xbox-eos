@@ -377,7 +377,15 @@ impl Tr<'_, '_> {
             let bytes = self.vcast(I8X16, x);
             let zero = self.vbytes([0; 16]);
             // The half that bits come from, in the place they go to.
-            let next = self.pick(bytes, zero, |g| if left { g + 8 } else if g < 8 { 16 } else { g - 8 });
+            let next = self.pick(bytes, zero, |g| {
+                if left {
+                    g + 8
+                } else if g < 8 {
+                    16
+                } else {
+                    g - 8
+                }
+            });
             let next = self.vcast(I64X2, next);
             let one = self.b.ins().iconst(I8, 1);
             let (main, carry) = if left {
@@ -575,7 +583,15 @@ impl Tr<'_, '_> {
             self.to_halves(v)
         } else {
             let unsigned = |k: usize| kind == d3d::COLOR || k == 3 && matches!(kind, d3d::PACKED32 | d3d::PACKED64);
-            let most = |k: usize| if bits[k] == 0 { 0 } else if unsigned(k) { (1 << bits[k]) - 1 } else { (1 << (bits[k] - 1)) - 1 };
+            let most = |k: usize| {
+                if bits[k] == 0 {
+                    0
+                } else if unsigned(k) {
+                    (1 << bits[k]) - 1
+                } else {
+                    (1 << (bits[k] - 1)) - 1
+                }
+            };
             let hi = self.vwords(std::array::from_fn(|k| d3d::THREE + most(k)));
             let lo = self.vwords(std::array::from_fn(|k| if unsigned(k) { d3d::THREE } else { d3d::THREE - most(k) }));
             let [f, l, h] = [v, lo, hi].map(|x| self.vcast(F32X4, x));
@@ -1003,4 +1019,3 @@ enum Logic {
     Or,
     Xor,
 }
-

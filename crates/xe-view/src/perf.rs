@@ -187,17 +187,34 @@ impl Meter {
         let Some(from) = self.shown.front().map(|f| f.at) else { return "no pictures were shown\n".into() };
         let mut s = String::new();
         let all = self.summaries(from);
-        let _ = writeln!(s, "{:<9}{:>7}{:>8}{:>9}{:>9}{:>9}{:>9}{:>9}", "", "frames", "fps", "median", "1% low", "0.1% low", "worst", "hitches");
+        let _ = writeln!(
+            s,
+            "{:<9}{:>7}{:>8}{:>9}{:>9}{:>9}{:>9}{:>9}",
+            "", "frames", "fps", "median", "1% low", "0.1% low", "worst", "hitches"
+        );
         for (name, m) in ["shown", "made", "console"].iter().zip(all) {
             let _ = writeln!(
                 s,
                 "{name:<9}{:>7}{:>8.1}{:>7.1}ms{:>9.1}{:>9.1}{:>7.1}ms{:>9}",
-                m.frames, m.fps, m.median, fps(m.p99), fps(m.p999), m.worst, m.hitches
+                m.frames,
+                m.fps,
+                m.median,
+                fps(m.p99),
+                fps(m.p999),
+                m.worst,
+                m.hitches
             );
         }
         let delays = Summary::of(self.sound.iter().map(|x| x.1.delay));
         let gaps = self.sound.back().map_or(0, |b| b.1.gaps) - self.sound.front().map_or(0, |a| a.1.gaps);
-        let _ = writeln!(s, "speed {:.1}%, sound {:.0} ms late (99% under {:.0}, worst {:.0}), ran out {gaps} times", 100.0 * self.speed(from), delays.median, delays.p99, delays.worst);
+        let _ = writeln!(
+            s,
+            "speed {:.1}%, sound {:.0} ms late (99% under {:.0}, worst {:.0}), ran out {gaps} times",
+            100.0 * self.speed(from),
+            delays.median,
+            delays.p99,
+            delays.worst
+        );
         let mut late: Vec<&Frame> = self.shown.iter().filter(|f| hitch(f.ms, all[0].median)).collect();
         late.sort_by(|a, b| b.ms.total_cmp(&a.ms));
         for f in late.iter().take(12) {
@@ -211,11 +228,27 @@ impl Meter {
         let Some(from) = self.shown.front().map(|f| f.at) else { return s };
         for f in &self.shown {
             let w = &f.work;
-            let _ = writeln!(s, "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{}", (f.at - from).as_secs_f32(), f.ms, w.ran, w.waited, w.shaders, w.shader_ms, w.blocked_ms, w.compiled);
+            let _ = writeln!(
+                s,
+                "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{}",
+                (f.at - from).as_secs_f32(),
+                f.ms,
+                w.ran,
+                w.waited,
+                w.shaders,
+                w.shader_ms,
+                w.blocked_ms,
+                w.compiled
+            );
         }
         for (a, b) in self.made.iter().zip(self.made.iter().skip(1)) {
             let _ = writeln!(s, "made,{:.4},{:.2},,,,,,", b.at.saturating_duration_since(from).as_secs_f32(), millis(b.at - a.at));
-            let _ = writeln!(s, "console,{:.4},{:.2},,,,,,", b.at.saturating_duration_since(from).as_secs_f32(), (b.console - a.console) as f32 / TICKS);
+            let _ = writeln!(
+                s,
+                "console,{:.4},{:.2},,,,,,",
+                b.at.saturating_duration_since(from).as_secs_f32(),
+                (b.console - a.console) as f32 / TICKS
+            );
         }
         for (at, x) in &self.sound {
             let _ = writeln!(s, "sound,{:.4},{:.1},,,,,,", at.saturating_duration_since(from).as_secs_f32(), x.delay);
@@ -271,7 +304,13 @@ const TEXT: Color32 = Color32::from_rgb(0xe4, 0xe1, 0xda);
 const DIM: Color32 = Color32::from_rgb(0x9a, 0x98, 0x92);
 
 fn rate(ok: bool, fair: bool) -> Color32 {
-    if ok { GOOD } else if fair { FAIR } else { BAD }
+    if ok {
+        GOOD
+    } else if fair {
+        FAIR
+    } else {
+        BAD
+    }
 }
 
 /// Draw the panel at the top right of `area`.
@@ -315,7 +354,13 @@ pub fn draw(p: &egui::Painter, area: egui::Rect, panel: Panel, meter: &Meter) {
     let start = meter.shown.len().saturating_sub(bars);
     for (i, f) in meter.shown.iter().skip(start).enumerate() {
         let x = graph.left() + 2.0 * i as f32 + 1.0;
-        let col = if hitch(f.ms, shown.median) { BAD } else if f.ms > 1.25 * shown.median { FAIR } else { GOOD };
+        let col = if hitch(f.ms, shown.median) {
+            BAD
+        } else if f.ms > 1.25 * shown.median {
+            FAIR
+        } else {
+            GOOD
+        };
         p.vline(x, y(f.ms)..=graph.bottom(), Stroke::new(1.5, col));
     }
     let recent: Vec<&Frame> = meter.shown.iter().filter(|f| f.at >= from).collect();
@@ -327,7 +372,12 @@ pub fn draw(p: &egui::Painter, area: egui::Rect, panel: Panel, meter: &Meter) {
         format!("0.1% low {:.0}   worst {:.0} ms   hitches {} in 10 s", fps(shown.p999), shown.worst, shown.hitches),
         format!("Game's own rate {:.0} fps, 1% low {:.0}", console.fps, fps(console.p99)),
         format!("Emulator {:.1} ms a frame, {:.0}% busy", ran / n, 100.0 * ran / (ran + waited).max(0.1)),
-        format!("Shaders made {:.0} in {:.0} ms   code {:.0}", sum(&|w| w.shaders as f32), sum(&|w| w.shader_ms), sum(&|w| w.compiled as f32)),
+        format!(
+            "Shaders made {:.0} in {:.0} ms   code {:.0}",
+            sum(&|w| w.shaders as f32),
+            sum(&|w| w.shader_ms),
+            sum(&|w| w.compiled as f32)
+        ),
         format!("Behind the graphics card {:.1} ms a frame", sum(&|w| w.blocked_ms) / n),
         format!("Sound ran out {} times", sound.gaps),
     ];

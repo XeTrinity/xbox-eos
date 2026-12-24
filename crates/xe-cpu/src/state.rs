@@ -431,12 +431,24 @@ impl Thread {
 
     /// Set CR field `f` from a signed comparison, plus SO.
     pub fn set_cr_cmp_signed(&mut self, f: u32, a: i64, b: i64) {
-        let c = if a < b { 8 } else if a > b { 4 } else { 2 };
+        let c = if a < b {
+            8
+        } else if a > b {
+            4
+        } else {
+            2
+        };
         self.set_cr_field(f, c | self.xer.so as u32);
     }
 
     pub fn set_cr_cmp_unsigned(&mut self, f: u32, a: u64, b: u64) {
-        let c = if a < b { 8 } else if a > b { 4 } else { 2 };
+        let c = if a < b {
+            8
+        } else if a > b {
+            4
+        } else {
+            2
+        };
         self.set_cr_field(f, c | self.xer.so as u32);
     }
 
@@ -453,7 +465,12 @@ impl Thread {
         }
         s += &format!(
             "pc={:016x} lr={:016x} ctr={:016x} cr={:08x} xer={:08x} msr={:016x}\n",
-            self.pc, self.lr, self.ctr, self.cr, self.xer.to_u64(), self.msr
+            self.pc,
+            self.lr,
+            self.ctr,
+            self.cr,
+            self.xer.to_u64(),
+            self.msr
         );
         s
     }

@@ -43,12 +43,21 @@ pub struct Thing {
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum State {
-    Ready { bytes: u64, free: u64, contents: Vec<Thing>, files: Vec<Node> },
+    Ready {
+        bytes: u64,
+        free: u64,
+        contents: Vec<Thing>,
+        files: Vec<Node>,
+    },
     /// Made before xbox-eos formatted drives itself.
-    Blank { bytes: u64 },
+    Blank {
+        bytes: u64,
+    },
     /// A console has it, and nothing else may touch it.
     InUse,
-    Bad { why: String },
+    Bad {
+        why: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -74,7 +83,13 @@ pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
     let near = beside(home);
     let drive = |path: PathBuf| {
         let mine = attached.as_ref() == Some(&path);
-        Drive { name: name(&path), attached: mine, listed: !near.contains(&path) && s.drives.iter().any(|d| home.join(d) == path), state: if mine && on { State::InUse } else { look_into(&path) }, path }
+        Drive {
+            name: name(&path),
+            attached: mine,
+            listed: !near.contains(&path) && s.drives.iter().any(|d| home.join(d) == path),
+            state: if mine && on { State::InUse } else { look_into(&path) },
+            path,
+        }
     };
     let mut all: Vec<Drive> = known(home, s).into_iter().map(drive).collect();
     all.sort_by_key(|d| !d.attached);
@@ -202,7 +217,10 @@ pub fn install(drive: &Path, files: &[PathBuf], mut progress: impl FnMut(u64, u6
     }
     let mut what = format!("Installed: {}.", done.join(", "));
     if !unlicensed.is_empty() {
-        what += &format!(" No console or profile is named as allowed to play {}, so the console will list that but not start it.", unlicensed.join(", "));
+        what += &format!(
+            " No console or profile is named as allowed to play {}, so the console will list that but not start it.",
+            unlicensed.join(", ")
+        );
     }
     Ok(what)
 }
@@ -300,7 +318,10 @@ mod tests {
             v.commit().unwrap();
         }
         let State::Ready { files, .. } = look_into(&path) else { panic!("not ready") };
-        assert_eq!(files.iter().map(|n| (n.name.as_str(), n.inside.is_some())).collect::<Vec<_>>(), [("name.txt", false), ("Content", true)]);
+        assert_eq!(
+            files.iter().map(|n| (n.name.as_str(), n.inside.is_some())).collect::<Vec<_>>(),
+            [("name.txt", false), ("Content", true)]
+        );
         assert_eq!(files[1].bytes, 8);
 
         let mut told = Vec::new();

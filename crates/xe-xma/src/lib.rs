@@ -11,6 +11,7 @@
 mod bits;
 #[cfg(any(test, feature = "encode"))]
 pub mod encode;
+#[rustfmt::skip]
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -99,10 +100,7 @@ struct Books {
 static BOOKS: LazyLock<Books> = LazyLock::new(|| Books {
     scale: Codebook::new(tables::SCALE.iter().map(|e| e.0)),
     scale_run: Codebook::new(tables::SCALE_RUN.iter().map(|e| e.0)),
-    run: [
-        Codebook::new(tables::RUN_0.iter().map(|e| e.0)),
-        Codebook::new(tables::RUN_1.iter().map(|e| e.0)),
-    ],
+    run: [Codebook::new(tables::RUN_0.iter().map(|e| e.0)), Codebook::new(tables::RUN_1.iter().map(|e| e.0))],
     four: Codebook::new(tables::FOUR.iter().map(|e| e.0)),
     two: Codebook::new(tables::TWO.iter().map(|e| e.0)),
     one: Codebook::new(tables::ONE.iter().map(|e| e.0)),
@@ -189,8 +187,7 @@ pub fn decode(data: &[u8], start: usize, len: usize, format: Format, tail: &Tail
 
     while let Some(at) = channels.iter().map(|c| c.done).min().filter(|&d| d < FRAME) {
         let n = channels.iter().find(|c| c.done == at).map(|c| c.blocks[c.next]).unwrap();
-        let mut here: Vec<&mut Channel> =
-            channels.iter_mut().filter(|c| c.done == at && c.blocks[c.next] == n).collect();
+        let mut here: Vec<&mut Channel> = channels.iter_mut().filter(|c| c.done == at && c.blocks[c.next] == n).collect();
         block(&mut r, n, stereo, format.rate, &mut here)?;
         for c in here {
             let start = at + FRAME / 2;
@@ -231,11 +228,7 @@ fn block_lengths(r: &mut Reader, channels: usize) -> Result<Vec<Vec<usize>>, Bro
                 takes.push(c);
             }
         }
-        let n = if last || !r.bit()? {
-            if last { SMALLEST } else { FRAME }
-        } else {
-            FRAME >> (1 + r.bits(1)?)
-        };
+        let n = if last || !r.bit()? { if last { SMALLEST } else { FRAME } } else { FRAME >> (1 + r.bits(1)?) };
         if at + n > FRAME {
             return Err(Broken("blocks longer than the frame"));
         }
@@ -324,8 +317,7 @@ fn block(r: &mut Reader, n: usize, stereo: bool, rate: u32, channels: &mut [&mut
         }
     }
 
-    let scales: Vec<Scale> =
-        channels.iter_mut().map(|c| scale_factors(r, c, &edges, n, rate)).collect::<Result<_, _>>()?;
+    let scales: Vec<Scale> = channels.iter_mut().map(|c| scale_factors(r, c, &edges, n, rate)).collect::<Result<_, _>>()?;
 
     let mut spectra = [[0.0f32; FRAME]; 2];
     for i in 0..channels.len() {
@@ -393,8 +385,7 @@ fn scale_factors(r: &mut Reader, c: &mut Channel, edges: &[usize], n: usize, rat
                 };
                 let up = r.bit()?;
                 band += skip as usize;
-                *scale.values.get_mut(band).ok_or(Broken("scale factors past the last band"))? +=
-                    if up { size } else { -size };
+                *scale.values.get_mut(band).ok_or(Broken("scale factors past the last band"))? += if up { size } else { -size };
                 band += 1;
             }
             scale

@@ -115,10 +115,7 @@ impl NandImage {
             return Err(format!("{raw_len} bytes is too small to be a NAND image"));
         }
         if !matches!(raw[0], 0xFF | 0x0F) || raw[1] != 0x4F {
-            return Err(format!(
-                "first bytes are {:02X} {:02X}; a 360 NAND starts with FF 4F (retail) or 0F 4F (devkit)",
-                raw[0], raw[1]
-            ));
+            return Err(format!("first bytes are {:02X} {:02X}; a 360 NAND starts with FF 4F (retail) or 0F 4F (devkit)", raw[0], raw[1]));
         }
         // Spare present if the size is a whole number of 528-byte pages and
         // the first pages' EDCs check out.

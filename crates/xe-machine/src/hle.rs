@@ -88,9 +88,10 @@ pub fn find_rsa_verify_all(code: &[u8]) -> Vec<usize> {
         }
         // Walk back to the prologue.
         if let Some(j) = (i.saturating_sub(12)..i).rev().find(|&j| word(j * 4) == MFLR_R12)
-            && !found.contains(&(j * 4)) {
-                found.push(j * 4);
-            }
+            && !found.contains(&(j * 4))
+        {
+            found.push(j * 4);
+        }
     }
     found
 }
@@ -99,12 +100,7 @@ pub fn find_rsa_verify_all(code: &[u8]) -> Vec<usize> {
 pub fn trust_cd_signature_checks(m: &mut Machine, cd: &[u8]) -> Result<u64, String> {
     let off = find_rsa_verify(cd).ok_or("could not find CD's signature check routine")?;
     let pc = CD_EA + off as u64;
-    m.hooks.push(Hook {
-        phys: pc,
-        word: MFLR_R12,
-        kind: HookKind::RsaVerify("CD: RSA signature check (boot ROM key)"),
-        hits: 0,
-    });
+    m.hooks.push(Hook { phys: pc, word: MFLR_R12, kind: HookKind::RsaVerify("CD: RSA signature check (boot ROM key)"), hits: 0 });
     Ok(pc)
 }
 
@@ -119,12 +115,7 @@ pub fn trust_hv_signature_checks(m: &mut Machine) {
         if m.hooks.iter().any(|h| h.phys == phys) {
             continue;
         }
-        m.hooks.push(Hook {
-            phys,
-            word: MFLR_R12,
-            kind: HookKind::RsaVerify("hypervisor: RSA signature check (boot ROM key)"),
-            hits: 0,
-        });
+        m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::RsaVerify("hypervisor: RSA signature check (boot ROM key)"), hits: 0 });
     }
 }
 
@@ -135,8 +126,7 @@ const KERNEL_SIZE: usize = 0x20_0000;
 /// The kernel's `verify(key number, hash, signature)`: the only routine that
 /// begins by keeping r4 and r5 and comparing r3 with 1.
 fn find_disk_verify(code: &[u8]) -> Option<usize> {
-    const START: [Option<u32>; 6] =
-        [Some(MFLR_R12), None, Some(0x9421_FF90), Some(0x7C9E_2378), Some(0x7CBD_2B78), Some(0x2B03_0001)];
+    const START: [Option<u32>; 6] = [Some(MFLR_R12), None, Some(0x9421_FF90), Some(0x7C9E_2378), Some(0x7CBD_2B78), Some(0x2B03_0001)];
     let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect();
     words.windows(START.len()).position(|w| w.iter().zip(START).all(|(&w, s)| s.is_none_or(|s| s == w))).map(|i| 4 * i)
 }
@@ -264,10 +254,7 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
             }
             skip(m, t, idx);
             if m.hooks[idx].hits <= 8 {
-                m.hle_log.push((
-                    m.icount,
-                    format!("{what}: no ROM key, reported as passed (trusting the user's own dump)"),
-                ));
+                m.hle_log.push((m.icount, format!("{what}: no ROM key, reported as passed (trusting the user's own dump)")));
             }
         }
     }

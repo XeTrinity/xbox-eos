@@ -366,8 +366,26 @@ fn ext_csd(size: usize) -> Vec<u8> {
 }
 
 xe_state::state!(Emmc {
-    block, argument, command, response, host_control, clock, status, status_enable, signal_enable, descriptors, vendor, blocks, buffer, at,
-    target, irq_request, commands, read_bytes, written_bytes, failed,
+    block,
+    argument,
+    command,
+    response,
+    host_control,
+    clock,
+    status,
+    status_enable,
+    signal_enable,
+    descriptors,
+    vendor,
+    blocks,
+    buffer,
+    at,
+    target,
+    irq_request,
+    commands,
+    read_bytes,
+    written_bytes,
+    failed,
 });
 
 #[cfg(test)]

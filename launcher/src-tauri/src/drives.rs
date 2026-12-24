@@ -88,7 +88,11 @@ pub fn make_drive(home: State<'_, Home>, console: State<'_, Console>, name: Stri
     if console.on() {
         return Ok(());
     }
-    let attach = |s: &mut Settings| if s.drive.is_none() { s.attach(&home.0, Some(&path)) };
+    let attach = |s: &mut Settings| {
+        if s.drive.is_none() {
+            s.attach(&home.0, Some(&path))
+        }
+    };
     Settings::change(&home.0, attach).map(drop)
 }
 

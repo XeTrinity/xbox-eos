@@ -175,7 +175,14 @@ impl App {
         self.told.clear();
         self.menu = false;
         self.moved = Instant::now();
-        self.console.start(Launch { boot: self.boot(), resume, paused: self.options.paused, parallel, card, script: self.options.script.clone() });
+        self.console.start(Launch {
+            boot: self.boot(),
+            resume,
+            paused: self.options.paused,
+            parallel,
+            card,
+            script: self.options.script.clone(),
+        });
     }
 
     fn say(&mut self, text: impl Into<String>, bad: bool) {
@@ -378,7 +385,9 @@ impl App {
             return;
         }
         self.console.shown_at = self.console.paint(ui, rect, dim);
-        if self.console.cover.is_none() && let Some(m) = self.console.meter() {
+        if self.console.cover.is_none()
+            && let Some(m) = self.console.meter()
+        {
             crate::perf::draw(ui.painter(), rect.with_min_y(rect.top() + covered), self.options.stats, &m);
         }
         if self.console.shown_at.is_none() {
@@ -530,10 +539,15 @@ impl App {
         let at = egui::Area::new(egui::Id::unique("toast")).anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0));
         let r = at.order(egui::Order::Tooltip).show(ctx, |ui| {
             let edge = egui::Stroke::new(1.0, if t.bad { BAD } else { LINE });
-            egui::Frame::new().fill(theme::RAISED).stroke(edge).corner_radius(theme::CORNER).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_max_width(560.0_f32.min(ctx.content_rect().width() - 80.0));
-                ui.label(&t.text);
-            });
+            egui::Frame::new()
+                .fill(theme::RAISED)
+                .stroke(edge)
+                .corner_radius(theme::CORNER)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(560.0_f32.min(ctx.content_rect().width() - 80.0));
+                    ui.label(&t.text);
+                });
         });
         if r.response.interact(Sense::click()).clicked() {
             self.toast = None;
@@ -609,7 +623,9 @@ fn explain(why: &str, never_started: bool, gone: Option<Gone>) -> (&'static str,
             "The 1BL key is missing or wrong, so the first bootloader stays closed."
         } else if let Some(gone) = gone {
             match gone {
-                Gone::Drive => "Its hard drive is not where it was. Attach another one on the launcher's page \"Hard drives\", or take it out.",
+                Gone::Drive => {
+                    "Its hard drive is not where it was. Attach another one on the launcher's page \"Hard drives\", or take it out."
+                }
                 Gone::Disc => "The disc image is not where it was.",
                 Gone::Files => "One of its files is not where it was. The launcher's page \"Console files\" says which.",
             }

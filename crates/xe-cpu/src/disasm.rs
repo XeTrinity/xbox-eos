@@ -343,7 +343,13 @@ fn op31(i: Insn) -> String {
         982 => format!("icbi r{ra}, r{rb}"),
         1014 if rt == 1 => format!("dcbz128 r{ra}, r{rb}"),
         1014 => format!("dcbz r{ra}, r{rb}"),
-        598 => if rt & 1 != 0 { "lwsync".into() } else { "sync".into() },
+        598 => {
+            if rt & 1 != 0 {
+                "lwsync".into()
+            } else {
+                "sync".into()
+            }
+        }
         854 => "eieio".into(),
         306 => format!("tlbie r{rb}"),
         274 => format!("tlbiel r{rb}"),

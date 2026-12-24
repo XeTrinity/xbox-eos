@@ -17,9 +17,7 @@ use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::{CondCode, FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I8X16, I16, I32, I64};
-use cranelift_codegen::ir::{
-    self, AbiParam, AliasRegion, AliasRegionData, InstBuilder, MemFlagsData, Signature, Value,
-};
+use cranelift_codegen::ir::{self, AbiParam, AliasRegion, AliasRegionData, InstBuilder, MemFlagsData, Signature, Value};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use xe_cpu::insn::{Insn, mask64};
@@ -58,23 +56,14 @@ fn var_type(v: usize) -> ir::Type {
 fn spr_storage(n: u32) -> bool {
     matches!(
         n,
-        spr::VRSAVE
-            | spr::SPRG0..=spr::SPRG3
-            | spr::SRR0
-            | spr::SRR1
-            | spr::HSRR0
-            | spr::HSRR1
-            | spr::HSPRG0
-            | spr::HSPRG1
-            | spr::DAR
-            | spr::DSISR
+        spr::VRSAVE | spr::SPRG0
+            ..=spr::SPRG3 | spr::SRR0 | spr::SRR1 | spr::HSRR0 | spr::HSRR1 | spr::HSPRG0 | spr::HSPRG1 | spr::DAR | spr::DSISR
     )
 }
 
 /// Whether a write leaves everything a region relies on alone.
 pub fn mtspr_is_plain(n: u32) -> bool {
-    spr_storage(n)
-        || matches!(n, spr::LR | spr::CTR | spr::XER | spr::DEC | spr::HDEC | spr::TLB_INDEX | spr::TLB_RPN)
+    spr_storage(n) || matches!(n, spr::LR | spr::CTR | spr::XER | spr::DEC | spr::HDEC | spr::TLB_INDEX | spr::TLB_RPN)
 }
 
 /// The operands of the last comparison into a CR field, so that a branch
@@ -879,11 +868,8 @@ impl Tr<'_, '_> {
     }
 
     fn compare(&mut self, field: usize, signed: bool, a: Value, b: Value) {
-        let (lt, gt) = if signed {
-            (IntCC::SignedLessThan, IntCC::SignedGreaterThan)
-        } else {
-            (IntCC::UnsignedLessThan, IntCC::UnsignedGreaterThan)
-        };
+        let (lt, gt) =
+            if signed { (IntCC::SignedLessThan, IntCC::SignedGreaterThan) } else { (IntCC::UnsignedLessThan, IntCC::UnsignedGreaterThan) };
         let lt = self.b.ins().icmp(lt, a, b);
         let gt = self.b.ins().icmp(gt, a, b);
         let c = self.three_way(lt, gt);
@@ -1980,7 +1966,8 @@ impl Tr<'_, '_> {
     /// XO-form arithmetic. None if `i` is something else.
     fn arith(&mut self, i: Insn) -> Option<bool> {
         let xo = i.xo10() & 0x1FF;
-        if !matches!(xo, 266 | 10 | 138 | 234 | 202 | 40 | 8 | 136 | 232 | 200 | 104 | 235 | 233 | 75 | 11 | 73 | 9 | 491 | 459 | 489 | 457) {
+        if !matches!(xo, 266 | 10 | 138 | 234 | 202 | 40 | 8 | 136 | 232 | 200 | 104 | 235 | 233 | 75 | 11 | 73 | 9 | 491 | 459 | 489 | 457)
+        {
             return None;
         }
         if i.oe() {

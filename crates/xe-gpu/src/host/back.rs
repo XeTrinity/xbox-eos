@@ -41,21 +41,41 @@ pub struct Batch {
 
 pub enum Work {
     /// Memory has new content there.
-    Write { at: usize, data: Range<usize> },
+    Write {
+        at: usize,
+        data: Range<usize>,
+    },
     /// The next pipeline, once it is built.
     Pipeline(Receiver<Pipeline>),
     Draw(Box<Draw>),
     /// Copy from a surface to memory.
-    Resolve { from: target::Key, rows: (u32, u32), to: Range<usize>, words: Range<usize>, groups: (u32, u32) },
+    Resolve {
+        from: target::Key,
+        rows: (u32, u32),
+        to: Range<usize>,
+        words: Range<usize>,
+        groups: (u32, u32),
+    },
     /// Clear part of a surface.
-    Fill { key: target::Key, rows: (u32, u32), words: Range<usize>, groups: (u32, u32) },
+    Fill {
+        key: target::Key,
+        rows: (u32, u32),
+        words: Range<usize>,
+        groups: (u32, u32),
+    },
     /// Samples count from here on.
     Count,
     CountFrom(u32),
     /// Reply how many samples have passed, without waiting for it.
     Report(Sender<Count>),
     LoadEdram(Vec<u32>),
-    Show { from: (usize, usize), words: Range<usize>, groups: (u32, u32), picture: TextureView, done: Box<dyn FnOnce() + Send> },
+    Show {
+        from: (usize, usize),
+        words: Range<usize>,
+        groups: (u32, u32),
+        picture: TextureView,
+        done: Box<dyn FnOnce() + Send>,
+    },
     /// Do not sit on what has been recorded.
     Submit,
     Read(What, Sender<Vec<u8>>),
@@ -148,7 +168,9 @@ type Attachments = ([Option<usize>; 4], Option<usize>);
 
 impl Core {
     fn new(card: Card) -> Core {
-        let buffer = |label, size, usage| card.device.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let buffer = |label, size, usage| {
+            card.device.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
         let copy = BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
         Core {
             mem: buffer("memory", MEMORY, BufferUsages::STORAGE | copy),
@@ -350,7 +372,13 @@ impl Core {
         staging.get_mapped_range(..).expect("reading back from the graphics card").to_vec()
     }
 
-    fn dispatch(&mut self, (layout, pipeline): &(BindGroupLayout, ComputePipeline), words: &[u32], last: Option<BindingResource>, groups: (u32, u32)) {
+    fn dispatch(
+        &mut self,
+        (layout, pipeline): &(BindGroupLayout, ComputePipeline),
+        words: &[u32],
+        last: Option<BindingResource>,
+        groups: (u32, u32),
+    ) {
         let offset = self.uniform(words);
         self.main();
         let mut resources = vec![self.edram.as_entire_binding(), self.window()];
@@ -689,7 +717,8 @@ pub fn compute(d: &Device, layout: &BindGroupLayout, text: &str, name: &str) -> 
 }
 
 pub fn compute_with(d: &Device, layout: &BindGroupLayout, module: &ShaderModule, name: &str) -> ComputePipeline {
-    let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+    let layout =
+        d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
     d.create_compute_pipeline(&ComputePipelineDescriptor {
         label: Some(name),
         layout: Some(&layout),

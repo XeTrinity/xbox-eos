@@ -151,7 +151,8 @@ impl Package {
                 left -= piece.len() as u64;
                 match &disc.pieces {
                     Pieces::Stream => self.data.read_exact(&mut piece)?,
-                    Pieces::Directory(d) => File::open(d.join(&name)).and_then(|mut f| f.read_exact(&mut piece))
+                    Pieces::Directory(d) => File::open(d.join(&name))
+                        .and_then(|mut f| f.read_exact(&mut piece))
                         .map_err(|e| Error::new(e.kind(), format!("{}: {e}", d.join(&name).display())))?,
                 }
                 expect = check(&piece, &expect).ok_or_else(|| invalid(format!("{name} of the package is damaged")))?;

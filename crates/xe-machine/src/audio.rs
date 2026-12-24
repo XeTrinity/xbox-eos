@@ -73,13 +73,9 @@ impl Channel {
     }
 
     fn asserted(&self) -> bool {
-        [
-            (status::LAST_DONE, control::LAST_IRQ),
-            (status::FIFO, control::FIFO_IRQ),
-            (status::DONE, control::DONE_IRQ),
-        ]
-        .iter()
-        .any(|&(s, c)| self.status & s != 0 && self.control & c != 0)
+        [(status::LAST_DONE, control::LAST_IRQ), (status::FIFO, control::FIFO_IRQ), (status::DONE, control::DONE_IRQ)]
+            .iter()
+            .any(|&(s, c)| self.status & s != 0 && self.control & c != 0)
     }
 
     fn read(&self, reg: u64) -> u32 {
@@ -156,7 +152,9 @@ impl Channel {
             self.left -= n * FRAME_BYTES;
             // An empty buffer still takes a frame, so a ring of them ends.
             frames -= n.max(1) as u64;
-            if n == 0 && let Some(out) = &mut out {
+            if n == 0
+                && let Some(out) = &mut out
+            {
                 out.push([0; 2]);
             }
             if self.left == 0 {

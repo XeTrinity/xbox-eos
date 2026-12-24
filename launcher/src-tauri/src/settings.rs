@@ -133,7 +133,12 @@ impl Controls {
     fn of(s: &Settings) -> Controls {
         let key = |k: &str| Named { name: k.into(), label: controls::key_label(k).into() };
         let button = |b: &str| BUTTONS.iter().find(|x| x.0 == b).map(|x| Named { name: x.0.into(), label: x.1.into() });
-        let bound = |c: &Control| Bound { id: c.id, name: c.name, keys: c.keys(s).into_iter().map(key).collect(), button: c.button(s).and_then(button) };
+        let bound = |c: &Control| Bound {
+            id: c.id,
+            name: c.name,
+            keys: c.keys(s).into_iter().map(key).collect(),
+            button: c.button(s).and_then(button),
+        };
         Controls {
             controls: CONTROLS.iter().map(bound).collect(),
             changed: !(s.keys.is_empty() && s.buttons.is_empty()),

@@ -139,10 +139,7 @@ impl Shader {
         let mut group = 0;
         while group < end {
             let w = &words[group * 3..group * 3 + 3];
-            let pair = [
-                w[0] as u64 | (w[1] as u64 & 0xFFFF) << 32,
-                (w[1] >> 16) as u64 | (w[2] as u64) << 16,
-            ];
+            let pair = [w[0] as u64 | (w[1] as u64 & 0xFFFF) << 32, (w[1] >> 16) as u64 | (w[2] as u64) << 16];
             for c in pair {
                 let cf = s.decode_cf(c);
                 if let Cf::Exec { addr, count, .. } = cf {

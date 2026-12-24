@@ -212,7 +212,9 @@ fn main() {
         Ok(Box::new(app::App::new(cc, options, card)) as Box<dyn eframe::App>)
     });
     if let Err(e) = eframe::run_native("xbox-eos", native, made) {
-        fail(&format!("The window could not be opened: {e}\n\nxbox-eos needs a graphics card with Vulkan or Direct3D 12, and a current driver."));
+        fail(&format!(
+            "The window could not be opened: {e}\n\nxbox-eos needs a graphics card with Vulkan or Direct3D 12, and a current driver."
+        ));
     }
 }
 

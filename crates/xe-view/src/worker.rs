@@ -299,7 +299,8 @@ impl Session {
                 usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            let new = Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Card(texture.create_view(&Default::default())) });
+            let new =
+                Arc::new(Screen { width: f.width, height: f.height, picture: Picture::Card(texture.create_view(&Default::default())) });
             self.pictures.push(new.clone());
             new
         });
@@ -338,12 +339,7 @@ fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String>
 
 /// Start a session. On failure show why and try again at each restart
 /// request; None when the window has closed.
-fn start_or_wait(
-    cfg: &Config,
-    rx: &Receiver<Cmd>,
-    shared: &Mutex<Snapshot>,
-    shown: &Shown,
-) -> Option<Session> {
+fn start_or_wait(cfg: &Config, rx: &Receiver<Cmd>, shared: &Mutex<Snapshot>, shown: &Shown) -> Option<Session> {
     loop {
         match start(cfg) {
             Ok(s) => return Some(s),
@@ -607,14 +603,7 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         };
         code.push((ea, w, text));
     }
-    let flow = m
-        .trace
-        .iter()
-        .rev()
-        .take(18)
-        .rev()
-        .map(|&(_, pc, w)| (pc, w, xe_cpu::disasm::disasm(pc, w)))
-        .collect();
+    let flow = m.trace.iter().rev().take(18).rev().map(|&(_, pc, w)| (pc, w, xe_cpu::disasm::disasm(pc, w))).collect();
     let mut hot: Vec<(u64, u64, u64)> = m.soc.mmio_counts.iter().map(|(&p, &(r, w))| (p, r, w)).collect();
     hot.sort_by_key(|&(_, r, w)| std::cmp::Reverse(r + w));
     hot.truncate(8);
@@ -663,7 +652,12 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             .cpus
             .iter()
             .enumerate()
-            .map(|(t, c)| ThreadView { running: c.running, pc: c.pc, stage: Stage::of(c.pc, m.ifetch_phys(t, c.pc), c.msr), icount: c.icount })
+            .map(|(t, c)| ThreadView {
+                running: c.running,
+                pc: c.pc,
+                stage: Stage::of(c.pc, m.ifetch_phys(t, c.pc), c.msr),
+                icount: c.icount,
+            })
             .collect(),
         uart: String::from_utf8_lossy(&m.soc.uart_out[m.soc.uart_out.len().saturating_sub(2000)..]).into_owned(),
         plugged: m.soc.usb.plugged(),

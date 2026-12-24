@@ -72,10 +72,34 @@ fn class(d: u64) -> u32 {
     let frac = d & 0x000F_FFFF_FFFF_FFFF;
     match (exp, frac) {
         (0x7FF, f) if f != 0 => 0x11,
-        (0x7FF, _) => if neg { 0x09 } else { 0x05 },
-        (0, 0) => if neg { 0x12 } else { 0x02 },
-        (0, _) => if neg { 0x18 } else { 0x14 },
-        _ => if neg { 0x08 } else { 0x04 },
+        (0x7FF, _) => {
+            if neg {
+                0x09
+            } else {
+                0x05
+            }
+        }
+        (0, 0) => {
+            if neg {
+                0x12
+            } else {
+                0x02
+            }
+        }
+        (0, _) => {
+            if neg {
+                0x18
+            } else {
+                0x14
+            }
+        }
+        _ => {
+            if neg {
+                0x08
+            } else {
+                0x04
+            }
+        }
     }
 }
 

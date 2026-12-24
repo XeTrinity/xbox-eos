@@ -73,7 +73,11 @@ fn crypt(key: &[u8; 16], data: &[u8], encrypt: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for b in data.as_chunks::<8>().0 {
         let mut x = if encrypt { xor(*b, last) } else { *b }.into();
-        if encrypt { cipher.encrypt_block(&mut x) } else { cipher.decrypt_block(&mut x) }
+        if encrypt {
+            cipher.encrypt_block(&mut x)
+        } else {
+            cipher.decrypt_block(&mut x)
+        }
         let x: Block = x.into();
         out.extend(if encrypt { x } else { xor(x, last) });
         last = if encrypt { x } else { *b };
@@ -236,7 +240,10 @@ mod tests {
         let hex = |h| xe_crypto::parse_hex(h).unwrap();
         let mut first = hex("094000001C11D11CD6EF66637669C833DFF07ACD5080402F83E7B9ADF5DA763C1620");
         assert_eq!(s.challenge(&first), Some(()));
-        assert_eq!(xe_crypto::hex(&s.answer), "494C000028123222FFD0D35FBDA3CF67628C502FA3052AB92212F670EB907819081EDE15EB7D6C4C4BA5181FB429");
+        assert_eq!(
+            xe_crypto::hex(&s.answer),
+            "494C000028123222FFD0D35FBDA3CF67628C502FA3052AB92212F670EB907819081EDE15EB7D6C4C4BA5181FB429"
+        );
         assert_eq!(s.verify(&hex("09410000103EF0BEC0565504C1146C4AFF2D8BC9C115")), Some(()));
         assert_eq!(xe_crypto::hex(&s.answer), "494C000010972E4C1D6A85E8AC020C3B08F1A927C6C7");
         // A wrong signature, with the checksum still right.

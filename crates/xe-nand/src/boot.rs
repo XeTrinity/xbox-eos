@@ -127,13 +127,8 @@ pub fn derive(parent: &[u8; 16], salt: &[u8; 16], cpu_key: Option<&[u8; 16]>) ->
 /// instructions (over a short window) the disassembler recognizes as
 /// common, valid encodings. Real code scores near 1.0, random bytes ~0.3.
 pub fn code_score(buf: &[u8], off: usize) -> f64 {
-    let words: Vec<u32> = buf
-        .get(off..)
-        .unwrap_or(&[])
-        .chunks_exact(4)
-        .take(48)
-        .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
-        .collect();
+    let words: Vec<u32> =
+        buf.get(off..).unwrap_or(&[]).chunks_exact(4).take(48).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
     if words.is_empty() {
         return 0.0;
     }
@@ -149,8 +144,7 @@ fn plausible_insn(w: u32) -> bool {
     // Opcodes common in boot code; rare ones (tdi, mulli...) count against.
     matches!(
         w >> 26,
-        10 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 24 | 25 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 36 | 37 | 38 | 40 | 44
-            | 58 | 62
+        10 | 11 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 24 | 25 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 36 | 37 | 38 | 40 | 44 | 58 | 62
     )
 }
 
@@ -254,17 +248,9 @@ pub fn walk_chain(
                 l.key_source = Some(src);
                 l.decrypted = Some(dec);
                 l.score = score;
-                parents.push(ParentKey {
-                    name: format!("{}#{i} key", l.header.name()),
-                    key,
-                    header: Some(header_context(&l.raw)),
-                });
+                parents.push(ParentKey { name: format!("{}#{i} key", l.header.name()), key, header: Some(header_context(&l.raw)) });
             }
-            None => notes.push(format!(
-                "{} at {:#x}: no candidate key produced plausible code",
-                l.header.name(),
-                l.offset
-            )),
+            None => notes.push(format!("{} at {:#x}: no candidate key produced plausible code", l.header.name(), l.offset)),
         }
     }
     Chain { loaders, notes }

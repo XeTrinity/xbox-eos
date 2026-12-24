@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use xe_cpu::Bus;
 use xe_crypto::sha1;
-use xe_machine::disk_image::DiskImage;
 use xe_machine::disc::Disc;
+use xe_machine::disk_image::DiskImage;
 use xe_machine::fatx::{self, STORAGE, Volume};
 use xe_machine::package::Package;
 use xe_machine::{Soc, State, dvd_auth, sata};

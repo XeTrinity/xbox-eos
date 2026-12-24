@@ -109,7 +109,13 @@ impl Shelf {
 }
 
 pub fn open_folder(path: &Path) {
-    let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     let _ = std::process::Command::new(program).arg(path).spawn();
 }
 

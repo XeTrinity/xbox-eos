@@ -142,7 +142,13 @@ impl Cache {
             index.write_all(id)?;
         }
         index.seek(SeekFrom::End(0))?;
-        Ok(Some(Cache { path: dir.join("code"), files: Mutex::new(Files { code, index, end }), ahead: OnceLock::new(), old: end, known: Mutex::new(known) }))
+        Ok(Some(Cache {
+            path: dir.join("code"),
+            files: Mutex::new(Files { code, index, end }),
+            ahead: OnceLock::new(),
+            old: end,
+            known: Mutex::new(known),
+        }))
     }
 
     fn reader(&self) -> Option<File> {
@@ -152,7 +158,9 @@ impl Cache {
     /// Reads what will be wanted before it is.
     pub fn read_ahead(&self) {
         let mut data = Vec::new();
-        if let Some(f) = self.reader() && f.take(self.old.min(AHEAD)).read_to_end(&mut data).is_ok() {
+        if let Some(f) = self.reader()
+            && f.take(self.old.min(AHEAD)).read_to_end(&mut data).is_ok()
+        {
             let _ = self.ahead.set(data);
         }
     }

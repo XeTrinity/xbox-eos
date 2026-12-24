@@ -104,7 +104,8 @@ impl Game {
             let blocks = layer_end.checked_sub(first)?.checked_add(1)?.checked_mul(2)?;
             (start.checked_add(blocks)? <= image_blocks).then_some((start, blocks))
         };
-        let (start, blocks) = place().ok_or_else(|| bad("the security sector is not from this disc, or the image is not of the whole disc"))?;
+        let (start, blocks) =
+            place().ok_or_else(|| bad("the security sector is not from this disc, or the image is not of the whole disc"))?;
         Ok(Game { sector, start, blocks, made: Vec::new(), questions: None })
     }
 
@@ -189,7 +190,8 @@ impl Game {
         dvd_auth::decrypt(key, [0; 16], &mut table[..TABLE_SECRET]);
         let four = |b: &[u8]| b.try_into().unwrap();
         let entries = table.chunks_exact(12).take(self.sector[COUNT] as usize);
-        let questions: Vec<_> = entries.map(|e| Question { kind: e[0], id: e[1], asked: four(&e[4..8]), answer: four(&e[8..12]) }).collect();
+        let questions: Vec<_> =
+            entries.map(|e| Question { kind: e[0], id: e[1], asked: four(&e[4..8]), answer: four(&e[8..12]) }).collect();
         questions.iter().all(|q| known(q.kind)).then_some(questions)
     }
 

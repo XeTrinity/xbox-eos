@@ -160,7 +160,9 @@ const START: u8 = 0x80;
 pub enum Found {
     Code(Compiled),
     /// Not compiled; `hot` says it is time to ask for it.
-    None { hot: bool },
+    None {
+        hot: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -267,7 +269,9 @@ impl Queue {
             if let Some(job) = w.loads.pop_front().or_else(|| w.reads.pop_front()).or_else(|| w.compiles.pop_front()) {
                 return Some(job);
             }
-            if w.sparing < self.sparing && let Some(job) = w.spares.pop_front() {
+            if w.sparing < self.sparing
+                && let Some(job) = w.spares.pop_front()
+            {
                 w.sparing += 1;
                 return Some(job);
             }
@@ -617,7 +621,9 @@ impl Jit {
 
     /// Help the compiler threads load what the cache has.
     fn load(&mut self) {
-        while self.loading != 0 && let Some(job) = self.queue.load() {
+        while self.loading != 0
+            && let Some(job) = self.queue.load()
+        {
             let (loaded, lost): (Vec<_>, Vec<_>) = job.parts.into_iter().partition(|p| {
                 let d = self.loader.load(true, job.links, p, &job.words);
                 d.map(|d| self.take(d)).is_some()
@@ -827,7 +833,12 @@ struct Compiler {
 
 impl Compiler {
     fn new(isa: OwnedTargetIsa, kept: Arc<Kept>) -> Self {
-        Compiler { isa, fctx: FunctionBuilderContext::new(), cctx: cranelift_codegen::Context::new(), loader: Loader { kept, reader: None } }
+        Compiler {
+            isa,
+            fctx: FunctionBuilderContext::new(),
+            cctx: cranelift_codegen::Context::new(),
+            loader: Loader { kept, reader: None },
+        }
     }
 
     fn compile(&mut self, job: &Job, part: &Part) -> Done {
@@ -1005,11 +1016,6 @@ unsafe extern "C" fn interpret(ctx: *mut Ctx, w: u32) -> u32 {
         ctx.halt = Some(h);
         return 2;
     }
-    let go = t.pc == next
-        && Mode::of(t) == ctx.mode
-        && t.event.is_none()
-        && !t.yield_hint
-        && !t.interrupt_due()
-        && !bus.attention();
+    let go = t.pc == next && Mode::of(t) == ctx.mode && t.event.is_none() && !t.yield_hint && !t.interrupt_due() && !bus.attention();
     !go as u32
 }

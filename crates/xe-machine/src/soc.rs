@@ -180,11 +180,7 @@ impl Soc {
             // before this. Narrowed into real devices as their behavior is
             // learned.
             latch_regions: vec![
-                (
-                    phys::FUSES + phys::FUSES_SIZE,
-                    0x200_0010_0000 - (phys::FUSES + phys::FUSES_SIZE),
-                    "on-die registers above the fuses",
-                ),
+                (phys::FUSES + phys::FUSES_SIZE, 0x200_0010_0000 - (phys::FUSES + phys::FUSES_SIZE), "on-die registers above the fuses"),
                 (phys::SOC_PREFIX | phys::IO_LOW, phys::IO_SIZE, "I/O space"),
             ],
             latches: BTreeMap::new(),
@@ -399,7 +395,11 @@ impl Soc {
             self.check_watch(a.addr, &a.value.to_be_bytes()[8 - a.size.min(8)..]);
         }
         let c = self.mmio_counts.entry(a.addr & !0xFFF).or_default();
-        if a.write { c.1 += 1 } else { c.0 += 1 }
+        if a.write {
+            c.1 += 1
+        } else {
+            c.0 += 1
+        }
         if self.mmio_log.len() == Self::MMIO_LOG_LEN {
             self.mmio_log.pop_front();
         }
@@ -584,7 +584,13 @@ impl Soc {
                 v
             } else {
                 let v = self.iic.read(reg);
-                let part = if size == 8 { v } else if addr & 4 != 0 { v & 0xFFFF_FFFF } else { v >> 32 };
+                let part = if size == 8 {
+                    v
+                } else if addr & 4 != 0 {
+                    v & 0xFFFF_FFFF
+                } else {
+                    v >> 32
+                };
                 buf.copy_from_slice(&part.to_be_bytes()[8 - size..]);
                 v
             };
