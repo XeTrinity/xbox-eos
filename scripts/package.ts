@@ -1,4 +1,5 @@
 // Makes the download for Windows: bun scripts/package.ts
+// With --from DIR it takes the programs from there instead of building them.
 // Needs cargo-about (https://github.com/EmbarkStudios/cargo-about).
 import { cp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -31,17 +32,21 @@ const licenses = async (manifest: string) => {
 const consoleLicenses = await licenses("crates/xe-view/Cargo.toml");
 const launcherLicenses = await licenses("launcher/src-tauri/Cargo.toml");
 
-await $`cargo build --profile dist --workspace --locked`;
 await $`bun install --frozen-lockfile`.cwd(launcher);
-await $`bun tauri build --no-bundle -- --locked`.cwd(launcher);
+const from = process.argv[2] === "--from" ? process.argv[3] : undefined;
+if (process.argv.length > 2 && !from) throw new Error("Usage: bun scripts/package.ts [--from DIR]");
+if (!from) {
+  await $`cargo build --profile dist -p xe-view --locked`;
+  await $`bun tauri build --no-bundle -- --locked`.cwd(launcher);
+}
 
 const name = `xbox-eos-${version}-windows-x64`;
 const out = join(root, "target/package");
 const dir = join(out, name);
 await rm(out, { recursive: true, force: true });
 await mkdir(dir, { recursive: true });
-await cp(join(launcher, "src-tauri/target/release/xbox-eos.exe"), join(dir, "xbox-eos.exe"));
-await cp(join(root, "target/dist/xe-view.exe"), join(dir, "xe-view.exe"));
+await cp(join(from ?? join(launcher, "src-tauri/target/release"), "xbox-eos.exe"), join(dir, "xbox-eos.exe"));
+await cp(join(from ?? join(root, "target/dist"), "xe-view.exe"), join(dir, "xe-view.exe"));
 await cp(join(root, "LICENSE"), join(dir, "LICENSE.txt"));
 
 const { dependencies } = await Bun.file(join(launcher, "package.json")).json();

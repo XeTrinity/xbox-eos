@@ -20,6 +20,7 @@ codegen-units = 16
 
 [profile.dist]
 inherits = "release"
+debug = false
 lto = "thin"
 
 [profile.dev]
