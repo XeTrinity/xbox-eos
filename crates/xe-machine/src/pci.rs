@@ -105,6 +105,12 @@ impl Pci {
         Pci { funcs }
     }
 
+    pub fn set_revision(&mut self, bus: u8, dev: u8, revision: u8) {
+        for f in self.funcs.iter_mut().filter(|f| (f.desc.bus, f.desc.dev) == (bus, dev)) {
+            f.cfg[8] = revision;
+        }
+    }
+
     pub fn handles(addr: u64) -> bool {
         (BASE..BASE + SIZE).contains(&addr)
     }

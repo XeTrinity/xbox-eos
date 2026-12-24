@@ -6,7 +6,7 @@ everything goes in `user/`, which git ignores.
 
 | File | Needed for |
 |---|---|
-| `user/nand.bin` | Everything. A raw dump, with or without spare data. |
+| `user/nand.bin` | Everything. A raw dump, with or without spare data. From a console with 4 GB inside, exactly the first 48 MB. |
 | `user/keys.toml` | Keyvault and boot chain decryption |
 | `user/fuses.txt` | `xeos boot`: the fuse rows the boot code reads |
 

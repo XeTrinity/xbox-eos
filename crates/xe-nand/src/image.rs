@@ -5,6 +5,8 @@ pub const PAGE: usize = 0x200;
 pub const SPARE: usize = 0x10;
 pub const RAW_PAGE: usize = PAGE + SPARE;
 
+const EMMC_SYSTEM: usize = 48 << 20;
+
 /// How the 16 spare bytes of each page are laid out. Differs by flash
 /// controller and chip generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +151,13 @@ impl NandImage {
         self.spare.is_some()
     }
 
+    /// Whether the console keeps its system on an eMMC chip instead of raw
+    /// NAND. Such a chip has no spare data, and its first 48 MB are the system;
+    /// no raw NAND has that size.
+    pub fn is_emmc(&self) -> bool {
+        self.spare.is_none() && self.data.len() == EMMC_SYSTEM
+    }
+
     pub fn page_count(&self) -> usize {
         self.data.len() / PAGE
     }
@@ -226,6 +235,18 @@ mod tests {
         let mut s2 = spare;
         s2[3] ^= 0x80;
         assert!(!edc_ok(&data, &s2));
+    }
+
+    #[test]
+    fn emmc_is_told_by_its_size() {
+        let image = |len| {
+            let mut raw = vec![0; len];
+            raw[..2].copy_from_slice(&[0xFF, 0x4F]);
+            NandImage::from_bytes(raw).unwrap()
+        };
+        assert!(image(48 << 20).is_emmc());
+        assert!(!image(16 << 20).is_emmc());
+        assert!(!image(64 << 20).is_emmc());
     }
 
     #[test]

@@ -156,6 +156,10 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;
+    if n.image.is_emmc() {
+        soc.fit_emmc();
+        notes.push("flash: eMMC".into());
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     soc.smc.set_clock(cfg.rtc.unwrap_or(now));
     if let Some(sp) = &n.image.spare {

@@ -8,9 +8,11 @@ You bring the files of a console you own. **No keys, no Microsoft code and no
 games are in this project**, and it does not say where to download any.
 
 **What to expect.** The dashboard works, with sound, a controller, profiles and
-a hard drive. Call of Duty 4 starts from a dump of its disc and gets into the
-first mission, at about full speed on a fast computer. No other game has been
-tried, so expect most to have problems. There is no network, and no Kinect.
+a hard drive, from the backups of a Corona with 16 MB, a Corona with 4 GB and a
+Trinity; other consoles have not been tried. Call of Duty 4 starts from a dump
+of its disc and gets into the first mission, at about full speed on a fast
+computer. No other game has been tried, so expect most to have problems. There
+is no network, and no Kinect.
 
 ## Play
 
@@ -40,7 +42,7 @@ and what is still missing.
 
 | What | Where it comes from |
 |---|---|
-| NAND backup | The console's built-in memory, 16 MB or more. XeLL offers it over the network; J-Runner reads it. |
+| NAND backup | The console's built-in memory, 16 MB or more; 48 MB from a console with 4 GB inside. XeLL offers it over the network; J-Runner reads it. |
 | Fuses | Twelve rows of digits, which XeLL shows and J-Runner saves. The CPU key is worked out from them. |
 | 1BL key | It is in the processor's boot ROM, which a program running on the console can copy. |
 | Security value | Only for games. A small program in this project reads it from the console. |

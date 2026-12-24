@@ -201,6 +201,36 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   the same format. The emulated clock starts at the host's time or `--rtc`,
   and then runs with the machine, not with the host.
 
+## Flash on an eMMC chip (Corona 4GB, kernel 17489)
+
+Seen on the user's own dump of the chip's first 48 MB. CB, CD and the hypervisor
+only use the mapped window at 0xC800_0000 and do not notice the difference.
+
+- **Which one.** At 0x8015_D090 the kernel reads 0xEA00_C0FC if the host
+  bridge's revision (PCI 0:0.0) is 0x70 or later. If the register is not 0 it
+  sets 0x2_0000 in the hardware flags at 0x8017_0000 and uses the eMMC driver
+  (0x8008_E400 to 0x8008_F9EC). Without that it looks for a file system through
+  the raw NAND controller, without end, at POST 0x79.
+- **The controller** has the raw one's address and interrupt (13), and the
+  registers of a standard SD host controller, so 0xC0FC is its version. The
+  kernel reads the size with command 8 through the data register, and everything
+  else with commands 23 and 18 or 25 and ADMA2 descriptors. libxenon's
+  `xenon_emmc.c` uses the same registers. The kernel never writes the interrupt
+  enables (0x34, 0x38), so they are taken to be on after a reset.
+- **Vendor register 0xF0.** Bit 0x20 says that addresses can be in blocks, 0x10
+  that they are in bytes now, 0x20_0000 that a reset is done. All three are inferred
+  from what the two drivers do.
+- **Which image.** `xe-nand` takes an image of exactly 48 MB without spare data for
+  an eMMC chip; no raw NAND has that size. **Tradeoff:** only then does the bridge
+  have revision 0x70. For the others it stays 0, on the 16 MB Corona too, which
+  probably has a later one.
+- **User storage** is the rest of the chip and not in the dump. The emulated chip
+  ends after 48 MB, which the kernel accepts: it makes no storage of less than
+  0x18_0000 blocks (768 MB, 0x8008_EC08), and storage settings show only the hard
+  drive.
+- **Writes** change the machine's copy and saved states, never the file. Console
+  settings changed in the dashboard are gone at the next power-on.
+
 ## Drives (kernel 17502)
 
 - **SATA.** The DVD drive is at 0xEA00_1200 (bridge interrupt 1), the hard

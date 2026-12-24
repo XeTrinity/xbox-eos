@@ -581,6 +581,12 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  cmd {c:#04x} at {a:#x}");
         }
     }
+    if let Some(e) = &m.soc.emmc {
+        println!("\n-- eMMC: {} commands, {} bytes read, {} written", e.commands, e.read_bytes, e.written_bytes);
+        for (c, a) in &e.failed {
+            println!("  command {c} at {a:#x} failed");
+        }
+    }
     let (hdd, dvd) = (&m.soc.hdd, &m.soc.dvd);
     if hdd.commands > 0 {
         println!("\n-- hard drive: {} commands, {} bytes read, {} written", hdd.commands, hdd.read_bytes, hdd.written_bytes);

@@ -147,6 +147,8 @@ pub struct Soc {
     pub uart_out: Vec<u8>,
     pub pci: crate::pci::Pci,
     pub sfcx: crate::sfcx::Sfcx,
+    /// In place of `sfcx` on a console with an eMMC chip.
+    pub emmc: Option<crate::emmc::Emmc>,
     pub gpu: crate::gpu::Gpu,
     pub usb: crate::usb::Usb,
     pub enet: crate::enet::Enet,
@@ -193,6 +195,7 @@ impl Soc {
             uart_out: Vec::new(),
             pci: crate::pci::Pci::new(crate::pci::gpu_id::SLIM),
             sfcx: Default::default(),
+            emmc: None,
             gpu: Default::default(),
             usb: Default::default(),
             enet: Default::default(),
@@ -205,6 +208,12 @@ impl Soc {
         };
         s.init_status();
         s
+    }
+
+    /// Keep the flash on an eMMC chip instead of raw NAND.
+    pub fn fit_emmc(&mut self) {
+        self.emmc = Some(Default::default());
+        self.pci.set_revision(0, 0, crate::emmc::BRIDGE_REVISION);
     }
 
     /// Seed device status registers whose reset values follow from the
@@ -420,6 +429,26 @@ impl Soc {
             };
             self.log_access(MmioAccess { addr, size, write, value: value as u64 });
             self.smc_irq();
+            return Ok(());
+        }
+        if let Some(emmc) = self.emmc.as_mut().filter(|_| crate::sfcx::Sfcx::handles(addr) && size == 4) {
+            let offset = addr - crate::emmc::BASE;
+            let value = if write {
+                let v = u32::from_le_bytes(data.try_into().unwrap());
+                emmc.write(offset, v, &mut self.nand, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
+                v
+            } else {
+                let v = emmc.read(offset);
+                buf.copy_from_slice(&v.to_le_bytes());
+                v
+            };
+            let irq = std::mem::take(&mut emmc.irq_request);
+            if offset != crate::emmc::DATA {
+                self.log_access(MmioAccess { addr, size, write, value: value as u64 });
+            }
+            if irq {
+                self.bridge_irq(crate::emmc::IRQ);
+            }
             return Ok(());
         }
         if crate::sfcx::Sfcx::handles(addr) && size == 4 {
@@ -810,5 +839,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, code,
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, emmc, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, code,
 } skip { strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });
