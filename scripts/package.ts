@@ -1,6 +1,7 @@
 // Makes the download for Windows: bun scripts/package.ts
 // Needs cargo-about (https://github.com/EmbarkStudios/cargo-about).
 import { cp, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
 
@@ -19,8 +20,14 @@ if ((await versionIn("launcher/src-tauri/Cargo.toml")) !== version) throw new Er
 const tag = process.env.GITHUB_REF_TYPE === "tag" ? process.env.GITHUB_REF_NAME : undefined;
 if (tag && tag !== `v${version}`) throw new Error(`The tag is ${tag}, but Cargo.toml says ${version}.`);
 
-const licenses = (manifest: string) =>
-  $`cargo about generate --fail --locked -c about.toml -m ${manifest} scripts/licenses.hbs`.text();
+const licenses = async (manifest: string) => {
+  // Not from its output: in PowerShell cargo-about refuses to write there.
+  const list = join(tmpdir(), `xbox-eos-licenses-${process.pid}.txt`);
+  await $`cargo about generate --fail --locked -c about.toml -m ${manifest} -o ${list} scripts/licenses.hbs`;
+  const text = await Bun.file(list).text();
+  await rm(list);
+  return text;
+};
 const consoleLicenses = await licenses("crates/xe-view/Cargo.toml");
 const launcherLicenses = await licenses("launcher/src-tauri/Cargo.toml");
 
