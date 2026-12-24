@@ -1,0 +1,26 @@
+# What the AppImage has from Ubuntu 22.04: a license, and the packages of which the
+# part that is in it has that license. A new kind of license needs a maintainer's yes.
+# scripts/appimage.ts fails when the AppImage has something that is not here.
+
+LGPL-2.0-or-later: dconf-gsettings-backend glib-networking libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libgstreamer-gl1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0 libgtk-3-0 libgtk-3-common libgudev-1.0-0 libkeyutils1 libpango-1.0-0 libpangocairo-1.0-0 libpangoft2-1.0-0 librsvg2-2 librsvg2-common libsoup-3.0-0 gir1.2-atk-1.0 gir1.2-atspi-2.0 gir1.2-freedesktop gir1.2-gtk-3.0 gir1.2-pango-1.0 gir1.2-polkit-1.0 gir1.2-rsvg-2.0 gir1.2-soup-3.0
+LGPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-2-Clause AND BSD-3-Clause AND others: libjavascriptcoregtk-4.1-0 libwebkit2gtk-4.1-0
+LGPL-2.1-or-later: gsettings-desktop-schemas libavahi-client3 libavahi-common3 libblkid1 libcolord2 libdatrie1 libenchant-2-2 libgcrypt20 libgdk-pixbuf-2.0-0 libglib2.0-0 libglib2.0-dev libgnutls30 libmanette-0.2-0 libmount1 libproxy1v5 libsecret-1-0 libsystemd0 libtasn1-6 libthai0 libudev1 gir1.2-gdkpixbuf-2.0 gir1.2-glib-2.0 gir1.2-json-1.0
+LGPL-2.1-only: libseccomp2
+LGPL-2.1-only OR MPL-1.1: libcairo-gobject2 libcairo2
+LGPL-2.1-or-later OR MPL-1.1 OR GPL-2.0-or-later: libgraphite2-3 libhyphen0
+LGPL-3.0-or-later OR GPL-2.0-or-later: libdw1 libelf1 libhogweed6 libidn2-0 libnettle8 libunistring2
+GPL-2.0-or-later: libjbig0
+GPL-2.0-or-later OR AFL-2.1: libdbus-1-3
+GPL-3.0-or-later: gir1.2-dazzle-1.0
+GPL-3.0-or-later WITH GCC-exception-3.1: libatomic1
+Apache-2.0, with an exception for GPL-2.0 and LGPL-2.0: libcups2
+BSD-2-Clause: liblz4-1
+BSD-3-Clause: libcap2 liborc-0.4-0 libp11-kit0 libpcre2-8-0 libpcre3 libwebp7 libwebpdemux2 libwebpmux3 libzstd1
+BSD-3-Clause AND BSD-2-Clause AND ISC: libbsd0 libmd0
+MIT, or as short and free: libbrotli1 libdeflate0 libepoxy0 libevdev2 libffi8 libharfbuzz-icu0 libicu70 liblcms2-2 libnghttp2-14 libpixman-1-0 libpsl5 libunwind8 libwayland-cursor0 libwayland-egl1 libwayland-server0 libwoff1 libxau6 libxcb-randr0 libxcb-render0 libxcb-shm0 libxcomposite1 libxcursor1 libxdamage1 libxdmcp6 libxext6 libxfixes3 libxi6 libxinerama1 libxkbcommon0 libxml2 libxrandr2 libxrender1 libxslt1.1 gir1.2-harfbuzz-0.0
+MIT, of Kerberos: libgssapi-krb5-2 libk5crypto3 libkrb5-3 libkrb5support0
+IJG AND BSD-3-Clause AND Zlib: libjpeg-turbo8
+libpng-2.0: libpng16-16
+libtiff: libtiff5
+bzip2-1.0.6: libbz2-1.0
+Public domain: liblzma5 libselinux1 libsqlite3-0

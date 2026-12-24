@@ -32,7 +32,8 @@ The second line is for running it, and a desktop has most of that. NVIDIA's own 
 takes the place of Mesa's.
 
 - Without a graphics card with Vulkan the console draws in software, which is far too
-  slow to play. It says so in the terminal.
+  slow to play. `xe-view` says so in the terminal.
+- Choosing files takes `xdg-desktop-portal` with a part for the desktop, or `zenity`.
 - Sound goes through ALSA. `pipewire-alsa` hands it to PipeWire; with PulseAudio that is
   `libasound2-plugins`.
 - WSL has no Vulkan driver for the graphics card in Ubuntu's packages, and no `default`
@@ -107,5 +108,20 @@ Do not hand out a program built on your own computer: it has your folder names i
 
 The launcher shows the licenses of all libraries, from `THIRD-PARTY-LICENSES.txt`. After
 a change to the libraries, install [cargo-about](https://github.com/EmbarkStudios/cargo-about)
-(`cargo install cargo-about --locked --version 0.9.3`), run `bun scripts/licenses.ts` and
+(`cargo install cargo-about --locked --version 0.9.3 --features cli`), run `bun scripts/licenses.ts` and
 commit the file. GitHub checks it. `about.toml` lists the licenses that are allowed.
+
+### The AppImage
+
+The download for Linux is one file that brings the web view and GTK along; the graphics
+driver and sound come from the system. `bun scripts/appimage.ts` makes it, on Ubuntu
+22.04, so that it runs on that and everything later. The workflow `AppImage` does the
+same on GitHub.
+
+- Besides the packages above it needs `librsvg2-dev`, `patchelf`, `file` and `xdg-utils`.
+  Use a container or a system with little else: it takes in what it finds.
+- `scripts/system-libraries.txt` lists the packages it may bring and their licenses. When
+  the script says that one is missing there, look up its license and ask first.
+- A folder `user` next to the file makes it portable, as on Windows.
+- Give it paths in full on the command line, as in `xbox-eos.AppImage --console --disc
+  /home/me/game.iso`: it starts in a folder of its own.

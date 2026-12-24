@@ -11,6 +11,8 @@ on:
       - launcher/bun.lock
       - about.toml
       - scripts/licenses.*
+      - scripts/appimage-tools.txt
+      - scripts/system-libraries.*
       - THIRD-PARTY-LICENSES.txt
       - .github/workflows/licenses.yml
   pull_request:
