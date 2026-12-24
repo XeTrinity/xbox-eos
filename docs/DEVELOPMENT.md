@@ -19,56 +19,41 @@ for people and agents alike, are in [AGENTS.md](../AGENTS.md).
 | `xe-view` | The console in a window (egui) |
 | `xeos` | Command line |
 
-`launcher/` is the launcher: Tauri, React and Base UI. It is a workspace of its
-own, so the rest builds without web tools. It starts `xe-view`. Build it
-with `bun tauri build`; what a plain `cargo build` makes looks for a development
-server. `bun tauri dev` runs it with changes shown at once.
+`launcher/` is the launcher: Tauri, React and Base UI. It starts `xe-view`. It is a
+workspace of its own, so the rest builds without web tools. `bun tauri dev` runs it with
+changes shown at once, `bun tauri build` makes the program; what a plain `cargo build`
+makes there looks for a development server.
 
 ## Command line
 
-Run from the project, both programs use its `user/` folder (gitignored):
-`user/nand.bin`, or else the first `nanddump*.bin` found there, `user/keys.toml`
-and `user/fuses.txt`.
+Run from the project, both programs use its `user/` folder, which git ignores:
+[KEYS.md](KEYS.md) says what goes in it. `xeos help` and `xe-view --help`
+list all options.
 
 ```
 target/release/xeos setup PATH... --to user    # find out what files are, and keep what is needed
 target/release/xeos nand                       # inspect and verify the dump
-target/release/xeos nand extract               # decrypted keyvault + bootloaders
 target/release/xeos boot --lax --steps 7000000000 --frame out.png   # to the dashboard, no window
-target/release/xeos disasm FILE --offset 0x3e0
 target/release/xeos disk create user/hdd.img   # an empty hard drive
-target/release/xeos disk list user/hdd.img
-target/release/xeos disk install user/hdd.img PACKAGE
 target/release/xe-view --hdd user/hdd.img --disc FILE.iso   # straight into the console
 ```
 
-`xe-view` starts the console with what the launcher has set up; `--help` lists
-options that change that for once.
+What is easy to get wrong:
 
-`xeos boot` stops at the first access to hardware that is not emulated and names
-the device, unless `--lax` is given. The app goes on by default, and stops with
-`--strict`.
-
-`xeos boot --pad` presses buttons and moves sticks at given times.
-`--save FILE.state` and `--load FILE.state` skip the boot. A state holds the
-console's memory, keys included. It fits only the drive contents it was saved
-with; with `--hdd-scratch` the drive's file stays as it is, and what the console
-writes is kept in saved states instead.
-
-The app runs the console's six CPU threads side by side on several host threads,
-and `xeos boot` does with `--parallel`. Such a run does not repeat exactly, so
-look for bugs without it (`--one-thread` in the app). `--renderer software` draws
-without the graphics card.
-
-`xeos boot --wav FILE.wav` writes the console's sound. In the app it has gaps when
-the emulator runs more than 5% slower than the console.
+- `xeos boot` stops at the first access to hardware that is not emulated and names the
+  device, unless `--lax` is given. `xe-view` goes on, unless `--strict` is given.
+- `xe-view` runs the console's six CPU threads side by side, `xeos boot` only with
+  `--parallel`. Such a run does not repeat exactly, so look for bugs without it
+  (`--one-thread` in `xe-view`).
+- `xeos boot` draws in software, `xe-view` on the graphics card; `--renderer` changes it.
+- A saved state (`--save`, `--load`) holds the console's memory, **keys included**. It
+  fits only the drive contents it was saved with. With `--hdd-scratch` the drive's file
+  stays as it is, and what the console writes goes into the state.
 
 ## Frame times
 
-F3 shows them over the picture: small, in full, or not at all. "1% low" is the
-rate that 99 of 100 frames reach. The full panel also tells what the emulator
-spent its time on, and the rate the game itself draws at.
+F3 shows them over the picture. "1% low" is the rate that 99 of 100 frames reach.
 
-`xe-view --bench SECONDS --warm SECONDS --out FILE` measures after a warm-up,
-writes a report and every frame (`FILE.csv`), and exits. With `--load` and
-`--pad` it can play the same scene each time.
+`xe-view --bench SECONDS --warm SECONDS --out FILE` measures after a warm-up, writes a
+report and every frame (`FILE.csv`), and exits. With `--load` and `--pad` it plays the
+same scene each time.

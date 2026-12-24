@@ -53,6 +53,7 @@ The most common defect in this repo is a change that works on the path you teste
 # Check your work
 
 ```
+cargo fmt --all
 cargo clippy --workspace --all-targets --release
 cargo test --workspace --release -- --test-threads=4
 cargo test --workspace --test against_interpreter   # after a change to xe-cpu or xe-jit
@@ -64,8 +65,8 @@ cd launcher && bun install && bun run build         # after a change to the laun
   change.
 - The launcher is a workspace of its own. After a change to `xe-boot` or
   `launcher/src-tauri`, also run `cargo clippy` in `launcher/src-tauri`.
-- **Do not run `cargo fmt`.** The code is not formatted with it, and it would rewrite
-  most files. Match the code around you.
+- Always run `cargo fmt`. In `launcher/src-tauri` and `tools/security-value` it has to run
+  separately. Tables that read better by hand are exempt with `#[rustfmt::skip]`.
 - Tests cannot show that a console still boots, since they have no console files. If
   you changed the CPU, devices or drawing, boot to the dashboard. If you have no
   console files, say that this was not checked.
