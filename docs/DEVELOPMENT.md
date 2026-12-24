@@ -19,6 +19,25 @@ the emulator, `cargo build --release` in the project's folder is quicker: it mak
 console's window without the launcher, `target/release/xe-view`, and the command line,
 `target/release/xeos`.
 
+### Linux
+
+Install these first. On Ubuntu 24.04:
+
+```
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev libwebkit2gtk-4.1-dev
+sudo apt install libxkbcommon-x11-0 mesa-vulkan-drivers pipewire-alsa
+```
+
+The second line is for running it, and a desktop has most of that. NVIDIA's own driver
+takes the place of Mesa's.
+
+- Without a graphics card with Vulkan the console draws in software, which is far too
+  slow to play. It says so in the terminal.
+- Sound goes through ALSA. `pipewire-alsa` hands it to PipeWire; with PulseAudio that is
+  `libasound2-plugins`.
+- WSL has no Vulkan driver for the graphics card in Ubuntu's packages, and no `default`
+  device in ALSA. It is good for building, the tests, and seeing that the windows open.
+
 ## Layout
 
 | Crate | What |

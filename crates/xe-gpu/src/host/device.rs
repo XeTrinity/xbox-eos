@@ -53,7 +53,13 @@ pub fn suits(adapter: &wgpu::Adapter) -> Result<(), String> {
 /// Lower is better.
 pub fn rank(adapter: &wgpu::Adapter) -> impl Ord + use<> {
     let i = adapter.get_info();
-    (i.device_type != wgpu::DeviceType::DiscreteGpu, i.backend != wgpu::Backend::Vulkan)
+    order(i.device_type, i.backend)
+}
+
+fn order(kind: wgpu::DeviceType, backend: wgpu::Backend) -> impl Ord + use<> {
+    use wgpu::DeviceType::*;
+    // Linux has a driver without a card next to the real ones.
+    (kind == Cpu, kind != DiscreteGpu, backend != wgpu::Backend::Vulkan)
 }
 
 pub fn descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
@@ -106,5 +112,18 @@ impl Card {
 
     pub fn wait(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_driver_that_draws_on_the_processor_comes_last() {
+        use wgpu::{Backend::*, DeviceType::*};
+        assert!(order(DiscreteGpu, Dx12) < order(IntegratedGpu, Vulkan));
+        assert!(order(IntegratedGpu, Vulkan) < order(Cpu, Vulkan));
+        assert!(order(IntegratedGpu, Dx12) < order(Cpu, Vulkan));
     }
 }
