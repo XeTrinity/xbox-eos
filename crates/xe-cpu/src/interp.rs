@@ -577,6 +577,9 @@ impl Thread {
     pub fn tlb_invalidate(&mut self, rb: u64) {
         let ea = rb & !0xFFF;
         let class = (rb & 0xC00 == 0xC00).then_some((rb >> 12 & 0xFF) as u16);
+        if self.tlb.counts().nothing_for(rb) {
+            return;
+        }
         let mut out = Vec::new();
         self.tlb.retain(|e| {
             let gone = match class {

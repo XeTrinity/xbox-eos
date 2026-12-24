@@ -54,12 +54,13 @@ fn invalidating_a_whole_class_reaches_both_threads_of_the_core() {
     let entry = |ea, class: u16| xe_cpu::TlbEntry { ea, size: 0x1000, pa: 0x4000, slot: Some(class << 4 | 1) };
     let (hit, other) = (entry(0x3000_0000, 0x35), entry(0x3000_1000, 0x36));
     for c in m.cpus.iter_mut() {
-        c.tlb = vec![hit, other];
+        c.tlb.push(hit);
+        c.tlb.push(other);
     }
     m.run(1, &[]);
-    assert_eq!(m.cpus[0].tlb, [other]);
-    assert_eq!(m.cpus[1].tlb, [other]);
-    assert_eq!(m.cpus[2].tlb, [hit, other], "another core has its own TLB");
+    assert_eq!(m.cpus[0].tlb[..], [other]);
+    assert_eq!(m.cpus[1].tlb[..], [other]);
+    assert_eq!(m.cpus[2].tlb[..], [hit, other], "another core has its own TLB");
 }
 
 #[test]

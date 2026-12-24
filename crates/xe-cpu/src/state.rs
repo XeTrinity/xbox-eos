@@ -2,6 +2,8 @@
 
 use xe_state::state;
 
+use crate::Tlb;
+
 /// MSR bits (64-bit register, PowerPC bit `n` is `1 << (63 - n)`).
 pub mod msr {
     pub const SF: u64 = 1 << 63; // 64-bit mode
@@ -131,7 +133,7 @@ pub struct Thread {
     /// Pending interrupt lines, see [`irq`].
     pub irq: u32,
     /// The software-loaded TLB. A miss raises a storage interrupt.
-    pub tlb: Vec<TlbEntry>,
+    pub tlb: Tlb,
     /// The way last offered for replacement (TLB_INDEX_HINT).
     pub tlb_way: u8,
     /// Segment lookaside buffer: EA segment -> virtual segment.
@@ -308,7 +310,7 @@ impl Thread {
             reserved: (0, 0),
             icount: 0,
             irq: 0,
-            tlb: Vec::new(),
+            tlb: Tlb::default(),
             tlb_way: 0,
             slb: Vec::new(),
             fetch_hrmor: 0,
