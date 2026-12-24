@@ -85,7 +85,7 @@ impl BootConfig {
 pub struct Prepared {
     pub machine: Machine,
     pub notes: Vec<String>,
-    /// e.g. "CB 13181 / CD 13181, kernel update 17502".
+    /// e.g. "CB 13181 / CB 13181 / CD 13181 / CF 17511".
     pub chain: String,
 }
 
@@ -149,7 +149,13 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     }
     let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
     let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
-    let chain = n.chain.loaders.iter().map(|l| format!("{} {}", l.header.name(), l.header.build)).collect::<Vec<_>>().join(" / ");
+    let chain = n
+        .chain
+        .in_use(fuses::updates(&rows))
+        .iter()
+        .map(|l| format!("{} {}", l.header.name(), l.header.build))
+        .collect::<Vec<_>>()
+        .join(" / ");
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;

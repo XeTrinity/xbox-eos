@@ -14,6 +14,13 @@ use crate::image::NandImage;
 
 pub const HEADER_LEN: usize = 0x20;
 
+/// Where a decrypted CF has the number of its update. The console starts the
+/// update whose number is that of the update fuses burned (observed: all three
+/// dumps tried hold two, and the kernel that runs is that one).
+pub const CF_UPDATE_COUNT: usize = 0x21F;
+/// CF keeps its salt after the header, and is encrypted from after that.
+const CF_SALT: std::ops::Range<usize> = 0x20..0x30;
+
 #[derive(Debug, Clone)]
 pub struct LoaderHeader {
     pub name: [u8; 2],
@@ -88,6 +95,8 @@ pub struct Loader {
     pub key_source: Option<KeySource>,
     /// Code plausibility of the decrypted entry point, 0..=1.
     pub score: f64,
+    /// Which update slot it is in. None for the main chain.
+    pub slot: Option<usize>,
 }
 
 /// A named key a loader might be derived from.
@@ -179,26 +188,45 @@ pub fn try_decrypt(
     best
 }
 
+fn decrypt_cf(raw: &[u8], header: &LoaderHeader, onebl: &[u8; 16]) -> Option<([u8; 16], KeySource, Vec<u8>, f64)> {
+    let key = derive(onebl, raw.get(CF_SALT)?.try_into().ok()?, None);
+    let mut dec = raw.to_vec();
+    rc4(&key, &mut dec[CF_SALT.end..]);
+    let score = code_score(&dec, header.entry as usize);
+    (score >= PLAUSIBLE).then(|| (key, KeySource::Salt { parent: "1BL key".into() }, dec, score))
+}
+
 /// Read the loader whose header is at `off`.
 pub fn read_loader(img: &NandImage, off: usize) -> Option<Loader> {
     let header = LoaderHeader::parse(img.data.get(off..off + HEADER_LEN)?)?;
     let raw = img.data.get(off..off + header.size as usize)?.to_vec();
-    Some(Loader { offset: off, header, raw, decrypted: None, key: None, key_source: None, score: 0.0 })
+    Some(Loader { offset: off, header, raw, decrypted: None, key: None, key_source: None, score: 0.0, slot: None })
 }
 
 /// Walk and decrypt the boot chain.
 ///
 /// The main chain (CB, optional second CB, CD, CE) is stored back to back
-/// from `cb_offset`. Patch loaders (CF, CG) start at `patch_offset`.
+/// from `cb_offset`. Each of the `patch_offsets` has an update (CF, CG).
 pub struct Chain {
     pub loaders: Vec<Loader>,
     pub notes: Vec<String>,
 }
 
+impl Chain {
+    /// The loaders that a console with this many update fuses burned uses. If no
+    /// update fits, or none could be decrypted, that is all of them.
+    pub fn in_use(&self, update_fuses: u8) -> Vec<&Loader> {
+        let fits =
+            |l: &&Loader| &l.header.name == b"CF" && l.decrypted.as_ref().and_then(|d| d.get(CF_UPDATE_COUNT)) == Some(&update_fuses);
+        let slot = self.loaders.iter().find(fits).and_then(|l| l.slot);
+        self.loaders.iter().filter(|l| slot.is_none() || l.slot.is_none() || l.slot == slot).collect()
+    }
+}
+
 pub fn walk_chain(
     img: &NandImage,
     cb_offset: usize,
-    patch_offset: Option<usize>,
+    patch_offsets: &[usize],
     onebl: Option<&[u8; 16]>,
     cpu_key: Option<&[u8; 16]>,
 ) -> Chain {
@@ -216,13 +244,13 @@ pub fn walk_chain(
     if loaders.is_empty() {
         notes.push(format!("no bootloader header at CB offset {cb_offset:#x}"));
     }
-    let main_len = loaders.len();
-    if let Some(p) = patch_offset {
+    for (slot, &p) in patch_offsets.iter().enumerate() {
+        let before = loaders.len();
         let mut off = p;
         while let Some(l) = read_loader(img, off) {
             off = align16(off + l.header.size as usize);
-            loaders.push(l);
-            if loaders.len() - main_len >= 4 {
+            loaders.push(Loader { slot: Some(slot), ..l });
+            if loaders.len() - before >= 4 {
                 break;
             }
         }
@@ -242,7 +270,11 @@ pub fn walk_chain(
         if parents.is_empty() {
             break;
         }
-        match try_decrypt(&l.raw, &l.header, &parents, cpu_key) {
+        let found = match onebl {
+            Some(k) if &l.header.name == b"CF" => decrypt_cf(&l.raw, &l.header, k),
+            _ => try_decrypt(&l.raw, &l.header, &parents, cpu_key),
+        };
+        match found {
             Some((key, src, dec, score)) => {
                 l.key = Some(key);
                 l.key_source = Some(src);

@@ -39,7 +39,11 @@ impl Nand {
                 (header.sysupdate_offset != 0 && (header.sysupdate_offset as usize) < image.data.len())
                     .then_some(header.sysupdate_offset as usize)
             });
-        let chain = boot::walk_chain(&image, header.cb_offset as usize, patch, keys.onebl.as_ref(), keys.cpu.as_ref());
+        // Consoles have two slots. More would be a damaged header.
+        let slots = if header.patch_slot_size == 0 { 1 } else { header.patch_slots.clamp(1, 4) as usize };
+        let patches: Vec<usize> =
+            patch.iter().flat_map(|p| (0..slots).map_while(|i| p.checked_add(i.checked_mul(header.patch_slot_size as usize)?))).collect();
+        let chain = boot::walk_chain(&image, header.cb_offset as usize, &patches, keys.onebl.as_ref(), keys.cpu.as_ref());
         Ok(Nand { image, header, keyvault, chain })
     }
 }
@@ -156,6 +160,48 @@ mod tests {
         let edc = n.image.check_edc().unwrap();
         assert!(edc.bad_pages.is_empty());
         assert!(n.chain.loaders.iter().all(|l| l.decrypted.is_some()));
+    }
+
+    /// Two update slots, as an updated console has them. The counter of each is
+    /// in the encrypted part of its CF.
+    fn build_updated_image() -> Vec<u8> {
+        let mut img = build_image();
+        img.resize(0x9_0000, 0);
+        img[0xC..0x10].copy_from_slice(&0x7_0000u32.to_be_bytes());
+        img[0x68..0x6A].copy_from_slice(&2u16.to_be_bytes());
+        img[0x70..0x74].copy_from_slice(&0x1_0000u32.to_be_bytes());
+        for (at, build, count) in [(0x7_0000, 1000u16, 3), (0x8_0000, 2000u16, 4)] {
+            let mut cf = loader(b"CF", 0x500, 0);
+            cf[2..4].copy_from_slice(&build.to_be_bytes());
+            cf[8..12].copy_from_slice(&0x400u32.to_be_bytes());
+            cf.copy_within(0x40..0x140, 0x400);
+            cf[0x20..0x30].copy_from_slice(&[0xC3; 16]);
+            cf[boot::CF_UPDATE_COUNT] = count;
+            xe_crypto::rc4(&derive(&TEST_1BL, &[0xC3; 16], None), &mut cf[0x30..]);
+            img[at..at + 0x500].copy_from_slice(&cf);
+            let mut cg = loader(b"CG", 0x300, 0xD4);
+            cg[2..4].copy_from_slice(&build.to_be_bytes());
+            img[at + 0x500..at + 0x800].copy_from_slice(&encrypt(cg, b"not derived here"));
+        }
+        img
+    }
+
+    #[test]
+    fn the_fuses_say_which_update_starts() {
+        let n = Nand::open(build_updated_image(), &keys(true)).unwrap();
+        let names = |l: Vec<&Loader>| l.iter().map(|l| format!("{} {}", l.header.name(), l.header.build)).collect::<Vec<_>>();
+        assert_eq!(names(n.chain.loaders.iter().collect()), ["CB 1234", "CD 1234", "CF 1000", "CG 1000", "CF 2000", "CG 2000"]);
+        assert_eq!(names(n.chain.in_use(3)), ["CB 1234", "CD 1234", "CF 1000", "CG 1000"]);
+        assert_eq!(names(n.chain.in_use(4)), ["CB 1234", "CD 1234", "CF 2000", "CG 2000"]);
+        assert_eq!(n.chain.in_use(9).len(), 6, "no slot fits: name them all");
+    }
+
+    #[test]
+    fn a_bogus_slot_table_is_survived() {
+        let mut img = build_updated_image();
+        img[0x68..0x6A].copy_from_slice(&[0xFF; 2]);
+        img[0x70..0x74].copy_from_slice(&[0xFF; 4]);
+        assert_eq!(Nand::open(img, &keys(true)).unwrap().chain.loaders.len(), 4);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Findings from running a real console's boot chain, newest last. Each one is
 what the emulator observed on the user's own Corona 16MB dump (CB 13181,
-CD 13181, CF 17502), not copied from elsewhere. Offsets are into the decrypted
+CD 13181, kernel 17511), not copied from elsewhere. Offsets are into the decrypted
 loader.
 
 ## NAND format (verified)
@@ -13,6 +13,13 @@ loader.
   SMC 0x800 (len 0x3800).
 - Keyvault: RC4 over bytes 0x10.., keyed with HMAC-SHA1(CPU key, first 16
   bytes). DVD key at KV+0x100, serial at KV+0xB0.
+
+- **Update slots.** An updated console has two, 0x1_0000 apart, each with a CF and
+  the start of a CG. The older update stays in its slot, and either slot can have
+  the newer one. Byte 0x21F of the decrypted CF is the number of the update; the kernel
+  that runs comes from the slot whose number is that of the update fuses burned (a
+  digit each, from fuse row 7 on). Seen on three dumps: two Coronas and a Trinity.
+- CF: RC4 from 0x30, keyed with HMAC-SHA1(1BL key, bytes 0x20-0x2F).
 
 ## Key chain (verified)
 
@@ -131,7 +138,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   passes control to the hypervisor at its reset vector with
   HRMOR = 0x100_0000_0000 (DRAM 0, protected view).
 
-## Hypervisor (17502)
+## Hypervisor (17511)
 
 - Copies the kernel PE image through physical 0x300_0004_0000. That is
   another DRAM view, for DRAM 0x4_0000 where the kernel's 0x8004_0000 base
@@ -146,7 +153,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - Enters the kernel with rfid to 0x8007_8DC0, in 32-bit mode with IR, DR,
   FP and VMX on, at about 305.9 M instructions.
 
-## Kernel (17502)
+## Kernel (17511)
 
 - **Software TLB replacement.** The refill handler takes the way to replace
   from SPR 946. If that register always reads the same way, a code page and
@@ -201,7 +208,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   the same format. The emulated clock starts at the host's time or `--rtc`,
   and then runs with the machine, not with the host.
 
-## Flash on an eMMC chip (Corona 4GB, kernel 17489)
+## Flash on an eMMC chip (Corona 4GB, kernel 17511)
 
 Seen on the user's own dump of the chip's first 48 MB. CB, CD and the hypervisor
 only use the mapped window at 0xC800_0000 and do not notice the difference.
@@ -231,7 +238,7 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
 - **Writes** change the machine's copy and saved states, never the file. Console
   settings changed in the dashboard are gone at the next power-on.
 
-## Drives (kernel 17502)
+## Drives (kernel 17511)
 
 - **SATA.** The DVD drive is at 0xEA00_1200 (bridge interrupt 1), the hard
   drive at 0xEA00_1300 (interrupt 2).
@@ -293,3 +300,15 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   a signature that does not decrypt to anything well formed. The system update
   on the same game's disc passes with the same key, so the check itself works.
   A first entry of all ones means anyone may use the package.
+
+## Kernel 17559
+
+The newest version (November 2019). It starts to the dashboard and runs game discs
+like 17511, on the Corona 16 MB, the Corona 4 GB and the Trinity. The stand-ins look for
+their routines by shape and find them. The kernel's addresses above are those of 17511
+and differ in 17559; the routines checked in the hypervisor have not moved, but the mode page
+(0x2_50B8) is made at 0x2_4D58.
+
+The images were not dumped: xeBuild made them as type `retail` from the same consoles'
+17511 dumps and Microsoft's update. The update number has to be the one in the
+fuses, so that no new fuse is needed.
