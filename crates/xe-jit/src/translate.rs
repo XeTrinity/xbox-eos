@@ -773,6 +773,8 @@ impl Tr<'_, '_> {
                     return;
                 }
                 Flow::MaybeLeave | Flow::Leave if i.opcd() == 31 && i.xo10() == 444 => {
+                    let r = self.get(i.rt());
+                    self.record(i, r);
                     let (f, one) = (self.state_flags(), self.b.ins().iconst(I8, 1));
                     self.b.ins().store(f, one, self.thread, field(offset_of!(Thread, yield_hint)));
                     let pc = self.imm(self.pc_of(self.at as i64 + 1) as i64);
@@ -1875,7 +1877,7 @@ impl Tr<'_, '_> {
             }
             // Only the heavy sync orders a load after a store, which the host
             // does not do by itself either.
-            598 if i.0 >> 21 & 3 == 0 => {
+            598 if i.0 >> 21 & 3 != 1 => {
                 self.b.ins().fence();
             }
             246 | 278 => {
