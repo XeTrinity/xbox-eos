@@ -30,9 +30,7 @@ inherits = "release"
 debug = false
 lto = "thin"
 
+# The console is of no use at the speed of a debug build. Not as a setting for all
+# packages: that would go for what only runs during the build as well.
 [profile.dev]
-opt-level = 1
-
-# The console is of no use at the speed of a debug build.
-[profile.dev.package."*"]
 opt-level = 3
