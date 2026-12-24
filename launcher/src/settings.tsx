@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Check, Folder, FolderOpen, FolderPlus, Pipette, X } from "lucide-react";
+import { Check, Folder, FolderOpen, FolderPlus, Pipette, Scale, X } from "lucide-react";
 import { useCallback, useState } from "react";
 import type { PageProps } from "./app";
 import { Controller } from "./controller";
@@ -26,6 +26,14 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
       <Switch name={name} on={prefs[which]} onChange={(on) => change({ [which]: on })} />
     </Row>
   );
+  const [licenses, setLicenses] = useState<string>();
+  if (licenses) {
+    return (
+      <Page key="licenses" name="Licenses" back={() => setLicenses(undefined)}>
+        <pre className="px-6 py-6 font-mono text-[12px] wrap-anywhere whitespace-pre-wrap text-muted select-text">{licenses}</pre>
+      </Page>
+    );
+  }
   return (
     <Page name="Settings">
       <Column>
@@ -86,6 +94,14 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
             <Button onClick={() => native.openHome()}>
               <FolderOpen />
               Open
+            </Button>
+          </Row>
+        </Group>
+        <Group name="About">
+          <Row name="Licenses" about="xbox-eos is free software under the GPL, version 3 or later, and contains the work of many others.">
+            <Button onClick={() => native.licenses().then(setLicenses, (e) => tell("The licenses cannot be shown", String(e)))}>
+              <Scale />
+              Show
             </Button>
           </Row>
         </Group>

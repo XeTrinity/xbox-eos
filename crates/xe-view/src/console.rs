@@ -12,6 +12,7 @@ use xe_gpu::host::Card;
 
 use crate::perf::Meter;
 use crate::sound::Queue;
+use crate::step::Step;
 use crate::worker::{self, Cmd, RunState, Snapshot, Worker};
 
 /// What to start the console with.
@@ -26,6 +27,7 @@ pub struct Launch {
 
 #[derive(Default)]
 pub struct Console {
+    step: Arc<Step>,
     worker: Option<Worker>,
     /// The one before, which still holds its drives.
     leaving: Option<JoinHandle<()>>,
@@ -48,6 +50,10 @@ pub struct Console {
 pub static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 impl Console {
+    pub fn new(step: Arc<Step>) -> Console {
+        Console { step, ..Default::default() }
+    }
+
     pub fn on(&self) -> bool {
         self.worker.is_some() || self.waiting.is_some()
     }
@@ -107,10 +113,10 @@ impl Console {
         if self.leaving.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
         } else if let Some(l) = self.waiting.take() {
-            let again = ctx.clone();
+            let step = self.step.clone();
             let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel, script: l.script };
             sound.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            self.worker = Some(worker::spawn(cfg, l.resume, !l.paused, sound.clone(), move || again.request_repaint()));
+            self.worker = Some(worker::spawn(cfg, l.resume, !l.paused, sound.clone(), move || step.news()));
         }
         let Some(w) = &self.worker else { return };
         self.snap = w.snap.lock().unwrap_or_else(PoisonError::into_inner).clone();

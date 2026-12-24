@@ -58,6 +58,7 @@ export const preferences = () => invoke<Preferences>("preferences");
 export const changeSettings = (change: Partial<Settings>) => invoke<void>("change_settings", { change });
 export const addFolder = () => invoke<void>("add_folder");
 export const removeFolder = (path: string) => invoke<void>("remove_folder", { path });
+export const licenses = () => invoke<string>("licenses");
 export const openHome = () => invoke<void>("open_home");
 
 export type Named = { name: string; label: string };

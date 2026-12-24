@@ -9,15 +9,15 @@ for people and agents alike, are in [AGENTS.md](../AGENTS.md).
 Install [Rust](https://rustup.rs) and [Bun](https://bun.sh), then:
 
 ```
-cargo build --release
 cd launcher
 bun install
 bun tauri build --no-bundle
 ```
 
-This makes the console, `target/release/xe-view`, and the launcher,
-`launcher/src-tauri/target/release/xbox-eos`, which finds the console there or next to
-itself.
+This makes `launcher/src-tauri/target/release/xbox-eos`, the whole program. For work on
+the emulator, `cargo build --release` in the project's folder is quicker: it makes the
+console's window without the launcher, `target/release/xe-view`, and the command line,
+`target/release/xeos`.
 
 ## Layout
 
@@ -34,10 +34,11 @@ itself.
 | `xe-view` | The console in a window (egui) |
 | `xeos` | Command line |
 
-`launcher/` is the launcher: Tauri, React and Base UI. It starts `xe-view`. It is a
-workspace of its own, so the rest builds without web tools. `bun tauri dev` runs it with
-changes shown at once, `bun tauri build` makes the program; what a plain `cargo build`
-makes there looks for a development server.
+`launcher/` is the launcher: Tauri, React and Base UI. `xe-view` is built into it: to
+start the console it runs itself again with `--console`, which takes the options of
+`xe-view`. It is a workspace of its own, so the rest builds without web tools.
+`bun tauri dev` runs it with changes shown at once, `bun tauri build` makes the program;
+what a plain `cargo build` makes there looks for a development server.
 
 ## Command line
 
@@ -82,5 +83,9 @@ drawing tests: run those on your own computer after a change to drawing.
 To release, set the same version in `Cargo.toml` and `launcher/src-tauri/Cargo.toml`,
 build once so that both `Cargo.lock` files follow, and push a tag such as `v0.1.0`.
 GitHub then makes a draft release with the download. Try that before you publish it.
-`bun scripts/package.ts` makes the same download on your own computer, but one with
-your folder names in it: do not hand that out.
+Do not hand out a program built on your own computer: it has your folder names in it.
+
+The launcher shows the licenses of all libraries, from `THIRD-PARTY-LICENSES.txt`. After
+a change to the libraries, install [cargo-about](https://github.com/EmbarkStudios/cargo-about)
+(`cargo install cargo-about --locked --version 0.9.3`), run `bun scripts/licenses.ts` and
+commit the file. GitHub checks it. `about.toml` lists the licenses that are allowed.

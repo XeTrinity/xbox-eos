@@ -13,29 +13,20 @@ permissions:
 # A tag can use what a run on main has cached, but not the other way around: start this
 # by hand on main shortly before a release, and the release is quick.
 jobs:
-  console:
+  windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal; rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --profile dist -p xe-view --locked
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: program-console
-          path: target/dist/xe-view.exe
-          if-no-files-found: error
-
-  launcher:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        run: |
+          foreach ($file in "Cargo.toml", "launcher/src-tauri/Cargo.toml") {
+            if (-not (Select-String -Path $file -SimpleMatch "version = `"$($env:GITHUB_REF_NAME.Substring(1))`"" -Quiet)) {
+              throw "The tag is $env:GITHUB_REF_NAME, but $file has another version."
+            }
+          }
       - run: rustup toolchain install stable --profile minimal; rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -43,52 +34,12 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
         working-directory: launcher
-      - run: bun tauri build --no-bundle -- --locked
+      - run: bun tauri build --no-bundle -- --locked --profile dist
         working-directory: launcher
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: program-launcher
-          path: launcher/src-tauri/target/release/xbox-eos.exe
-          if-no-files-found: error
-
-  licenses:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal; rustup default stable
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
-        with:
-          tool: cargo-about@0.9.3
-      - run: bun scripts/package.ts --licenses THIRD-PARTY-LICENSES.txt
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: program-licenses
-          path: THIRD-PARTY-LICENSES.txt
-          if-no-files-found: error
-
-  windows:
-    needs: [console, launcher, licenses]
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: program-*
-          path: programs
-          merge-multiple: true
-      - run: bun scripts/package.ts --from programs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows
-          path: target/package/*.zip*
+          path: launcher/src-tauri/target/dist/xbox-eos.exe
+          archive: false
           if-no-files-found: error
 
   draft:
@@ -101,7 +52,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "xbox-eos $GITHUB_REF_NAME" xbox-eos-*
+          name: xbox-eos.exe
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "xbox-eos $GITHUB_REF_NAME" xbox-eos.exe
         env:
           GH_TOKEN: ${{ github.token }}

@@ -17,3 +17,22 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 xe-boot = { path = "../../crates/xe-boot" }
+xe-view = { path = "../../crates/xe-view" }
+
+# As in the emulator's workspace: the console is in this program.
+[profile.release]
+debug = 1
+codegen-units = 1
+lto = false
+
+[profile.dist]
+inherits = "release"
+debug = false
+lto = "thin"
+
+[profile.dev]
+opt-level = 1
+
+# The console is of no use at the speed of a debug build.
+[profile.dev.package."*"]
+opt-level = 3

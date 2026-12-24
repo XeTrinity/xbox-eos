@@ -1,6 +1,6 @@
 //! The launcher: the user's games, hard drives, console files and settings in a
-//! web view. The console itself is another program, `xe-view`, which this one
-//! starts in a window of its own.
+//! web view. The console is in this program too: started with [`console::ARGUMENT`]
+//! it is the console's window instead.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -22,6 +22,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == console::ARGUMENT) {
+        return xe_view::run(std::env::args().skip(2));
+    }
     let mut args = std::env::args_os().skip(1);
     let user = args.next().filter(|a| a == "--user").and_then(|_| args.next());
     let home = user.map_or_else(xe_boot::settings::home, PathBuf::from);
@@ -53,6 +56,7 @@ fn main() {
             settings::bind_key,
             settings::change_settings,
             settings::controls,
+            settings::licenses,
             settings::open_home,
             settings::preferences,
             settings::remove_folder,

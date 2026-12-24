@@ -1,0 +1,279 @@
+//! The console in a window. The launcher has it inside and runs it as a process
+//! of its own; for development there is `xe-view`, with the same [`USAGE`].
+
+mod app;
+mod bar;
+mod bench;
+mod console;
+mod input;
+mod job;
+mod machine;
+mod perf;
+mod sound;
+mod step;
+mod theme;
+mod worker;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+use winit::error::EventLoopError;
+use winit::event_loop::EventLoop;
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+use xe_gpu::host;
+
+use crate::step::{InStep, Step};
+
+const USAGE: &str = "\
+xe-view: the console in a window
+
+It starts your console as the launcher has set it up. Options for this once:
+  FILE.iso             with this disc in the drive (or: --disc FILE.iso)
+  --hdd FILE           with this hard drive; --hdd-scratch leaves its file as it
+                       is, and keeps what the console writes in saved states
+  --load FILE.state    from a state saved with F5 or `xeos boot --save`
+  --nand FILE  --keys FILE  --fuses FILE
+                       from these files instead of the ones in the user's folder
+  --paused             but do not let it run yet
+  --one-thread         with the CPU threads taking turns, so that runs repeat
+  --strict             and stop at the first access to missing hardware
+  --dev                in the developer view
+  --pad AT:NAME=TO,... and move controls at these seconds of the console's time
+  --bench SECONDS [--warm SECONDS] [--out FILE]
+                       and measure frame times after a while, leave a report at
+                       FILE and every frame in FILE.csv, and exit
+
+  --renderer software  draw without the graphics card (or: gpu)
+  --mute               no sound this time
+  --stats small|full   show frame times over the picture, as F3 does
+  --user DIR           keep settings and console files there
+  --cache DIR          keep translated code and shaders there instead of in the user's folder
+  --snap FILE.png [--after SECONDS]
+                       save a picture of the window after a while and exit
+  --size WIDTHxHEIGHT  open the window like that";
+
+/// What the command line asks for.
+#[derive(Default)]
+struct Options {
+    pub home: PathBuf,
+    pub cache: Option<PathBuf>,
+    pub nand: Option<PathBuf>,
+    pub keys: Option<PathBuf>,
+    pub fuses: Option<PathBuf>,
+    pub hdd: Option<PathBuf>,
+    pub hdd_scratch: bool,
+    pub disc: Option<PathBuf>,
+    pub resume: Option<PathBuf>,
+    pub paused: bool,
+    pub mute: bool,
+    pub software: bool,
+    pub one_thread: bool,
+    pub strict: bool,
+    pub developer: bool,
+    pub stats: perf::Panel,
+    pub script: Vec<(f64, String, i32)>,
+    pub bench: Option<bench::Bench>,
+    pub size: Option<[f32; 2]>,
+    pub snap: Option<(String, f32)>,
+}
+
+fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut o = Options { home: xe_boot::settings::home(), ..Default::default() };
+    let mut args = args.peekable();
+    let mut after = 20.0;
+    let (mut length, mut warm, mut out) = (None, 0.0, String::from("user/out/bench.txt"));
+    let seconds = |s: String| s.parse::<f32>().map_err(|_| format!("{s} is not a number of seconds"));
+    while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--nand" => o.nand = Some(value()?.into()),
+            "--keys" => o.keys = Some(value()?.into()),
+            "--fuses" => o.fuses = Some(value()?.into()),
+            "--hdd" => o.hdd = Some(value()?.into()),
+            "--hdd-scratch" => o.hdd_scratch = true,
+            "--disc" => o.disc = Some(value()?.into()),
+            "--load" => o.resume = Some(value()?.into()),
+            "--paused" => o.paused = true,
+            "--one-thread" => o.one_thread = true,
+            // What used to be asked for with these is the rule now.
+            "--lax" | "--boot" => {}
+            "--strict" => o.strict = true,
+            "--dev" => o.developer = true,
+            "--bench" => length = Some(seconds(value()?)?),
+            "--warm" => warm = seconds(value()?)?,
+            "--out" => out = value()?,
+            "--pad" => {
+                let event = |e: &str| {
+                    let (at, what) = e.split_once(':')?;
+                    let (name, to) = what.split_once('=').unwrap_or((what, "1"));
+                    Some((at.parse().ok()?, name.to_string(), to.parse().ok()?))
+                };
+                o.script = value()?.split(',').map(event).collect::<Option<_>>().ok_or("--pad needs SECONDS:NAME=TO,...")?;
+            }
+            iso if !iso.starts_with('-') && iso.to_lowercase().ends_with(".iso") => o.disc = Some(iso.into()),
+            "--mute" => o.mute = true,
+            "--stats" => o.stats = if value()? == "small" { perf::Panel::Small } else { perf::Panel::Full },
+            "--renderer" => match value()?.as_str() {
+                "gpu" => {}
+                "software" => o.software = true,
+                other => return Err(format!("--renderer {other}: gpu or software")),
+            },
+            "--user" => o.home = value()?.into(),
+            "--cache" => o.cache = Some(value()?.into()),
+            "--snap" => o.snap = Some((value()?, 0.0)),
+            "--after" => after = seconds(value()?)?,
+            "--size" => {
+                let size = value()?;
+                let numbers = size.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
+                o.size = Some(numbers.ok_or("--size needs WIDTHxHEIGHT")?);
+            }
+            other => return Err(format!("unknown option {other}\n\n{USAGE}")),
+        }
+    }
+    o.bench = length.map(|l| bench::Bench::new(l, warm, out));
+    if let Some(s) = &mut o.snap {
+        s.1 = after;
+    }
+    Ok(o)
+}
+
+/// Tell the user why there is no window: in the terminal the app was started
+/// from, or else in a window of the system's.
+fn fail(why: &str) -> ! {
+    eprintln!("{why}");
+    if !terminal() {
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("xbox-eos").set_description(why).show();
+    }
+    std::process::exit(1)
+}
+
+/// Join the terminal the app was started from, if there is one.
+#[cfg(windows)]
+fn terminal() -> bool {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleWindow};
+    // SAFETY: neither call takes memory of ours.
+    unsafe { !GetConsoleWindow().is_null() || AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+}
+
+#[cfg(not(windows))]
+fn terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stderr().is_terminal()
+}
+
+/// Keep what a broken-down thread says: the app shows it if it was the
+/// console's, and it is the last thing written if it was the window's.
+fn watch_for_panics(home: PathBuf) {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        usual(info);
+        let what = format!("{info}");
+        if std::thread::current().name() == Some("main") {
+            let log = home.join("crash.txt");
+            let _ = std::fs::write(&log, format!("{what}\n\n{}", std::backtrace::Backtrace::force_capture()));
+            fail(&format!("xbox-eos broke down, and has to close.\n\n{what}\n\nMore is in {}.", log.display()));
+        }
+        *console::PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+    }));
+}
+
+/// Open the window as the arguments say, and return once it is closed.
+pub fn run(args: impl Iterator<Item = String>) {
+    terminal();
+    let args: Vec<String> = args.collect();
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        return println!("{USAGE}");
+    }
+    let options = parse(args.into_iter()).unwrap_or_else(|e| fail(&e));
+    watch_for_panics(options.home.clone());
+
+    let mut events = match EventLoop::with_user_event().build() {
+        Ok(e) => e,
+        Err(e) => fail(&format!("The window could not be opened: {e}")),
+    };
+    let step = Step::new(events.create_proxy());
+    let options = Arc::new(Mutex::new(Some(options)));
+    // Best is a frame that does not wait for the display. Waiting was seen to take up to
+    // 60 ms a frame while Windows moves the window, and to have NVIDIA's driver slow the
+    // whole desktop down to the console. The driver settles that with the first frame the
+    // window can have, so a card that has to wait gets another window.
+    for mode in [wgpu::PresentMode::Mailbox, wgpu::PresentMode::AutoVsync] {
+        let ended = open(&mut events, &step, mode, options.clone());
+        if step.is_open() && ended.is_ok() {
+            return;
+        }
+        if let Err(e) = ended {
+            fail(&format!("The window could not be kept open: {e}"));
+        }
+    }
+    fail("The window could not be opened.\n\nxbox-eos needs a graphics card with Vulkan or Direct3D 12, and a current driver.");
+}
+
+/// Open the window and stay until it is closed. The app takes the `options`, unless the
+/// graphics card cannot show frames in this `mode`.
+fn open(
+    events: &mut EventLoop<eframe::UserEvent>,
+    step: &Arc<Step>,
+    mode: wgpu::PresentMode,
+    options: Arc<Mutex<Option<Options>>>,
+) -> Result<(), EventLoopError> {
+    // The console draws with the same device as the window, so its picture
+    // can go from one to the other.
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    wgpu_options.surface.present_mode = mode;
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut wgpu_options.wgpu_setup {
+        new.instance_descriptor.backends = host::BACKENDS;
+        let usual = new.device_descriptor.clone();
+        new.device_descriptor = Arc::new(move |a| if host::suits(a).is_ok() { host::descriptor(a) } else { usual(a) });
+        new.native_adapter_selector = Some(Arc::new(move |all, surface| {
+            let shows = |a: &&wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+            let best = all.iter().filter(shows).min_by_key(|a| (host::suits(a).is_err(), host::rank(a)));
+            let best = best.ok_or("no graphics card found")?;
+            let can = |s: &wgpu::Surface| s.get_capabilities(best).present_modes.contains(&mode);
+            if mode == wgpu::PresentMode::Mailbox && !surface.is_some_and(can) {
+                return Err("frames have to wait for the display".into());
+            }
+            Ok(best.clone())
+        }));
+    }
+    let size = options.lock().unwrap().as_ref().and_then(|o| o.size);
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size(size.unwrap_or([1240.0, 800.0]))
+        .with_min_inner_size([640.0, 480.0])
+        .with_icon(theme::mark());
+    let native = eframe::NativeOptions { wgpu_options, viewport, ..Default::default() };
+    let its = step.clone();
+    let made = Box::new(move |cc: &eframe::CreationContext| {
+        let card = cc.wgpu_render_state.as_ref().and_then(|r| match host::suits(&r.adapter) {
+            Ok(()) => Some(host::Card::shared(&r.adapter, &r.device, &r.queue)),
+            Err(e) => {
+                eprintln!("drawing in software: {e}");
+                None
+            }
+        });
+        let options = options.lock().unwrap().take().ok_or("the app is open already")?;
+        Ok(Box::new(app::App::new(cc, options, card, its)) as Box<dyn eframe::App>)
+    });
+    let window = eframe::create_native("xbox-eos", native, made, events);
+    events.run_app_on_demand(&mut InStep { window, step: step.clone() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(line: &str) -> Result<Options, String> {
+        parse(line.split_whitespace().map(str::to_string))
+    }
+
+    #[test]
+    fn the_command_line_is_understood() {
+        assert_eq!(options("D:/Games/One.ISO").unwrap().disc, Some("D:/Games/One.ISO".into()));
+        let o = options("--lax --hdd a.img --disc b.iso --after 3 --snap c.png --size 800x600").unwrap();
+        assert_eq!((o.hdd, o.disc, o.snap), (Some("a.img".into()), Some("b.iso".into()), Some(("c.png".into(), 3.0))));
+        assert_eq!(o.size, Some([800.0, 600.0]));
+        assert!(options("--disc").is_err());
+        assert!(options("--bogus").is_err());
+    }
+}

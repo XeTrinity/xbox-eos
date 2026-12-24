@@ -1,4 +1,4 @@
-//! The console's program, while it runs.
+//! The console's process, while it runs.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,10 @@ use crate::{Home, lock};
 const CHANGED: &str = "console";
 const LAST_WORDS: usize = 2000;
 
+/// First on the command line, it makes this program the console's window. A process
+/// of its own keeps the launcher going if the console breaks down.
+pub const ARGUMENT: &str = "--console";
+
 #[derive(Clone, Serialize)]
 pub struct Running {
     disc: Option<PathBuf>,
@@ -23,15 +27,6 @@ pub struct Running {
 
 #[derive(Clone, Default)]
 pub struct Console(Arc<Mutex<Option<Running>>>);
-
-/// The program: next to this one, or where the project builds it.
-fn program() -> Result<PathBuf, String> {
-    let name = format!("xe-view{}", std::env::consts::EXE_SUFFIX);
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let beside = me.parent().map(|d| d.join(&name));
-    let built = me.ancestors().skip(2).map(|d| d.join("target/release").join(&name));
-    beside.into_iter().chain(built).find(|p| p.is_file()).ok_or_else(|| format!("{name} is missing. It belongs next to the launcher."))
-}
 
 impl Console {
     pub fn on(&self) -> bool {
@@ -43,8 +38,8 @@ impl Console {
         if running.is_some() {
             return Err("The console is on already. Turn it off to start another game.".into());
         }
-        let mut c = Command::new(program()?);
-        c.arg("--user").arg(home).stderr(Stdio::piped());
+        let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        c.arg(ARGUMENT).arg("--user").arg(home).stderr(Stdio::piped());
         if let Some(d) = &disc {
             c.arg("--disc").arg(d);
         }

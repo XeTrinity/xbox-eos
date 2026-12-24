@@ -58,5 +58,5 @@ names no buyer: the console lists it but does not start it.
 
 ## Taking it with you
 
-Make a folder called `user` next to the programs. Settings, console files and drives are
+Make a folder called `user` next to the program. Settings, console files and drives are
 then kept in there, instead of in your account.

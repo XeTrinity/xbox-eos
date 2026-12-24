@@ -97,6 +97,12 @@ pub fn remove_folder(home: State<'_, Home>, path: PathBuf) -> Result<(), String>
     Settings::change(&home.0, |s| s.folders.retain(|f| *f != path)).map(drop)
 }
 
+/// The program's own license, and those of the work of others in it.
+#[tauri::command]
+pub fn licenses() -> &'static str {
+    concat!(include_str!("../../../LICENSE"), "\n\n", include_str!("../../../THIRD-PARTY-LICENSES.txt"))
+}
+
 #[tauri::command]
 pub fn open_home(home: State<'_, Home>) {
     shelf::open_folder(&home.0);

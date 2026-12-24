@@ -1,0 +1,42 @@
+name: Licenses
+
+# Whether THIRD-PARTY-LICENSES.txt still fits the libraries. Runs only when they change.
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths: &libraries
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - launcher/package.json
+      - launcher/bun.lock
+      - about.toml
+      - scripts/licenses.*
+      - THIRD-PARTY-LICENSES.txt
+      - .github/workflows/licenses.yml
+  pull_request:
+    paths: *libraries
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  licenses:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-about@0.9.3
+      - run: bun scripts/licenses.ts
+      - run: |
+          git diff --stat --exit-code -- THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE) { throw "The libraries changed. Run bun scripts/licenses.ts and commit THIRD-PARTY-LICENSES.txt." }

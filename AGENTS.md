@@ -48,6 +48,9 @@ The most common defect in this repo is a change that works on the path you teste
   loading, failed, console running.
 - **Systems.** Code for one operating system needs an answer for the others. Say which
   you ran it on.
+- **Libraries.** After adding, updating or removing one, run `bun scripts/licenses.ts` and
+  include `THIRD-PARTY-LICENSES.txt`. Keep both `Cargo.lock` files on the same versions.
+  Do not add a license to `about.toml` without asking.
 - **Docs.** Correct what the change made wrong, `docs/ROADMAP.md` included.
 
 # Check your work
@@ -63,7 +66,7 @@ cd launcher && bun install && bun run build         # after a change to the laun
 - More tests at a time can run out of graphics memory ("Out of Memory" from wgpu).
 - Add no new warnings. Do not call a failure old before you have seen it without your
   change.
-- The launcher is a workspace of its own. After a change to `xe-boot` or
+- The launcher is a workspace of its own. After a change to `xe-boot`, `xe-view` or
   `launcher/src-tauri`, also run `cargo clippy` in `launcher/src-tauri`.
 - Always run `cargo fmt`. In `launcher/src-tauri` and `tools/security-value` it has to run
   separately. Tables that read better by hand are exempt with `#[rustfmt::skip]`.

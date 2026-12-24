@@ -22,9 +22,8 @@ Expect most other games to have problems. There is no network and no Kinect. The
 You need 64-bit Windows 10 or 11, a processor from about 2015 or later, and a graphics
 card with a current driver for Vulkan or Direct3D 12.
 
-Download the zip from [Releases](https://github.com/XeTrinity/xbox-eos/releases), unpack
-all of it, and open `xbox-eos.exe`. Windows may warn about it, because the program is not
-signed. You can also [build it yourself](docs/DEVELOPMENT.md#build).
+Download `xbox-eos.exe` from [Releases](https://github.com/XeTrinity/xbox-eos/releases)
+and open it. Windows may warn about it, because the program is not signed. You can also [build it yourself](docs/DEVELOPMENT.md#build).
 
 1. **Set up your console.** Drop the folder with your console's backups on the
    console files page. It says what is right, what is wrong and what is missing.

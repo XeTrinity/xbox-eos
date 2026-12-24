@@ -523,7 +523,8 @@ fn run(
 
         // While pictures come, the window is drawn again for those alone: a
         // display in step with it would have to show the extra ones too.
-        let between = running && swapped.elapsed() < Duration::from_millis(100) && swapped < last_publish;
+        let pictures = running && swapped.elapsed() < Duration::from_millis(100);
+        let between = pictures && swapped < last_publish;
         if dirty && !between && last_publish.elapsed() >= Duration::from_millis(33) {
             let state = if s.stop.is_some() {
                 RunState::Halted
@@ -532,14 +533,16 @@ fn run(
             } else {
                 RunState::Paused
             };
-            if !running || swapped.elapsed() >= Duration::from_millis(100) {
+            if !pictures {
                 s.picture(&shown);
             }
             let snap = capture(&mut s, state, if running { mips } else { 0.0 });
             *shared.lock().unwrap() = snap;
             last_publish = Instant::now();
             dirty = false;
-            (shown.repaint)();
+            if !pictures {
+                (shown.repaint)();
+            }
         }
     }
 }

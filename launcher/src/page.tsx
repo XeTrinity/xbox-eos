@@ -1,13 +1,26 @@
+import { ArrowLeft } from "lucide-react";
 import type { ReactNode } from "react";
+import { Button } from "./ui/button";
 import { WindowButtons } from "./window-buttons";
 
-type Props = { name: string; tools?: ReactNode; children: ReactNode };
+type Props = {
+  name: string;
+  /** For a page that another one opened. */
+  back?: () => void;
+  tools?: ReactNode;
+  children: ReactNode;
+};
 
 /** A page under a header that stands in for the window's title bar. */
-export function Page({ name, tools, children }: Props) {
+export function Page({ name, back, tools, children }: Props) {
   return (
     <main className="flex min-w-0 flex-1 flex-col">
       <header data-tauri-drag-region className="flex h-12 shrink-0 items-center gap-2 border-b border-line pl-4">
+        {back && (
+          <Button look="ghost" aria-label="Back" title="Back" className="-ml-2.5" onClick={back}>
+            <ArrowLeft />
+          </Button>
+        )}
         <h1 className="pointer-events-none mr-auto font-medium">{name}</h1>
         {tools}
         <WindowButtons />

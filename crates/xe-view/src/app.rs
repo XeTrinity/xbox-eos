@@ -2,6 +2,7 @@
 //! there. The launcher has the rest.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use crate::console::{Console, Launch};
 use crate::input::{Controls, Input};
 use crate::job::{self, Picked};
 use crate::sound::Sound;
+use crate::step::Step;
 use crate::theme::{self, BAD, GROUND, INK, LINE, MUTED, muted, small};
 use crate::worker::{Cmd, RunState};
 use crate::{Options, machine};
@@ -97,8 +99,9 @@ fn texture(ctx: &egui::Context, png: &[u8]) -> Option<TextureHandle> {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, options: Options, card: Option<Card>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, options: Options, card: Option<Card>, step: Arc<Step>) -> Self {
         let ctx = &cc.egui_ctx;
+        step.open(ctx);
         theme::install(ctx);
         let home = options.home.clone();
         let (settings, trouble) = Settings::load(&home);
@@ -107,7 +110,7 @@ impl App {
         sound.volume = settings.volume;
         let mut app = App {
             card,
-            console: Console::default(),
+            console: Console::new(step),
             sound,
             input: Input::new(&settings),
             controls: Controls::default(),
@@ -801,7 +804,7 @@ mod tests {
         let bench = Some(crate::bench::Bench::new(0.0, 0.0, out.clone()));
         let ctx = egui::Context::default();
         let options = Options { home: home.clone(), mute: true, bench, ..Default::default() };
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options, None);
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options, None, Arc::default());
         // eframe calls nothing but this for a window that is minimized.
         let mut tick = || ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
         tick();
