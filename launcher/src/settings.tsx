@@ -1,8 +1,9 @@
 import clsx from "clsx";
-import { Check, Folder, FolderOpen, FolderPlus, Pipette, Scale, X } from "lucide-react";
+import { Check, Folder, FolderOpen, FolderPlus, Pipette, Scale, Trash2, X } from "lucide-react";
 import { useCallback, useState } from "react";
 import type { PageProps } from "./app";
 import { Controller } from "./controller";
+import { size } from "./game";
 import * as native from "./native";
 import { Column, Group, Page, Row } from "./page";
 import { Button } from "./ui/button";
@@ -27,6 +28,8 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
     </Row>
   );
   const [licenses, setLicenses] = useState<string>();
+  // It grows while the console is on.
+  const known = running === null && prefs.cache > 0;
   if (licenses) {
     return (
       <Page key="licenses" name="Licenses" back={() => setLicenses(undefined)}>
@@ -94,6 +97,16 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
             <Button onClick={() => native.openHome()}>
               <FolderOpen />
               Open
+            </Button>
+          </Row>
+          <Row name="Cache" about={`Makes games load faster, and fills as you play.${known ? ` Takes ${size(prefs.cache)}.` : ""}`}>
+            <Button
+              disabled={!known}
+              title={running ? "Turn the console off first" : undefined}
+              onClick={() => attempt("The cache was not cleared", native.clearCache())}
+            >
+              <Trash2 />
+              Clear
             </Button>
           </Row>
         </Group>

@@ -28,6 +28,9 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let user = args.next().filter(|a| a == "--user").and_then(|_| args.next());
     let home = user.map_or_else(xe_boot::settings::home, PathBuf::from);
+    // The browser would take it from its own program's folder otherwise.
+    let home = std::path::absolute(&home).unwrap_or(home);
+    let browser = home.join("browser");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(settings::Trouble::look(&home))
@@ -55,6 +58,7 @@ fn main() {
             settings::bind_button,
             settings::bind_key,
             settings::change_settings,
+            settings::clear_cache,
             settings::controls,
             settings::licenses,
             settings::open_home,
@@ -67,6 +71,13 @@ fn main() {
             setup::type_key,
             setup::use_files,
         ])
+        // Here rather than from the configuration, to keep what the browser stores with
+        // everything else of the user's.
+        .setup(move |app| {
+            let window = &app.config().app.windows[0];
+            tauri::WebviewWindowBuilder::from_config(app, window)?.data_directory(browser).build()?;
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("the launcher's window could not be opened");
 }

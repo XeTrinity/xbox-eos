@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use xe_cpu::Bus;
 use xe_crypto::sha1;
 use xe_machine::disc::Disc;
-use xe_machine::disk_image::DiskImage;
+use xe_machine::disk_image::{self, DiskImage};
 use xe_machine::fatx::{self, STORAGE, Volume};
 use xe_machine::package::Package;
 use xe_machine::{Soc, State, dvd_auth, sata};
@@ -86,6 +86,19 @@ fn a_drive_in_use_says_so() {
     let _reader = DiskImage::open(&t.0, true).unwrap();
     assert!(DiskImage::open(&t.0, true).is_ok(), "any number may only read it");
     assert_eq!(DiskImage::open(&t.0, false).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_drive_takes_the_room_of_what_is_on_it() {
+    let t = Temp::new("room");
+    DiskImage::create(&t.0, 120_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&t.0, false).unwrap();
+    let blank = disk_image::on_disk(&t.0).unwrap();
+    assert!((1..2 << 20).contains(&blank), "{blank}");
+    d.write(1 << 20, &vec![1; 8 << 20]).unwrap();
+    d.flush().unwrap();
+    let written = disk_image::on_disk(&t.0).unwrap() - blank;
+    assert!((8 << 20..10 << 20).contains(&written), "{written}");
 }
 
 #[test]

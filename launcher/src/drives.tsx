@@ -167,6 +167,7 @@ function DrivePanel(props: PanelProps) {
             {d.state === "blank" && `${size(d.bytes)}, not formatted yet`}
             {d.state === "in_use" && !inside && "A console is using it. What is on it can be seen when that is off."}
             {d.state === "bad" && d.why}
+            {(inside || d.state === "blank") && d.on_disk !== null && `. Takes ${size(d.on_disk)} on this computer.`}
           </p>
         </div>
         {d.state === "blank" && (

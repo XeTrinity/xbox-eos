@@ -3,6 +3,7 @@
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
+pub mod cache;
 pub mod controls;
 pub mod drives;
 pub mod games;

@@ -48,6 +48,8 @@ export type Preferences = Settings & {
   on_accent: string;
   folders: string[];
   home: string;
+  /** How much is kept to load faster, in bytes. */
+  cache: number;
   /** Whether the console's files are there. */
   ready: boolean;
   /** Why the settings had to start afresh. Told once. */
@@ -59,6 +61,7 @@ export const changeSettings = (change: Partial<Settings>) => invoke<void>("chang
 export const addFolder = () => invoke<void>("add_folder");
 export const removeFolder = (path: string) => invoke<void>("remove_folder", { path });
 export const licenses = () => invoke<string>("licenses");
+export const clearCache = () => invoke<void>("clear_cache");
 export const openHome = () => invoke<void>("open_home");
 
 export type Named = { name: string; label: string };
@@ -90,7 +93,8 @@ export type Thing = {
 export type Node = { name: string; bytes: number; inside: Node[] | null };
 export type Inside = { bytes: number; free: number; contents: Thing[]; files: Node[] };
 /** `listed` tells whether the user put it on the list, so that it can be taken off. */
-export type Drive = { path: string; name: string; attached: boolean; listed: boolean } & (
+/** `on_disk` is the room its file takes on this computer. */
+export type Drive = { path: string; name: string; attached: boolean; listed: boolean; on_disk: number | null } & (
   | ({ state: "ready" } & Inside)
   | { state: "blank"; bytes: number }
   | { state: "in_use" }

@@ -33,6 +33,15 @@ impl Console {
         lock(&self.0).is_some()
     }
 
+    /// Do something that no console may come in between of.
+    pub fn while_off<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let running = lock(&self.0);
+        if running.is_some() {
+            return Err("Turn the console off first.".into());
+        }
+        work()
+    }
+
     fn start(&self, app: AppHandle, home: &Path, disc: Option<PathBuf>) -> Result<(), String> {
         let mut running = lock(&self.0);
         if running.is_some() {

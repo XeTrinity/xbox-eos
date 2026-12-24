@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use xe_machine::content::{self, Content, Kind};
-use xe_machine::disk_image::DiskImage;
+use xe_machine::disk_image::{self, DiskImage};
 use xe_machine::fatx::{self, Item, STORAGE, Volume};
 use xe_machine::package::Package;
 
@@ -68,6 +68,8 @@ pub struct Drive {
     pub attached: bool,
     /// Whether it is here because the user listed it, and not for where it is.
     pub listed: bool,
+    /// The room its file takes on the user's computer, if that can be told.
+    pub on_disk: Option<u64>,
     #[serde(flatten)]
     pub state: State,
 }
@@ -87,6 +89,7 @@ pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
             name: name(&path),
             attached: mine,
             listed: !near.contains(&path) && s.drives.iter().any(|d| home.join(d) == path),
+            on_disk: disk_image::on_disk(&path).ok(),
             state: if mine && on { State::InUse } else { look_into(&path) },
             path,
         }

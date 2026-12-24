@@ -60,6 +60,27 @@ fn make_sparse(_: &File) -> Result<()> {
     Ok(())
 }
 
+/// The room a drive's file takes: the parts that were never written take none, but
+/// count for the length that file managers show. Works while a console has the drive.
+#[cfg(windows)]
+pub fn on_disk(path: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+    let name: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0;
+    // SAFETY: the name ends with a zero, and both it and `high` outlive the call.
+    let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+    // That length can also be a real one: then there is no error.
+    let error = Error::last_os_error();
+    if low == INVALID_FILE_SIZE && error.raw_os_error() != Some(0) { Err(error) } else { Ok((high as u64) << 32 | low as u64) }
+}
+
+#[cfg(unix)]
+pub fn on_disk(path: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.blocks() * 512)
+}
+
 impl DiskImage {
     /// Make a blank drive. Never replaces a file.
     pub fn create(path: &Path, sectors: u64) -> Result<()> {

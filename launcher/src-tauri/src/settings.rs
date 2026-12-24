@@ -9,8 +9,9 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::controls::{self, BUTTONS, CONTROLS, Control};
 use xe_boot::settings::{Accent, Settings, View};
-use xe_boot::{BootConfig, shelf};
+use xe_boot::{BootConfig, cache, shelf};
 
+use crate::console::Console;
 use crate::{Home, lock};
 
 /// What was wrong with the settings when the launcher started, until it is told.
@@ -30,6 +31,8 @@ pub struct Preferences {
     /// For text on the accent colour.
     on_accent: Accent,
     home: PathBuf,
+    /// How much is kept to load faster, in bytes.
+    cache: u64,
     /// Whether the console's files are there.
     ready: bool,
     trouble: Option<String>,
@@ -63,6 +66,7 @@ pub fn preferences(home: State<'_, Home>, trouble: State<'_, Trouble>) -> Prefer
         settings,
         ready: BootConfig::in_folder(&home.0).complete(),
         home: home.0.clone(),
+        cache: cache::bytes(&home.0),
         trouble: lock(&trouble.0).take(),
     }
 }
@@ -101,6 +105,11 @@ pub fn remove_folder(home: State<'_, Home>, path: PathBuf) -> Result<(), String>
 #[tauri::command]
 pub fn licenses() -> &'static str {
     concat!(include_str!("../../../LICENSE"), "\n\n", include_str!("../../../THIRD-PARTY-LICENSES.txt"))
+}
+
+#[tauri::command(async)]
+pub fn clear_cache(home: State<'_, Home>, console: State<'_, Console>) -> Result<(), String> {
+    console.while_off(|| cache::clear(&home.0).map_err(|e| e.to_string()))
 }
 
 #[tauri::command]

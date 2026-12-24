@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "xbox-eos",
         "width": 1120,
         "height": 720,
