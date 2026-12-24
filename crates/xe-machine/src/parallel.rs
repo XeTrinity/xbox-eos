@@ -7,6 +7,12 @@
 //! code and the passing of time. A thread that did such a thing itself stops
 //! there, so that others never see it go on without its effect.
 //!
+//! A tlbiel need not wait that long, since it reaches one other thread only.
+//! If that one may have such an entry, it drops it between two of its own
+//! instructions, and the thread with the tlbiel does nothing until it has. If
+//! that takes too long, it stops as above. The kernel flushes page by page on
+//! all threads at once, thousands in a row, mostly pages that none has loaded.
+//!
 //! The graphics processor has a host thread of its own in a round. It takes in
 //! commands up to the first whose effects a CPU thread could notice, such as
 //! a fence; those wait for the end of the round as well.
@@ -22,10 +28,10 @@
 //! plain stores, if the value it replaces is back to what lwarx saw. Other
 //! stwcx. are noticed.
 
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use xe_cpu::{Bus, BusFault, Halt, Thread, irq};
+use xe_cpu::{Bus, BusFault, Counts, Event, Halt, Thread, irq};
 use xe_gpu::host::{Pages, Slots};
 use xe_jit::{Found, Jit, Key, Mode};
 
@@ -42,6 +48,10 @@ const ROUND: u64 = 16384;
 const SPINS: u32 = 64;
 /// How often to try to get at the devices before sleeping.
 const PATIENCE: u32 = 20_000;
+/// How often to look whether the other thread of the core has done a tlbiel
+/// before leaving that to the end of the round. A few microseconds, which is
+/// what another round costs.
+const FLUSH_PATIENCE: u32 = 200;
 const MARKS: usize = 1 << 12;
 
 /// What only running in parallel needs.
@@ -53,6 +63,56 @@ pub(crate) struct Parallel {
     /// Threads that did nothing but spin when they last ran.
     spinning: [bool; THREADS],
     waits: [Waits; THREADS],
+    flushes: [Flushes; THREADS],
+    /// What each thread has in its TLB.
+    tlbs: [Arc<Counts>; THREADS],
+}
+
+/// TLB entries that a thread has to drop for the other one of its core.
+#[derive(Default)]
+struct Flushes {
+    /// There are some. Only changes under the lock.
+    any: AtomicBool,
+    asked: Mutex<Asked>,
+}
+
+#[derive(Default)]
+struct Asked {
+    /// The thread is doing its part of the round. Otherwise it drops the
+    /// entries before it does anything else.
+    running: bool,
+    /// The RB of each tlbiel.
+    rbs: Vec<u64>,
+}
+
+impl Flushes {
+    /// Ask for a flush. True if the thread has to be waited for.
+    fn ask(&self, rb: u64) -> bool {
+        let mut a = self.asked.lock().unwrap();
+        a.rbs.push(rb);
+        self.any.store(true, Relaxed);
+        a.running
+    }
+
+    /// Do what was asked of `t`, which this is about.
+    fn answer(&self, t: &mut Thread) {
+        if self.any.load(Relaxed) {
+            self.carry_out(&mut self.asked.lock().unwrap(), t);
+        }
+    }
+
+    /// The same where `t` begins or ends its part of a round.
+    fn set_running(&self, t: &mut Thread, on: bool) {
+        let mut a = self.asked.lock().unwrap();
+        self.carry_out(&mut a, t);
+        a.running = on;
+    }
+
+    fn carry_out(&self, a: &mut Asked, t: &mut Thread) {
+        a.rbs.drain(..).for_each(|rb| t.tlb_invalidate(rb));
+        // Whoever waits for this must also see what `t` stored before.
+        self.any.store(false, Release);
+    }
 }
 
 /// What a thread's registers were when it last stopped to spin.
@@ -87,7 +147,7 @@ impl Waits {
 impl Parallel {
     fn new() -> std::io::Result<Parallel> {
         let hosts = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Ok(Parallel { pool: Pool::new(hosts.min(THREADS + 1) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS], waits: Default::default() })
+        Ok(Parallel { pool: Pool::new(hosts.min(THREADS + 1) - 1)?, marks: (0..MARKS).map(|_| AtomicU64::new(2)).collect(), spinning: [false; THREADS], waits: Default::default(), flushes: Default::default(), tlbs: Default::default() })
     }
 }
 
@@ -95,6 +155,8 @@ struct Round<'a> {
     devices: Mutex<&'a mut Soc>,
     ram: usize,
     marks: &'a [AtomicU64],
+    flushes: &'a [Flushes; THREADS],
+    tlbs: &'a [Arc<Counts>; THREADS],
     /// What the graphics card has, by page.
     card: Option<Arc<[AtomicU8]>>,
     slots: Option<Arc<Slots>>,
@@ -118,6 +180,8 @@ struct Port<'r, 'a> {
     line: bool,
     /// Recompiled code has been overwritten.
     stale: bool,
+    /// The thread has interrupted several others at once.
+    called: bool,
     attention: bool,
 }
 
@@ -241,9 +305,13 @@ impl Bus for Port<'_, '_> {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault> {
         let Some(at) = self.ram(addr, data.len()) else {
             let mut d = self.devices();
+            let before = d.iic.raised_count;
             let r = d.write(addr, data);
             let (line, stale) = (d.iic.line(self.id), !d.code.stale.is_empty());
+            let called = d.iic.raised_count > before + 1;
             drop(d);
+            self.called |= called;
+            self.attention |= called;
             self.note(line, stale);
             return r;
         };
@@ -361,9 +429,16 @@ impl Slice<'_> {
     /// Run up to `limit` steps in all. `alone`: no other thread runs now.
     fn run(&mut self, round: &Round, limit: u64, alone: bool) {
         let line = self.t.irq & irq::EXTERNAL != 0;
-        let mut port = Port { round, id: self.id, line, stale: false, attention: false };
+        let mut port = Port { round, id: self.id, line, stale: false, called: false, attention: false };
         self.spinning = false;
+        // Nobody can wait for a thread that runs alone.
+        if !alone {
+            round.flushes[self.id].set_running(self.t, true);
+        }
         self.go(&mut port, limit, alone);
+        if !alone {
+            round.flushes[self.id].set_running(self.t, false);
+        }
         self.set_line(port.line);
         if !alone && !self.spinning {
             round.busy.fetch_sub(1, Relaxed);
@@ -374,17 +449,52 @@ impl Slice<'_> {
         if on { self.t.irq |= irq::EXTERNAL } else { self.t.irq &= !irq::EXTERNAL }
     }
 
+    /// Have the other thread of the core drop what the tlbiel this one has
+    /// just run names. False if it has not done so yet: then this one must
+    /// not go on in this round.
+    fn flush_other(&mut self, round: &Round, rb: u64) -> bool {
+        // An entry the other one loads from now on came after the tlbiel, on
+        // the console as well.
+        let other = &round.flushes[self.id ^ 1];
+        if round.tlbs[self.id ^ 1].nothing_for(rb) || !other.ask(rb) {
+            return true;
+        }
+        (0..FLUSH_PATIENCE).any(|_| {
+            // It may be waiting for this one in turn.
+            round.flushes[self.id].answer(self.t);
+            std::hint::spin_loop();
+            !other.any.load(Acquire)
+        })
+    }
+
     fn go(&mut self, port: &mut Port, limit: u64, alone: bool) {
         let round = port.round;
         let mut inside = false;
         let mut looked = 0;
         let mut worked_from = self.n;
-        while self.n < limit && self.t.running && self.t.event.is_none() {
+        while self.n < limit && self.t.running {
+            round.flushes[self.id].answer(self.t);
+            match self.t.event {
+                None => {}
+                Some(Event::Tlbiel(rb)) => {
+                    self.t.event = None;
+                    if !self.flush_other(round, rb) {
+                        return;
+                    }
+                }
+                Some(_) => return,
+            }
             if std::mem::take(&mut port.attention) {
                 self.set_line(port.line);
                 if port.stale {
                     return;
                 }
+            }
+            // They only hear of it after the round, so end it once nobody else
+            // works: the kernel has all threads do something and then does the
+            // same itself.
+            if port.called && !alone && round.busy.load(Relaxed) == !self.spinning as usize {
+                return;
             }
             if std::mem::take(&mut self.t.yield_hint) {
                 let spun = self.n - worked_from < SPIN_SLICE;
@@ -476,6 +586,11 @@ impl Machine {
         let limit = limit.min(ROUND);
         self.soc.gpu.defer = true;
         let state = self.in_parallel.as_mut().unwrap();
+        for (known, t) in state.tlbs.iter_mut().zip(&self.cpus) {
+            if !Arc::ptr_eq(known, t.tlb.counts()) {
+                *known = t.tlb.counts().clone();
+            }
+        }
         let ram = self.soc.ram.as_mut_ptr() as usize;
         let round = Round {
             card: self.soc.gpu.renderer.pages().map(Pages::shared),
@@ -484,6 +599,8 @@ impl Machine {
             devices: Mutex::new(&mut self.soc),
             ram,
             marks: &state.marks,
+            flushes: &state.flushes,
+            tlbs: &state.tlbs,
             jit: self.jit.as_ref().unwrap(),
             hooks: &self.hooks,
             busy: AtomicUsize::new(0),
@@ -494,8 +611,8 @@ impl Machine {
         for (id, t) in self.cpus.iter_mut().enumerate().filter(|(_, t)| t.running) {
             let mut s = Slice { id, t, n: 0, retired: 0, runs: 0, spinning: false, halt: None, hooked: false, wanted: Vec::new() };
             // Most threads that spin will go on doing so, which is not worth
-            // a host thread.
-            if state.spinning[id] {
+            // a host thread. An interrupt gives them something to do.
+            if state.spinning[id] && !s.t.interrupt_due() {
                 s.run(&round, SPIN_SLICE.min(limit), true);
             }
             slices.push(Mutex::new(s));
@@ -536,6 +653,9 @@ impl Machine {
             outcomes.push(Outcome { id: s.id, halt: s.halt, hooked: s.hooked, wanted: s.wanted });
         }
         self.entered += runs;
+        for (f, t) in state.flushes.iter().zip(&mut self.cpus) {
+            f.answer(t);
+        }
         self.soc.gpu.defer = false;
         // With all threads waiting there is nothing to go beside, and what
         // they wait for may be this.

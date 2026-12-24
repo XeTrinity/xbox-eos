@@ -392,7 +392,7 @@ fn store_faulting_on_its_second_page_writes_nothing() {
     let mut ram = FlatRam::new(0, 0x10000);
     let mut t = thread();
     split_pages(&mut t);
-    t.tlb.pop();
+    t.tlb.retain(|e| e.ea != 0x3000);
     t.gpr[4] = 0x2FFE;
     t.gpr[5] = 0xAABB_CCDD;
     ram.load_words(CODE, &[stw(5, 4, 0)]);
@@ -697,7 +697,7 @@ fn software_tlb_load_and_slb_translate() {
     t.pc = CODE;
     t.run(&mut ram, 2).unwrap();
     assert_eq!(t.slb.len(), 1);
-    assert_eq!(t.tlb, vec![xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000, slot: t.tlb[0].slot }]);
+    assert_eq!(t.tlb[..], [xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000, slot: t.tlb[0].slot }]);
     t.msr |= msr::DR;
     t.step(&mut ram).unwrap();
     assert_eq!(t.gpr[6], 0x1234_5678);
@@ -747,6 +747,32 @@ fn hrmor_write_reaches_fetch_only_after_sync() {
     t.run(&mut ram, 4).unwrap();
     assert_eq!(t.gpr[4], 1, "fetched from the old mapping");
     assert_eq!(t.gpr[5], 2, "after isync, fetched through the new HRMOR");
+}
+
+#[test]
+fn tlb_counts_know_entries_of_every_size() {
+    let entry = |ea, size| xe_cpu::TlbEntry::window(ea, size, 0);
+    let all = [
+        entry(0x7000, 0x1000),
+        entry(0x9_0000, 0x1_0000),
+        entry(0x300_0000, 0x100_0000),
+        entry(0x2_0800, 0x2000), // no size the hardware has
+    ];
+    let at = [0x7000, 0x9_8000, 0x3FF_F000, 0x2_1000];
+    let mut t = thread();
+    let counts = t.tlb.counts().clone();
+    for (e, rb) in all.into_iter().zip(at) {
+        assert!(counts.nothing_for(rb));
+        assert!(!counts.nothing_for(rb | 0xC00), "a whole class can be anywhere");
+        t.tlb.push(e);
+        assert!(!counts.nothing_for(rb));
+        // Another page that counts in the same place.
+        t.tlb.push(entry(0x40_7000, 0x1000));
+        t.tlb_invalidate(0x40_7000);
+        assert!(!counts.nothing_for(rb));
+        t.tlb_invalidate(rb);
+        assert!(counts.nothing_for(rb) && t.tlb.is_empty());
+    }
 }
 
 #[test]

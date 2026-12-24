@@ -16,10 +16,12 @@ pub mod insn;
 mod interp;
 pub use interp::d3d;
 pub mod state;
+mod tlb;
 
 pub use bus::{Bus, BusFault, FlatRam};
 pub use insn::Insn;
 pub use state::{Event, Fast, SlbEntry, Thread, TlbEntry, ctrl, irq, msr, spr, tscr};
+pub use tlb::{Counts, Tlb};
 
 /// Why execution stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]

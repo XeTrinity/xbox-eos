@@ -243,6 +243,69 @@ fn others_call_new_code_once_it_is_announced() {
     assert!(replaced(&m), "the function was hardly ever compiled");
 }
 
+#[test]
+fn a_flush_reaches_the_other_thread_before_what_follows_it() {
+    // Two pages that read as 1 through the TLB and as 0 without. Each thread
+    // maps the page the other one flushes; once they have met after that,
+    // neither may still see its 1.
+    let tlbiel = |rb| x(31, 0, 0, rb, 274, false);
+    // One that waits without a pause does not look up until its part of the
+    // round is over.
+    for pause in [PAUSE, nop()] {
+        let meet = |at: i16| {
+            [
+                addi(9, 16, at),
+                stwx(12, 9, 3),
+                sync(),
+                addi(9, 17, at),
+                pause,
+                lwzx(7, 9, 3),
+                cmpw(0, 7, 12),
+                blt(0, -12),
+                LWSYNC,
+            ]
+        };
+        let turns = 3000;
+        let mut prog = vec![
+            li(6, turns),
+            mtctr(6),
+            li(12, 0),
+            slwi(16, 5, 8),
+            xori(17, 16, 0x100),
+            // The page to flush, the one to read, and its TLB entry.
+            lis(18, 2),
+            slwi(10, 5, 12),
+            xori(11, 10, 0x1000),
+            add(19, 18, 11),
+            add(18, 18, 10),
+            lis(21, 3),
+            add(21, 21, 11),
+            srwi(22, 11, 8),
+            addi(22, 22, 0x200),
+            li(23, 1),
+            stw(23, 21, 0),
+            // Loop.
+            addi(12, 12, 1),
+            mtspr(949, 21),
+            mtspr(947, 22),
+            mtspr(948, 23),
+            lwz(7, 19, 0),
+            add(15, 15, 7),
+        ];
+        let top = prog.len() as i32 - 6;
+        prog.extend(meet(0));
+        prog.extend([tlbiel(18), sync()]);
+        prog.extend(meet(0x40));
+        prog.extend([lwz(7, 19, 0), add(14, 14, 7)]);
+        prog.push(bdnz((top - prog.len() as i32) as i16 * 4));
+        prog.extend([li(31, 1), b(0)]);
+        let m = run(2, &prog);
+        for c in &m.cpus[..2] {
+            assert_eq!((c.gpr[15], c.gpr[14]), (turns as u64, 0));
+        }
+    }
+}
+
 /// The count after two threads have added 1 to it. The second does so in a
 /// parallel round while the first has a reservation; then comes `change`.
 fn count_after(change: impl Fn(Machine) -> Machine) -> Option<u32> {
