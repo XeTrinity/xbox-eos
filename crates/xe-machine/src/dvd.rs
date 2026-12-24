@@ -194,14 +194,15 @@ impl Dvd {
                 self.session = Some(session);
                 self.answer = Some((code, answer.into_iter().chain([0; 16]).collect()));
             }
-            dvd_auth::QUESTION => {
+            code @ (dvd_auth::QUESTION | dvd_auth::LONG_QUESTION) => {
                 let [key, iv] = self.session.ok_or(BAD_FIELD)?;
                 let mut asked = page.to_vec();
                 dvd_auth::decrypt(&key, iv, &mut asked);
                 let known = self.answers.iter().find(|[q, _]| asked.starts_with(q)).ok_or(BAD_FIELD)?;
                 let mut answer = known.concat();
+                answer.resize(page.len(), 0);
                 dvd_auth::encrypt(&key, iv, &mut answer);
-                self.answer = Some((dvd_auth::QUESTION, answer));
+                self.answer = Some((code, answer));
             }
             game_disc::PAGE => {
                 let session = self.session;

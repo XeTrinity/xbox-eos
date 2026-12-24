@@ -12,7 +12,8 @@
 //! emulated drive does not check that signature, a tradeoff that only
 //! matters to a drive with something to protect.
 //!
-//! Then the console asks one of the questions it has answers to (page 0x29).
+//! Then the console asks one of the questions it has answers to (page 0x29,
+//! or 0x24 with 16 bytes more if the word at 0x110 of its table is even).
 //! A real drive works the answer out with a secret in its firmware. The
 //! emulated drive has no such secret: it looks the answer up in the
 //! console's own table, a file in the NAND encrypted with the CPU key.
@@ -28,6 +29,7 @@ type Block = [u8; 16];
 pub const PLAIN: u8 = 0x3B;
 pub const SPREAD: u8 = 0x28;
 pub const QUESTION: u8 = 0x29;
+pub const LONG_QUESTION: u8 = 0x24;
 
 /// Questions with their answers.
 pub type Answers = Vec<[Block; 2]>;

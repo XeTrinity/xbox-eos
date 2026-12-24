@@ -47,8 +47,6 @@ pub struct Collection {
     fuses: Vec<[u64; 12]>,
     security_values: Vec<u64>,
     rom_pubkey: Option<Vec<u8>>,
-    /// How many of the backups and security values are of the console in use.
-    settled: (usize, usize),
     /// What each file that was of use is, in the order they came.
     pub found: Vec<(PathBuf, String)>,
     /// Files that look right and are not, with the reason.
@@ -318,10 +316,8 @@ impl Collection {
         if self.backups.iter().any(|b| opens_loader(&b.nand, &key)) { Some("1BL key") } else { Some("key") }
     }
 
-    /// What is here so far is the console in use. What comes next may be about
-    /// another.
+    /// What is here so far is the console in use, and not news.
     pub fn settle(&mut self) {
-        self.settled = (self.backups.len(), self.security_values.len());
         self.found.clear();
     }
 
@@ -387,10 +383,7 @@ impl Collection {
             }
             _ => State::Missing,
         };
-        // A console's own value is of no use to another.
-        let (backups, values) = self.settled;
-        let another = cpu.is_some_and(|k| backups > 0 && !self.backups[..backups].iter().any(|b| opens_keyvault(&b.nand.image, &b.nand.header, k)));
-        let security = self.security_values[if another { values } else { 0 }..].last().copied();
+        let security = self.security_values.last().copied();
         Verdict {
             nand,
             fuses,
@@ -441,6 +434,11 @@ fn opens_loader(nand: &Nand, key: &Key) -> bool {
     let Some(l) = nand.chain.loaders.first() else { return false };
     let derived = boot::derive(key, &l.header.salt, None);
     boot::code_score(&boot::decrypt_with(&l.raw, &derived), l.header.entry as usize) >= boot::PLAUSIBLE
+}
+
+pub(crate) fn opens_backup(path: &Path, cpu_key: &Key) -> bool {
+    let nand = std::fs::read(path).ok().and_then(|raw| Nand::open(raw, &Keys::default()).ok());
+    nand.is_some_and(|n| opens_keyvault(&n.image, &n.header, cpu_key))
 }
 
 fn opens_keyvault(image: &NandImage, header: &xe_nand::NandHeader, cpu_key: &Key) -> bool {
@@ -523,12 +521,23 @@ mod tests {
         c.settle();
 
         bring(&mut c, &old, 2);
-        assert_eq!(c.verdict().keys.security_value, Some(5), "the same console, read again");
+        assert_eq!(c.verdict().keys.cpu, Some(old), "the same console, read again");
         bring(&mut c, &new, 1);
         let v = c.verdict();
-        assert_eq!((v.keys.cpu, v.keys.security_value), (Some(new), None), "that value was the old console's");
-        c.security_values.push(6);
-        assert_eq!(c.verdict().keys.security_value, Some(6));
+        assert_eq!((v.keys.cpu, v.keys.security_value), (Some(new), Some(5)), "all consoles have the same value");
+    }
+
+    #[test]
+    fn the_backup_the_keys_open_is_the_one_in_use() {
+        let dir = std::env::temp_dir().join(format!("xe-boot-several-{}", std::process::id()));
+        for (name, cpu) in [("a", [0x11; 16]), ("b", [0x22; 16]), ("c", [0x33; 16])] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("nanddump1.bin"), backup(&cpu, 1)).unwrap();
+        }
+        std::fs::write(dir.join("keys.toml"), format!("cpu_key = \"{}\"", "22".repeat(16))).unwrap();
+        let found = crate::find_default_nand(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(dir.join("b").join("nanddump1.bin")));
     }
 
     #[test]

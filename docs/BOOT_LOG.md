@@ -215,7 +215,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   console, 0x3B on older ones) at 0x2_50B8 and checks the drive's answer at
   0x2_68A0, with the DVD key from the keyvault. See `dvd_auth.rs`. **Tradeoff:** the emulated
   drive does not check the console's signature on that page.
-- **Questions (page 0x29).** The console asks the drive something it has the
+- **Questions (page 0x29, or 0x24 on older consoles).** The console asks the drive something it has the
   answer to in its NAND (`fcrt.bin`, encrypted with the CPU key).
   **Stand-in:** a real drive computes the answer with a secret in its
   firmware; the emulated one looks it up in the console's own table.

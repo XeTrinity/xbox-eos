@@ -30,7 +30,8 @@ app and `xeos setup` find the key in such a copy.
 
 The CPU works out a 64-bit value about itself, and the hypervisor makes the keys
 to games and game discs from it. It is in no NAND dump. Without it the console
-boots and the dashboard runs, but no game starts.
+boots and the dashboard runs, but no game starts. It is the same on every console
+whose security fuses are blown, so one read is enough for all of yours.
 
 To get it from a console that starts XeLL:
 

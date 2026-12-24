@@ -88,15 +88,16 @@ pub struct Prepared {
     pub chain: String,
 }
 
-/// `user/nand.bin` if present, else the first `nanddump*.bin` (or other
-/// 16 MB+ `.bin`) found under `user/`.
+/// `user/nand.bin` if present, else a `nanddump*.bin` (or other 16 MB+
+/// `.bin`) found under `user/`. Of several dumps it is the one that the CPU key
+/// in `user/keys.toml` opens.
 pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
     let direct = user.join("nand.bin");
     if direct.exists() {
         return Some(direct);
     }
     let mut stack = vec![user.to_path_buf()];
-    let mut fallback = None;
+    let (mut dumps, mut fallback) = (Vec::new(), None);
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -111,7 +112,8 @@ pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
                 continue;
             }
             if name.starts_with("nanddump") {
-                return Some(p);
+                dumps.push(p);
+                continue;
             }
             let big = p.metadata().map(|m| m.len() >= 16 * 1024 * 1024).unwrap_or(false);
             if big && fallback.is_none() && !name.contains("updflash") {
@@ -119,7 +121,12 @@ pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
             }
         }
     }
-    fallback
+    if dumps.len() > 1
+        && let Some(cpu) = load_keys(&user.join("keys.toml")).ok().and_then(|k| k.cpu)
+        && let Some(ours) = dumps.iter().find(|p| setup::opens_backup(p, &cpu)) {
+            return Some(ours.clone());
+        }
+    dumps.into_iter().next().or(fallback)
 }
 
 pub fn load_keys(path: &Path) -> Result<Keys, String> {
