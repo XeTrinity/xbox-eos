@@ -27,7 +27,7 @@ impl Accent {
 
 impl Default for Accent {
     fn default() -> Self {
-        Accent([0x52, 0xA8, 0xFF])
+        Accent([0x5C, 0xCB, 0x74])
     }
 }
 
@@ -42,7 +42,7 @@ impl TryFrom<String> for Accent {
 
     fn try_from(s: String) -> Result<Self, String> {
         let digits = s.strip_prefix('#').filter(|d| d.len() == 6 && d.bytes().all(|b| b.is_ascii_hexdigit()));
-        let n = digits.and_then(|d| u32::from_str_radix(d, 16).ok()).ok_or_else(|| format!("{s} is not a colour like #52a8ff"))?;
+        let n = digits.and_then(|d| u32::from_str_radix(d, 16).ok()).ok_or_else(|| format!("{s} is not a colour like #5ccb74"))?;
         Ok(Accent([(n >> 16) as u8, (n >> 8) as u8, n as u8]))
     }
 }
@@ -64,12 +64,6 @@ pub struct Settings {
     pub view: View,
     pub volume: f32,
     pub mute: bool,
-    /// Draw without the graphics card.
-    pub software: bool,
-    /// Run the console's six CPU threads on several of the computer's.
-    pub parallel: bool,
-    /// Stop at the first access to hardware that is not emulated.
-    pub strict: bool,
     pub fullscreen: bool,
     /// Folders with disc images, besides the user's own.
     pub folders: Vec<PathBuf>,
@@ -77,6 +71,8 @@ pub struct Settings {
     pub drive: Option<PathBuf>,
     /// Hard drives that are in neither the user's folder nor its `drives`.
     pub drives: Vec<PathBuf>,
+    /// Hard drives that are in one of those and still not listed.
+    pub unlinked: Vec<PathBuf>,
     /// Which keys, and which buttons of a gamepad, stand for each control, for
     /// those that were changed.
     pub keys: BTreeMap<String, Vec<String>>,
@@ -90,13 +86,11 @@ impl Default for Settings {
             view: View::default(),
             volume: 0.7,
             mute: false,
-            software: false,
-            parallel: true,
-            strict: false,
             fullscreen: false,
             folders: Vec::new(),
             drive: None,
             drives: Vec::new(),
+            unlinked: Vec::new(),
             keys: BTreeMap::new(),
             buttons: BTreeMap::new(),
         }
@@ -157,11 +151,21 @@ impl Settings {
         self.drive = drive.map(|d| within(home, d));
     }
 
-    /// List hard drives from anywhere.
-    pub fn add_drives(&mut self, home: &Path, drives: &[PathBuf]) {
-        self.drives.extend(drives.iter().map(|d| within(home, d)));
+    /// List hard drives. Those `beside` the settings are found by themselves.
+    pub(crate) fn link(&mut self, home: &Path, drives: &[PathBuf], beside: &[PathBuf]) {
+        self.unlinked.retain(|u| !drives.contains(&home.join(u)));
+        self.drives.extend(drives.iter().filter(|d| !beside.contains(d)).map(|d| within(home, d)));
         self.drives.sort();
         self.drives.dedup();
+    }
+
+    pub(crate) fn unlink(&mut self, home: &Path, drive: &Path, beside: &[PathBuf]) {
+        self.drives.retain(|d| home.join(d) != drive);
+        self.drive.take_if(|d| home.join(d) == drive);
+        self.unlinked.retain(|u| beside.contains(&home.join(u)) && home.join(u) != drive);
+        if beside.iter().any(|b| b == drive) {
+            self.unlinked.push(within(home, drive));
+        }
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {

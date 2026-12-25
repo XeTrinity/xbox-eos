@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { DrivesPage } from "./drives";
 import { LibraryPage } from "./library";
 import * as native from "./native";
+import { Power } from "./power";
 import { SettingsPage } from "./settings";
 import { SetupPage } from "./setup";
 import { type PageName, Sidebar } from "./sidebar";
@@ -15,6 +16,7 @@ export type PageProps = {
   prefs: native.Preferences;
   games: native.Game[] | undefined;
   running: native.Running | null;
+  about: native.About | null;
   go: (page: PageName) => void;
   change: (change: Partial<native.Settings>) => void;
   tell: (title: string, text: string, details?: string) => void;
@@ -27,6 +29,7 @@ export function App() {
   const [prefs, setPrefs] = useState<native.Preferences>();
   const [games, setGames] = useState<native.Game[]>();
   const [running, setRunning] = useState<native.Running | null>(null);
+  const [about, setAbout] = useState<native.About | null>(null);
   const [page, setPage] = useState<PageName>("library");
   const [told, setTold] = useState<Told>();
   const [asked, setAsked] = useState(false);
@@ -43,7 +46,12 @@ export function App() {
   }, [tell]);
 
   const look = useCallback(async () => {
-    await Promise.all([lookAtPrefs(), native.running().then(setRunning), native.library().then(setGames)]);
+    await Promise.all([
+      lookAtPrefs(),
+      native.running().then(setRunning),
+      native.aboutConsole().then(setAbout),
+      native.library().then(setGames),
+    ]);
   }, [lookAtPrefs]);
 
   const attempt = useCallback(
@@ -71,9 +79,11 @@ export function App() {
         tell("The console broke down", "This is a fault in xbox-eos, not in your files.", lastWords);
       }
     });
+    const offState = native.onConsoleState(() => void native.running().then(setRunning));
     return () => {
       window.removeEventListener("focus", look);
       void off.then((stop) => stop());
+      void offState.then((stop) => stop());
     };
   }, [look, tell]);
 
@@ -89,16 +99,13 @@ export function App() {
     setPrefs((p) => p && { ...p, ...change });
     native.changeSettings(change).then(lookAtPrefs, (e) => tell("The settings were not kept", String(e)));
   };
-  const props: PageProps = { prefs, games, running, go: setPage, change, tell, attempt };
+  const props: PageProps = { prefs, games, running, about, go: setPage, change, tell, attempt };
 
   return (
     <div className="flex h-full">
-      <Sidebar
-        page={page}
-        onGo={setPage}
-        on={running !== null}
-        playing={games?.find((g) => g.path === running?.disc)?.title ?? null}
-      />
+      <Sidebar page={page} onGo={setPage}>
+        <Power {...props} />
+      </Sidebar>
       {page === "library" && <LibraryPage {...props} />}
       {page === "drives" && <DrivesPage {...props} drives={drives} />}
       {page === "console" && <SetupPage {...props} />}

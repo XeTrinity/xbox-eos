@@ -45,8 +45,13 @@ pub fn set_cover(home: &Path, e: &Entry, png: Option<&[u8]>) -> Result<(), Strin
     done.map_err(|e| format!("{}: {e}", file.display()))
 }
 
-fn read(path: &Path) -> Entry {
-    Entry::read(path).unwrap_or_else(|e| games::unreadable(path, &e))
+fn read(home: &Path, folders: &[PathBuf], path: &Path) -> Entry {
+    let mut e = Entry::read(path).unwrap_or_else(|e| games::unreadable(path, &e));
+    // What the folder with all games is called says nothing about one.
+    if path.parent().is_some_and(|d| d != home && folders.iter().all(|f| f != d)) {
+        e.name_by_folder();
+    }
+    e
 }
 
 impl Shelf {
@@ -62,7 +67,7 @@ impl Shelf {
         let mut paths: Vec<PathBuf> = all.flat_map(|f| games::images(f, FOLDERS_DEEP)).collect();
         paths.sort();
         paths.dedup();
-        let entries = paths.iter().map(|p| read(p)).collect();
+        let entries = paths.iter().map(|p| read(home, folders, p)).collect();
         let mut shelf = Shelf { entries, ..Shelf::empty(home) };
         shelf.name();
         shelf.entries.sort_by_key(|e| (!e.playable(), e.title.to_lowercase()));
@@ -70,9 +75,9 @@ impl Shelf {
     }
 
     /// Take in a game from wherever it is, if it is new here.
-    pub fn add(&mut self, path: &Path) {
+    pub fn add(&mut self, home: &Path, folders: &[PathBuf], path: &Path) {
         if self.entry(path).is_none() {
-            self.entries.push(read(path));
+            self.entries.push(read(home, folders, path));
             self.name();
         }
     }
@@ -108,7 +113,7 @@ impl Shelf {
     }
 }
 
-pub fn open_folder(path: &Path) {
+pub fn open(path: &Path) {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {

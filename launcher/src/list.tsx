@@ -76,7 +76,6 @@ function Row({ game, playing, busy, act }: ViewProps & { game: Game }) {
             <span className="block truncate font-medium" title={game.title}>
               {game.title}
             </span>
-            {blocked && <span className="block truncate text-[12px] text-muted">{game.trouble}</span>}
           </span>
         </div>
         <div role="cell" className="text-muted">

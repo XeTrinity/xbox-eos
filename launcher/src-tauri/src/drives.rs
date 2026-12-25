@@ -81,19 +81,26 @@ pub fn drives(home: State<'_, Home>, console: State<'_, Console>, drives: State<
     drives::look(&home.0, &Settings::load(&home.0).0, console.on())
 }
 
+#[tauri::command(async)]
+pub fn pick_drive_folder(app: AppHandle, window: tauri::Window) -> Option<PathBuf> {
+    let picked = app.dialog().file().set_parent(&window).set_title("Folder for the hard drive").blocking_pick_folder();
+    picked?.into_path().ok()
+}
+
+#[tauri::command]
+pub fn new_drive_name(folder: PathBuf) -> String {
+    drives::new_name(&folder)
+}
+
 /// Make a drive. It goes into the console if that has none.
 #[tauri::command(async)]
-pub fn make_drive(home: State<'_, Home>, console: State<'_, Console>, name: String, gb: u64) -> Result<(), String> {
-    let path = drives::make(&home.0, &name, gb)?;
-    if console.on() {
-        return Ok(());
+pub fn make_drive(home: State<'_, Home>, console: State<'_, Console>, folder: PathBuf, name: String, gb: u64) -> Result<(), String> {
+    let path = drives::make(&folder, &name, gb)?;
+    let s = drives::link(&home.0, std::slice::from_ref(&path))?;
+    if s.drive.is_none() && !console.on() {
+        Settings::change(&home.0, |s| s.attach(&home.0, Some(&path)))?;
     }
-    let attach = |s: &mut Settings| {
-        if s.drive.is_none() {
-            s.attach(&home.0, Some(&path))
-        }
-    };
-    Settings::change(&home.0, attach).map(drop)
+    Ok(())
 }
 
 /// Put a drive into the console, or none.
@@ -116,13 +123,15 @@ pub fn add_drives(app: AppHandle, window: tauri::Window, home: State<'_, Home>, 
     if files.is_empty() {
         return Ok(());
     }
-    Settings::change(&home.0, |s| s.add_drives(&home.0, &files)).map(drop)
+    drives::link(&home.0, &files).map(drop)
 }
 
-/// Take a drive off the list. Its file stays.
-#[tauri::command]
-pub fn forget_drive(home: State<'_, Home>, path: PathBuf) -> Result<(), String> {
-    Settings::change(&home.0, |s| s.drives.retain(|d| home.0.join(d) != path)).map(drop)
+#[tauri::command(async)]
+pub fn unlink_drive(home: State<'_, Home>, console: State<'_, Console>, path: PathBuf) -> Result<(), String> {
+    if console.on() && Settings::load(&home.0).0.attached(&home.0).as_deref() == Some(&path) {
+        return Err(OFF_FIRST.into());
+    }
+    drives::unlink(&home.0, &path).map(drop)
 }
 
 #[tauri::command(async)]

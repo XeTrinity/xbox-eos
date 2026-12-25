@@ -9,7 +9,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::controls::{self, BUTTONS, CONTROLS, Control};
 use xe_boot::settings::{Accent, Settings, View};
-use xe_boot::{BootConfig, cache, shelf};
+use xe_boot::{BootConfig, cache, drives, shelf};
 
 use crate::console::Console;
 use crate::{Home, lock};
@@ -31,6 +31,7 @@ pub struct Preferences {
     /// For text on the accent colour.
     on_accent: Accent,
     home: PathBuf,
+    drives_folder: PathBuf,
     /// How much is kept to load faster, in bytes.
     cache: u64,
     /// Whether the console's files are there.
@@ -46,9 +47,6 @@ pub struct Change {
     view: Option<View>,
     volume: Option<f32>,
     mute: Option<bool>,
-    software: Option<bool>,
-    parallel: Option<bool>,
-    strict: Option<bool>,
     fullscreen: Option<bool>,
 }
 
@@ -66,6 +64,7 @@ pub fn preferences(home: State<'_, Home>, trouble: State<'_, Trouble>) -> Prefer
         settings,
         ready: BootConfig::in_folder(&home.0).complete(),
         home: home.0.clone(),
+        drives_folder: drives::usual_folder(&home.0),
         cache: cache::bytes(&home.0),
         trouble: lock(&trouble.0).take(),
     }
@@ -78,9 +77,6 @@ pub fn change_settings(home: State<'_, Home>, change: Change) -> Result<(), Stri
         set(&mut s.view, change.view);
         set(&mut s.volume, change.volume.map(|v| v.clamp(0.0, 1.0)));
         set(&mut s.mute, change.mute);
-        set(&mut s.software, change.software);
-        set(&mut s.parallel, change.parallel);
-        set(&mut s.strict, change.strict);
         set(&mut s.fullscreen, change.fullscreen);
     };
     Settings::change(&home.0, change).map(drop)
@@ -101,10 +97,18 @@ pub fn remove_folder(home: State<'_, Home>, path: PathBuf) -> Result<(), String>
     Settings::change(&home.0, |s| s.folders.retain(|f| *f != path)).map(drop)
 }
 
-/// The program's own license, and those of the work of others in it.
-#[tauri::command]
-pub fn licenses() -> &'static str {
-    concat!(include_str!("../../../LICENSE"), "\n\n", include_str!("../../../THIRD-PARTY-LICENSES.txt"))
+#[tauri::command(async)]
+pub fn open_licenses(home: State<'_, Home>) -> Result<(), String> {
+    let others = include_str!("../../../THIRD-PARTY-LICENSES.txt");
+    // The AppImage is not in the download for other systems.
+    let appimage = others.find("\nTHE APPIMAGE FOR LINUX").filter(|_| !cfg!(target_os = "linux"));
+    let others = &others[..appimage.unwrap_or(others.len())];
+    let file = home.0.join("licenses.txt");
+    std::fs::create_dir_all(&home.0)
+        .and_then(|()| std::fs::write(&file, [include_str!("../../../LICENSE"), "\n\n", others].concat()))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    shelf::open(&file);
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -114,7 +118,7 @@ pub fn clear_cache(home: State<'_, Home>, console: State<'_, Console>) -> Result
 
 #[tauri::command]
 pub fn open_home(home: State<'_, Home>) {
-    shelf::open_folder(&home.0);
+    shelf::open(&home.0);
 }
 
 /// A key or button: its name in the settings, and what to call it.

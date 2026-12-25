@@ -156,7 +156,7 @@ fn setup(o: &Opts, paths: &[&str]) -> Result<(), String> {
     }
     v.warnings.iter().for_each(|w| println!("warning: {w}"));
     match o.get("to") {
-        Some(dir) => c.store(&v, Path::new(dir)),
+        Some(dir) => c.store(&v, Path::new(dir)).map(drop),
         None => Ok(()),
     }
 }

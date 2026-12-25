@@ -66,8 +66,6 @@ pub struct Drive {
     pub name: String,
     /// Whether it is the one in the console.
     pub attached: bool,
-    /// Whether it is here because the user listed it, and not for where it is.
-    pub listed: bool,
     /// The room its file takes on the user's computer, if that can be told.
     pub on_disk: Option<u64>,
     #[serde(flatten)]
@@ -82,13 +80,11 @@ fn name(path: &Path) -> String {
 /// while the console is `on`.
 pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
     let attached = s.attached(home);
-    let near = beside(home);
     let drive = |path: PathBuf| {
         let mine = attached.as_ref() == Some(&path);
         Drive {
             name: name(&path),
             attached: mine,
-            listed: !near.contains(&path) && s.drives.iter().any(|d| home.join(d) == path),
             on_disk: disk_image::on_disk(&path).ok(),
             state: if mine && on { State::InUse } else { look_into(&path) },
             path,
@@ -101,7 +97,7 @@ pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
 
 /// The drives in the user's folder.
 fn beside(home: &Path) -> Vec<PathBuf> {
-    [home.to_path_buf(), home.join("drives")]
+    [home.to_path_buf(), usual_folder(home)]
         .iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flat_map(|d| d.flatten().map(|e| e.path()))
@@ -111,10 +107,19 @@ fn beside(home: &Path) -> Vec<PathBuf> {
 
 fn known(home: &Path, s: &Settings) -> Vec<PathBuf> {
     let mut all = beside(home);
+    all.retain(|p| !s.unlinked.iter().any(|u| home.join(u) == *p));
     all.extend(s.drives.iter().chain(&s.drive).map(|d| home.join(d)));
     all.sort();
     all.dedup();
     all
+}
+
+pub fn link(home: &Path, drives: &[PathBuf]) -> Result<Settings, String> {
+    Settings::change(home, |s| s.link(home, drives, &beside(home)))
+}
+
+pub fn unlink(home: &Path, drive: &Path) -> Result<Settings, String> {
+    Settings::change(home, |s| s.unlink(home, drive, &beside(home)))
 }
 
 fn look_into(path: &Path) -> State {
@@ -160,8 +165,18 @@ fn tree(v: &mut Volume, items: Vec<Item>) -> IoResult<Vec<Node>> {
     Ok(out)
 }
 
-/// Make a formatted drive in the user's folder.
-pub fn make(home: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
+pub fn usual_folder(home: &Path) -> PathBuf {
+    home.join("drives")
+}
+
+pub fn new_name(folder: &Path) -> String {
+    let names = (1..).map(|n| if n == 1 { "Hard drive".into() } else { format!("Hard drive {n}") });
+    names.into_iter().find(|n: &String| !folder.join(format!("{n}.img")).exists()).unwrap()
+}
+
+/// Make a formatted drive in `folder`. It is not on the list before it is
+/// [linked](link).
+pub fn make(folder: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
     let name = name.trim();
     if name.is_empty() || name.starts_with('.') || name.contains(forbidden) {
         return Err(r#"A name cannot be empty, start with a dot or have any of \ / : * ? " < > |"#.into());
@@ -169,11 +184,11 @@ pub fn make(home: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
     if !SIZES.contains(&gb) {
         return Err(format!("A drive has from {} to {} GB.", SIZES.start(), SIZES.end()));
     }
-    let folder = home.join("drives");
     let path = folder.join(format!("{name}.img"));
-    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     DiskImage::create(&path, gb * 1_000_000_000 / 512).map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => format!("There is a drive called {name} already."),
+        ErrorKind::Unsupported => format!("{}: {e}. Choose a folder on a disk with NTFS.", folder.display()),
         _ => format!("{}: {e}", path.display()),
     })?;
     DiskImage::open(&path, false).and_then(|mut d| fatx::format(&mut d)).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -182,10 +197,10 @@ pub fn make(home: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
 
 /// Give a new console a hard drive, if there is none around.
 pub fn make_first(home: &Path) -> Result<(), String> {
-    if Settings::load(home).0.drive.is_some() || home.join("drives").exists() {
+    if Settings::load(home).0.drive.is_some() || usual_folder(home).exists() {
         return Ok(());
     }
-    let drive = make(home, "Hard drive", USUAL)?;
+    let drive = make(&usual_folder(home), "Hard drive", USUAL)?;
     Settings::change(home, |s| s.attach(home, Some(&drive))).map(drop)
 }
 
@@ -354,10 +369,10 @@ mod tests {
     #[test]
     fn a_new_drive_is_formatted_listed_and_gives_its_files_back() {
         let home = folder("drives");
-        assert!(make(&home, "a/b", 20).is_err());
-        assert!(make(&home, "Mine", 1).is_err());
-        let path = make(&home, "Mine", 20).unwrap();
-        assert!(make(&home, "Mine", 20).is_err(), "never replaces one");
+        assert!(make(&usual_folder(&home), "a/b", 20).is_err());
+        assert!(make(&usual_folder(&home), "Mine", 1).is_err());
+        let path = make(&usual_folder(&home), "Mine", 20).unwrap();
+        assert!(make(&usual_folder(&home), "Mine", 20).is_err(), "never replaces one");
         assert_eq!(known(&home, &Settings::default()), [path.clone()]);
 
         {
@@ -392,7 +407,7 @@ mod tests {
     #[test]
     fn a_folder_of_the_computer_goes_on_a_drive_and_comes_back() {
         let home = folder("copy-in");
-        let drive = make(&home, "Mine", 20).unwrap();
+        let drive = make(&usual_folder(&home), "Mine", 20).unwrap();
         let app = home.join("App");
         std::fs::create_dir_all(app.join("Media/empty")).unwrap();
         std::fs::write(app.join("default.xex"), [7; 40_000]).unwrap();
@@ -433,13 +448,29 @@ mod tests {
         assert!(matches!(look(&home, &s, true)[0].state, State::InUse));
 
         let elsewhere = home.join("gone").join("away.img");
-        let s = Settings::change(&home, |s| s.add_drives(&home, std::slice::from_ref(&elsewhere))).unwrap();
-        let listed: Vec<_> = look(&home, &s, false).into_iter().map(|d| (d.path == elsewhere, d.listed)).collect();
-        assert_eq!(listed, [(false, false), (true, true)], "only those from elsewhere can be taken off the list");
+        let s = link(&home, std::slice::from_ref(&elsewhere)).unwrap();
+        assert_eq!(look(&home, &s, false).len(), 2);
+        assert!(unlink(&home, &elsewhere).unwrap().unlinked.is_empty(), "nothing would find it again");
 
         Settings::change(&home, |s| s.attach(&home, None)).unwrap();
         make_first(&home).unwrap();
         assert_eq!(Settings::load(&home).0.drive, None, "taking it out is a choice");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_unlinked_drive_keeps_its_file_and_can_come_back() {
+        let home = folder("unlink-drive");
+        make_first(&home).unwrap();
+        let drive = Settings::load(&home).0.attached(&home).unwrap();
+        let s = unlink(&home, &drive).unwrap();
+        assert!(look(&home, &s, false).is_empty() && s.drive.is_none());
+        assert!(drive.exists());
+        assert_eq!(new_name(&usual_folder(&home)), "Hard drive 2");
+
+        let s = link(&home, std::slice::from_ref(&drive)).unwrap();
+        assert!(matches!(&look(&home, &s, false)[..], [d] if d.path == drive && !d.attached));
+        assert!(s.drives.is_empty() && s.unlinked.is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

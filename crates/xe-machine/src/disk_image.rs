@@ -52,7 +52,11 @@ fn make_sparse(file: &File) -> Result<()> {
     let mut n = 0;
     // SAFETY: the handle is open for the whole call and no buffers are passed.
     let ok = unsafe { DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, null(), 0, null_mut(), 0, &mut n, null_mut()) };
-    if ok == 0 { Err(Error::last_os_error()) } else { Ok(()) }
+    if ok == 0 {
+        // FAT and exFAT have no such files: there a drive would take its full size at once.
+        return Err(Error::new(ErrorKind::Unsupported, "this disk has no files that grow with what is in them"));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -86,7 +90,11 @@ impl DiskImage {
     pub fn create(path: &Path, sectors: u64) -> Result<()> {
         let sectors = sectors & !(CHUNK / SECTOR as u64 - 1);
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        make_sparse(&file)?;
+        if let Err(e) = make_sparse(&file) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         file.set_len(sectors * SECTOR as u64 + TRAILER)?;
         let id = unique();
         let serial = format!("EOS{id:017x}").into_bytes().try_into().unwrap();

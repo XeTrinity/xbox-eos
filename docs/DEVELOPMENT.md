@@ -110,7 +110,8 @@ build once so that both `Cargo.lock` files follow, and push a tag such as `v0.1.
 GitHub then makes a draft release with the download. Try that before you publish it.
 Do not hand out a program built on your own computer: it has your folder names in it.
 
-The launcher shows the licenses of all libraries, from `THIRD-PARTY-LICENSES.txt`. After
+The launcher opens a text file with the licenses of all libraries, from
+`THIRD-PARTY-LICENSES.txt`. After
 a change to the libraries, install [cargo-about](https://github.com/EmbarkStudios/cargo-about)
 (`cargo install cargo-about --locked --version 0.9.3 --features cli`), run `bun scripts/licenses.ts` and
 commit the file. GitHub checks it. `about.toml` lists the licenses that are allowed.

@@ -8,6 +8,7 @@ export type Game = {
   disc: [number, number] | null;
   kind: "game" | "data" | "unplayable";
   trouble: string | null;
+  download: boolean;
   /** An address for an `<img>`. */
   picture: string | null;
   /** Whether the user has chosen the picture. A game's own is an icon of 64 pixels. */
@@ -23,13 +24,15 @@ export async function library() {
 export const setCover = (path: string, png: string | null) => invoke<void>("set_cover", { path, png });
 export const reveal = (path: string) => invoke<void>("reveal", { path });
 
-export type Running = { disc: string | null };
+export type Running = { disc: string | null; state: "starting" | "running" | "paused" | "stopped" };
 
 export const play = (disc: string | null) => invoke<void>("play", { disc });
 export const running = () => invoke<Running | null>("running");
 /** Tells when the console goes on or off, and its last words if it broke down. */
 export const onConsole = (then: (lastWords: string | null) => void) =>
   listen<string | null>("console", (e) => then(e.payload));
+export const onConsoleState = (then: () => void) => listen("console-state", then);
+export const order = (order: "pause" | "run" | "restart" | "off") => invoke<void>("order", { order });
 
 export type View = "cards" | "covers" | "list";
 /** What the page may change by itself. Colours are `#rrggbb`. */
@@ -39,15 +42,13 @@ export type Settings = {
   /** From 0 to 1. */
   volume: number;
   mute: boolean;
-  software: boolean;
-  parallel: boolean;
-  strict: boolean;
   fullscreen: boolean;
 };
 export type Preferences = Settings & {
   on_accent: string;
   folders: string[];
   home: string;
+  drives_folder: string;
   /** How much is kept to load faster, in bytes. */
   cache: number;
   /** Whether the console's files are there. */
@@ -60,7 +61,7 @@ export const preferences = () => invoke<Preferences>("preferences");
 export const changeSettings = (change: Partial<Settings>) => invoke<void>("change_settings", { change });
 export const addFolder = () => invoke<void>("add_folder");
 export const removeFolder = (path: string) => invoke<void>("remove_folder", { path });
-export const licenses = () => invoke<string>("licenses");
+export const openLicenses = () => invoke<void>("open_licenses");
 export const clearCache = () => invoke<void>("clear_cache");
 export const openHome = () => invoke<void>("open_home");
 
@@ -92,9 +93,8 @@ export type Thing = {
 /** `inside` is null for a file. */
 export type Node = { name: string; bytes: number; inside: Node[] | null };
 export type Inside = { bytes: number; free: number; contents: Thing[]; files: Node[] };
-/** `listed` tells whether the user put it on the list, so that it can be taken off. */
 /** `on_disk` is the room its file takes on this computer. */
-export type Drive = { path: string; name: string; attached: boolean; listed: boolean; on_disk: number | null } & (
+export type Drive = { path: string; name: string; attached: boolean; on_disk: number | null } & (
   | ({ state: "ready" } & Inside)
   | { state: "blank"; bytes: number }
   | { state: "in_use" }
@@ -104,9 +104,11 @@ export type Drive = { path: string; name: string; attached: boolean; listed: boo
 export type Progress = { done: number; all: number };
 
 export const drives = () => invoke<Drive[]>("drives");
-export const makeDrive = (name: string, gb: number) => invoke<void>("make_drive", { name, gb });
+export const pickDriveFolder = () => invoke<string | null>("pick_drive_folder");
+export const newDriveName = (folder: string) => invoke<string>("new_drive_name", { folder });
+export const makeDrive = (folder: string, name: string, gb: number) => invoke<void>("make_drive", { folder, name, gb });
 export const attachDrive = (path: string | null) => invoke<void>("attach_drive", { path });
-export const forgetDrive = (path: string) => invoke<void>("forget_drive", { path });
+export const unlinkDrive = (path: string) => invoke<void>("unlink_drive", { path });
 /** Without files the user is asked for them. */
 export const addDrives = (files: string[] | null) => invoke<void>("add_drives", { files });
 export const formatDrive = (drive: string, then: (p: Progress) => void) =>
@@ -118,25 +120,37 @@ export const install = (drive: string, files: string[] | null, then: (p: Progres
 export const copyOut = (drive: string, path: string[], then: (p: Progress) => void) =>
   invoke<string | null>("copy_out", { drive, path, progress: new Channel(then) });
 
+export type About = {
+  board: string | null;
+  storage: string;
+  dashboard: number | null;
+  region: string | null;
+  made: string | null;
+};
+export const aboutConsole = () => invoke<About | null>("about_console");
+
 export type Need = { state: "good" | "bad"; text: string } | { state: "missing" };
 export type Setup = {
   ready: boolean;
+  in_place: boolean;
+  unsaved: boolean;
+  about: About | null;
   nand: Need;
   fuses: Need;
   onebl: Need;
   security_value: Need;
   warnings: string[];
-  /** Paths, each with what the file is. */
-  found: [string, string][];
   /** Paths, each with why the file is of no use. */
   refused: [string, string][];
 };
 
-/** Starts over with what is in the user's folder. */
-export const consoleFiles = () => invoke<Setup>("console_files");
-export const addFiles = (paths: string[]) => invoke<Setup>("add_files", { paths });
-export const pickFiles = (folder: boolean) => invoke<Setup | null>("pick_files", { folder });
-/** Tells what the key is as well. */
-export const typeKey = (text: string) => invoke<[string, Setup]>("type_key", { text });
-/** Tells what went wrong after the files were in place. */
-export const useFiles = () => invoke<string | null>("use_files");
+/** `saved` is null while something is missing, and otherwise tells whether there was any news. */
+export type Taken = { setup: Setup; saved: boolean | null; trouble: string | null };
+
+/** With `afresh`, what the user has brought and is not in place is forgotten. */
+export const consoleFiles = (afresh: boolean) => invoke<Setup>("console_files", { afresh });
+/** A console that is whole is put in place at once, as with `typeKey`. */
+export const addFiles = (paths: string[]) => invoke<Taken>("add_files", { paths });
+export const pickFiles = () => invoke<string[]>("pick_files");
+export const typeKey = (text: string) => invoke<Taken>("type_key", { text });
+export const unlinkConsole = () => invoke<Setup>("unlink_console");

@@ -1,4 +1,4 @@
-import { Disc3, FolderPlus, Image, LayoutGrid, LoaderCircle, MonitorPlay, Rows3, Search, TriangleAlert } from "lucide-react";
+import { Disc3, FolderPlus, Image, LayoutGrid, LoaderCircle, Rows3, Search, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { PageProps } from "./app";
 import { Cards } from "./cards";
@@ -32,14 +32,13 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
     return () => window.removeEventListener("keydown", key);
   }, []);
 
-  const play = (disc: string | null) => attempt("The console did not start", native.play(disc));
   const addFolder = () => attempt("The folder was not added", native.addFolder());
   const choose = async (g: native.Game) => {
     const file = await pickPicture();
     if (file) await native.setCover(g.path, await toCover(file));
   };
   const act: ViewProps["act"] = {
-    play: (g) => play(g.path),
+    play: (g) => attempt("The console did not start", native.play(g.path)),
     explain: (g) => tell(`${g.title} cannot start`, g.trouble ?? "", g.path),
     reveal: (g) => void native.reveal(g.path),
     choose: (g) => attempt("The cover was not changed", choose(g)),
@@ -66,13 +65,9 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
         <kbd className="shrink-0 font-sans text-[11px] text-muted max-[900px]:hidden">Ctrl K</kbd>
       </label>
       <Choice name="How to show the games" value={prefs.view} options={[...views]} onChange={(view) => change({ view })} />
-      <Button onClick={addFolder} aria-label="Add folder" title="Add a folder with disc images">
+      <Button onClick={addFolder} aria-label="Add folder" title="Add a folder with your games">
         <FolderPlus />
         <span className="max-[900px]:hidden">Add folder</span>
-      </Button>
-      <Button onClick={() => play(null)} disabled={busy} aria-label="Dashboard" title="Start the console without a disc">
-        <MonitorPlay />
-        <span className="max-[900px]:hidden">Dashboard</span>
       </Button>
     </>
   );
@@ -82,7 +77,7 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
       {!prefs.ready && (
         <div className="m-4 mb-0 flex items-center gap-3 rounded-ui border border-line bg-panel px-4 py-3">
           <TriangleAlert className="size-4 shrink-0 text-warn" />
-          <p className="flex-1 text-[13px]">Games need the files of your own console first.</p>
+          <p className="flex-1 text-[13px]">Your console isn't set up yet</p>
           <Button look="primary" onClick={() => go("console")}>
             Set up your console
           </Button>
@@ -90,7 +85,7 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
       )}
       {!games && <LoaderCircle className="mx-auto mt-24 size-5 animate-spin text-muted" />}
       {games?.length === 0 && (
-        <Empty title="No games yet" text="Add the folder where you keep your disc images.">
+        <Empty title="No games yet">
           <Button onClick={addFolder}>
             <FolderPlus />
             Add folder
@@ -103,12 +98,11 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
   );
 }
 
-function Empty({ title, text, children }: { title: string; text?: string; children?: ReactNode }) {
+function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <div className="m-4 flex flex-col items-center gap-1 border border-dashed border-line py-20 text-center">
-      <Disc3 className="mb-3 size-6 text-strong" />
+    <div className="m-4 flex flex-col items-center gap-4 border border-dashed border-line py-20 text-center">
+      <Disc3 className="size-6 text-strong" />
       <p className="font-medium">{title}</p>
-      {text && <p className="mb-4 text-[13px] text-muted">{text}</p>}
       {children}
     </div>
   );

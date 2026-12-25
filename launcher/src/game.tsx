@@ -16,7 +16,7 @@ export type ViewProps = {
 export const isBlocked = (g: Game) => g.kind === "unplayable";
 
 export const discOf = (g: Game) =>
-  g.kind === "data" ? "Data disc" : g.disc ? `Disc ${g.disc[0]} of ${g.disc[1]}` : null;
+  g.kind === "data" ? "Data disc" : g.download ? "Download" : g.disc ? `Disc ${g.disc[0]} of ${g.disc[1]}` : null;
 
 export function size(bytes: number) {
   const units = ["bytes", "KB", "MB", "GB"];

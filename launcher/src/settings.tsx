@@ -11,53 +11,43 @@ import { Slider } from "./ui/slider";
 import { Switch } from "./ui/switch";
 
 const accents = [
+  ["Green", "#5ccb74"],
   ["Blue", "#52a8ff"],
   ["Violet", "#a78bfa"],
   ["Pink", "#f472b6"],
   ["Red", "#ff6b6b"],
   ["Orange", "#ff984a"],
-  ["Green", "#5ccb74"],
   ["Teal", "#2dd4bf"],
   ["White", "#ededed"],
 ] as const;
 
 export function SettingsPage({ prefs, running, change, tell, attempt }: PageProps) {
-  const flip = (name: string, about: string, which: "mute" | "fullscreen" | "software" | "parallel" | "strict") => (
-    <Row name={name} about={about}>
+  const flip = (name: string, which: "mute" | "fullscreen") => (
+    <Row name={name}>
       <Switch name={name} on={prefs[which]} onChange={(on) => change({ [which]: on })} />
     </Row>
   );
-  const [licenses, setLicenses] = useState<string>();
   // It grows while the console is on.
   const known = running === null && prefs.cache > 0;
-  if (licenses) {
-    return (
-      <Page key="licenses" name="Licenses" back={() => setLicenses(undefined)}>
-        <pre className="px-6 py-6 font-mono text-[12px] wrap-anywhere whitespace-pre-wrap text-muted select-text">{licenses}</pre>
-      </Page>
-    );
-  }
   return (
     <Page name="Settings">
       <Column>
-        {running && <p className="text-[13px] text-muted">The console is on. It takes up what you change here when it starts next.</p>}
         <Group name="Appearance">
-          <Row name="Accent colour" about="Here and in the console's window">
+          <Row name="Accent colour">
             <Accents chosen={prefs.accent} onChoose={(accent) => change({ accent })} />
           </Row>
         </Group>
         <Group name="Sound">
           <Volume value={prefs.volume} mute={prefs.mute} onChange={(volume) => change({ volume })} />
-          {flip("Mute", "Start the console without sound", "mute")}
+          {flip("Start muted", "mute")}
         </Group>
         <Group name="Picture">
-          {flip("Full screen", "Fill the screen when the console starts", "fullscreen")}
-          {flip("Draw without the graphics card", "Exact, but far too slow to play", "software")}
+          {flip("Start in full screen", "fullscreen")}
         </Group>
         <Group name="Controller">
           <Controller tell={tell} />
         </Group>
-        <Group name="Library folders">
+        <Group name="Game folders">
           {prefs.folders.map((f) => (
             <div key={f} className="flex h-11 items-center gap-3 pr-1.5 pl-4 text-[13px]">
               <Folder className="size-3.5 shrink-0 text-muted" />
@@ -74,32 +64,22 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
               </Button>
             </div>
           ))}
-          <Row name="Disc images" about={prefs.folders.length ? undefined : "Folders whose games the library shows"}>
-            <Button onClick={() => attempt("The folder was not added", native.addFolder())}>
+          <div className="p-1.5">
+            <Button look="ghost" onClick={() => attempt("The folder was not added", native.addFolder())}>
               <FolderPlus />
               Add folder
             </Button>
-          </Row>
-        </Group>
-        <Group name="Emulation">
-          {flip(
-            "Use several processor cores",
-            "Runs the console's processors side by side. Turn it off if a game misbehaves; it is slower then.",
-            "parallel",
-          )}
-          {flip("Stop at missing hardware", "For work on xbox-eos: stop at the first part of the console that is not emulated.", "strict")}
+          </div>
         </Group>
         <Group name="Your files">
-          <Row
-            name={<span className="break-all select-text">{prefs.home}</span>}
-            about="Your console, hard drives, quick saves and these settings. To carry xbox-eos with you, make a folder called user next to the program and move everything in there."
-          >
+          <Row name={<span className="break-all select-text">{prefs.home}</span>}>
             <Button onClick={() => native.openHome()}>
               <FolderOpen />
               Open
             </Button>
           </Row>
-          <Row name="Cache" about={`Makes games load faster, and fills as you play.${known ? ` Takes ${size(prefs.cache)}.` : ""}`}>
+          <Row name="Cache">
+            {known && <span className="text-[13px] text-muted tabular-nums">{size(prefs.cache)}</span>}
             <Button
               disabled={!known}
               title={running ? "Turn the console off first" : undefined}
@@ -111,10 +91,10 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
           </Row>
         </Group>
         <Group name="About">
-          <Row name="Licenses" about="xbox-eos is free software under the GPL, version 3 or later, and contains the work of many others.">
-            <Button onClick={() => native.licenses().then(setLicenses, (e) => tell("The licenses cannot be shown", String(e)))}>
+          <Row name="xbox-eos">
+            <Button onClick={() => native.openLicenses().catch((e) => tell("The licenses cannot be shown", String(e)))}>
               <Scale />
-              Show
+              Open source licenses
             </Button>
           </Row>
         </Group>

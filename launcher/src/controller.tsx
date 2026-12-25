@@ -41,10 +41,8 @@ export function Controller({ tell }: Pick<PageProps, "tell">) {
     <>
       <div className="px-4 pt-5 pb-4">
         <Pad held={held} asking={asking} onPick={pick} />
-        <p className={clsx("mt-3 text-center text-[13px]", asked ? "text-ink" : "text-muted")} role="status">
-          {asked
-            ? `Press a key${asked.button ? " or a gamepad button" : ""} for ${asked.name}. Esc leaves it as it was.`
-            : "Try your controller or keys here. Click a part to change it."}
+        <p className="mt-3 min-h-5 text-center text-[13px]" role="status">
+          {asked && `Press a key${asked.button ? " or a gamepad button" : ""} for ${asked.name}`}
         </p>
       </div>
       <div className="columns-2 gap-10 px-4 pt-4 max-[900px]:columns-1">
@@ -83,7 +81,7 @@ export function Controller({ tell }: Pick<PageProps, "tell">) {
       </div>
       <div className="flex min-h-13 items-center gap-3 px-4 text-[13px] text-muted">
         <Gamepad2 className={clsx("size-4 shrink-0", gamepad && "text-good")} />
-        <span className="mr-auto truncate">{gamepad ?? "No gamepad yet. Plug one in and press a button on it."}</span>
+        <span className="mr-auto truncate">{gamepad ?? "No gamepad"}</span>
         {controls?.changed && (
           <Button look="ghost" onClick={() => update(native.resetControls())}>
             <RotateCcw />

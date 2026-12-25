@@ -29,6 +29,7 @@ pub struct Entry {
     pub title_id: Option<u32>,
     /// This disc and how many the game has, if it is more than one.
     pub disc: Option<[u8; 2]>,
+    pub download: bool,
     /// A PNG the disc carries for itself.
     pub picture: Option<Vec<u8>>,
 }
@@ -53,6 +54,16 @@ fn execution(xex: &[u8]) -> Option<(u32, [u8; 2])> {
     let at = (0..count).find(|&i| be(xex, 0x18 + 8 * i) == Some(EXECUTION)).and_then(|i| be(xex, 0x1C + 8 * i))? as usize;
     let info = xex.get(at..at + 24)?;
     Some((be(info, 12)?, [info[18], info[19]]))
+}
+
+/// Whether a program is only for downloads. The media it may start from are at
+/// 0x17C of its security information, says Xenia's `xex2_info.h`; what the bits
+/// mean was observed on four discs and three downloads.
+fn for_downloads(xex: &[u8]) -> bool {
+    const DISC: u32 = 0x4;
+    const DOWNLOAD: u32 = 0x1000;
+    let media = || be(xex, (be(xex, 0x10)? as usize).checked_add(0x17C)?);
+    media().is_some_and(|m| m & (DISC | DOWNLOAD) == DOWNLOAD)
 }
 
 /// Name and picture from the header of a package, which newer discs have in
@@ -115,7 +126,11 @@ fn resource(r: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
 
 /// A title made from a file's name, without what dumping tools add to it.
 fn from_name(path: &Path) -> String {
-    let name = path.file_stem().unwrap_or_default().to_string_lossy().replace(['_', '.'], " ");
+    tidy(&path.file_stem().unwrap_or_default().to_string_lossy())
+}
+
+fn tidy(name: &str) -> String {
+    let name = name.replace(['_', '.'], " ");
     let mut out = String::new();
     let mut depth = 0;
     for c in name.chars() {
@@ -141,6 +156,7 @@ impl Entry {
             guessed: true,
             title_id: None,
             disc: None,
+            download: false,
             picture: None,
         };
         // Whatever the machine would refuse, in its own words.
@@ -153,10 +169,12 @@ impl Entry {
             return Ok(e);
         }
         if let Some(at) = v.find("default.xex")?
-            && let Some((id, disc)) = execution(&v.read(at, 1 << 16)?)
+            && let xex = v.read(at, 1 << 16)?
+            && let Some((id, disc)) = execution(&xex)
         {
             e.title_id = Some(id);
             e.disc = Some(disc).filter(|d| d[1] > 1);
+            e.download = for_downloads(&xex);
         }
         if let Some(at) = v.find("nxeart")?
             && let Some((title, picture)) = package_header(&v.read(at, 0x971A)?)
@@ -172,6 +190,17 @@ impl Entry {
             Err(why) => Kind::Unplayable(format!("{}.", capital(&why.to_string()))),
         };
         Ok(e)
+    }
+
+    pub(crate) fn name_by_folder(&mut self) {
+        let file = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let numbered = |id: u32| file.get(..8).is_some_and(|n| n.eq_ignore_ascii_case(&format!("{id:08X}")));
+        if self.guessed
+            && self.title_id.is_some_and(numbered)
+            && let Some(folder) = self.path.parent().and_then(Path::file_name)
+        {
+            self.title = tidy(&folder.to_string_lossy());
+        }
     }
 
     pub fn playable(&self) -> bool {
@@ -215,6 +244,7 @@ pub fn unreadable(path: &Path, e: &Error) -> Entry {
         guessed: true,
         title_id: None,
         disc: None,
+        download: false,
         picture: None,
     }
 }
@@ -291,6 +321,27 @@ mod tests {
         assert!(matches!(read("damaged.iso", &damaged).kind, Kind::Unplayable(why) if why.contains("no Xbox 360 program")));
         assert_eq!(read("loop.iso", &image(0, true)).title_id, Some(0x1234_5678));
         assert_eq!(read("data.iso", &vec![0; 64 * BLOCK]).kind, Kind::Data);
+    }
+
+    #[test]
+    fn a_program_for_downloads_is_told_from_one_for_discs() {
+        let mut disc = image(0, false);
+        for (media, download) in [(0x4u32, false), (0x1000, true), (0x1004, false), (0, false)] {
+            disc[34 * BLOCK + 0x200 + 0x17C..][..4].copy_from_slice(&media.to_be_bytes());
+            assert_eq!(read("media.iso", &disc).download, download, "{media:#x}");
+        }
+    }
+
+    #[test]
+    fn a_game_called_by_its_number_has_the_name_of_its_folder() {
+        let name = |file: &str| {
+            let mut e = unreadable(Path::new(file), &ErrorKind::NotFound.into());
+            e.title_id = Some(0x1234_ABCD);
+            e.name_by_folder();
+            e.title
+        };
+        assert_eq!(name("Some_Game Vol. 2/1234abcd-00-11.iso"), "Some Game Vol 2");
+        assert_eq!(name("Games/Other Game.iso"), "Other Game");
     }
 
     #[test]
