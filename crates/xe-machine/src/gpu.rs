@@ -14,6 +14,7 @@
 //! Free60 Linux drivers program.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use xe_gpu::scanout::Front;
 use xe_gpu::{Graphics, Indices};
@@ -326,7 +327,11 @@ fn wr(ram: &mut [u8], addr: u32, v: u32) {
 fn wr_swapped(ram: &mut [u8], addr: u32, v: u32) {
     let le = swap(v, addr);
     let a = (addr & RAM_MASK & !3) as usize;
-    ram[a..a + 4].copy_from_slice(&le.to_le_bytes());
+    let p = ram[a..a + 4].as_mut_ptr() as *mut u32;
+    assert!(p.is_aligned());
+    // CPUs may be reading it.
+    // SAFETY: it is a dword of `ram`, and aligned.
+    unsafe { AtomicU32::from_ptr(p) }.store(le.to_le(), Relaxed);
 }
 
 fn rd_swapped(ram: &[u8], addr: u32) -> u32 {

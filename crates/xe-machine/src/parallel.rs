@@ -65,6 +65,8 @@ const MARKS: usize = 1 << 12;
 /// Instructions a thread runs in real time before it looks at the clock and at
 /// what the others want of it. All wait this long when one needs them to stop.
 const CHUNK: u64 = 8192;
+/// The same if they already have to stop when it starts.
+const STEP: u64 = 256;
 /// Longest round in real time, in ticks: 1 ms.
 const LONGEST: u64 = 50_000;
 
@@ -183,6 +185,8 @@ struct Free {
     awake: AtomicUsize,
     /// The graphics processor works beside them.
     drawing: AtomicBool,
+    /// When a drive was given something to do that is done before this ends.
+    asked: AtomicU64,
 }
 
 impl Free {
@@ -204,8 +208,8 @@ impl Free {
                 self.stop();
             }
         }
-        // It has been given something to do that is done before this ends.
-        if d.next_event().is_some_and(|n| n < self.length) {
+        if d.sata_next_event().is_some_and(|n| n < self.length) {
+            let _ = self.asked.compare_exchange(0, self.now(), Relaxed, Relaxed);
             self.stop();
         }
         // While it draws, that is the first thing to happen afterwards.
@@ -717,7 +721,8 @@ impl Slice<'_> {
             {
                 match round.jit.find(self.t, key) {
                     Found::Code(code) => {
-                        let ran = round.jit.run(code, self.t, port, CHUNK);
+                        let most = if free.stop.load(Relaxed) { STEP } else { CHUNK };
+                        let ran = round.jit.run(code, self.t, port, most);
                         self.n += ran.insns;
                         self.retired += ran.insns;
                         self.runs += 1;
@@ -796,6 +801,7 @@ impl Machine {
             running,
             awake: AtomicUsize::new(self.running()),
             drawing: AtomicBool::new(false),
+            asked: AtomicU64::new(0),
         });
         let state = self.in_parallel.as_mut().unwrap();
         for (known, t) in state.tlbs.iter_mut().zip(&self.cpus) {
@@ -901,6 +907,7 @@ impl Machine {
         self.soc.gpu.defer = false;
         // In real time the threads get to see what came of the graphics
         // commands, or of a device that was due, before any time is skipped.
+        let asked = free.as_ref().map_or(0, |f| f.asked.load(Relaxed));
         let news = free.is_some_and(|f| drew || self.soc.gpu.kicked() || self.soc.gpu.behind() || ticks == Some(f.length));
         // With all threads waiting there is nothing to go beside, and what
         // they wait for may be this.
@@ -928,7 +935,7 @@ impl Machine {
             j.poll(false);
         }
         if let Some(ticks) = ticks {
-            self.elapse_outside(ticks);
+            self.elapse_outside(ticks, ticks - asked);
         } else {
             self.time_acc += longest;
             let ticks = self.time_acc / INSNS_PER_TICK;

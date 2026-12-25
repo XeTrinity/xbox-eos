@@ -696,7 +696,13 @@ impl Machine {
         if self.soc.gpu.stalled {
             soonest = soonest.min(GPU_POLL.saturating_sub(self.gpu_acc).max(1));
         }
-        if let Some(n) = self.soc.next_event() {
+        if let Some(n) = self.soc.gpu.next_display_event() {
+            soonest = soonest.min(n);
+        }
+        for n in [self.soc.usb.next_event(), self.soc.audio.next_event()].into_iter().flatten() {
+            soonest = soonest.min(n);
+        }
+        if let Some(n) = self.soc.sata_next_event() {
             soonest = soonest.min(n);
         }
         for t in 0..THREADS {
@@ -711,18 +717,19 @@ impl Machine {
     /// Let `ticks` of machine time pass, delivering whatever comes due.
     fn elapse(&mut self, ticks: u64) {
         self.cpus.iter_mut().for_each(|c| c.tick(ticks));
-        self.elapse_outside(ticks);
+        self.elapse_outside(ticks, ticks);
     }
 
-    /// The same for everything but the threads' own clocks.
-    fn elapse_outside(&mut self, ticks: u64) {
+    /// The same for everything but the threads' own clocks. For the drives
+    /// `drives` ticks pass.
+    fn elapse_outside(&mut self, ticks: u64, drives: u64) {
         self.ticks += ticks;
         (0..THREADS).for_each(|t| self.check_dec_wake(t));
         self.clock(ticks);
         self.soc.display_tick(ticks);
         self.soc.usb_tick(ticks);
         self.soc.audio_tick(ticks);
-        self.soc.sata_tick(ticks);
+        self.soc.sata_tick(drives);
         self.gpu_acc += ticks;
         if self.gpu_acc >= GPU_POLL {
             self.gpu_acc = 0;
@@ -765,7 +772,9 @@ impl Machine {
                 self.update_ctrl(t / 2);
             }
             Event::Tscr(v) => self.cpus[sib].sprs[spr::TSCR as usize] = v,
-            Event::TimeBase(tb) => {
+            Event::TimeBase(_) => {
+                // Time may have passed since it was written.
+                let tb = self.cpus[t].tb;
                 for c in self.cpus.iter_mut() {
                     c.tb = tb;
                 }

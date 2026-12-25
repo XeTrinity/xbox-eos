@@ -20,7 +20,7 @@ GeForce RTX 2080. How many a console makes there was not measured.
 | Game | How far | Pictures per second | Known problems |
 |---|---|---|---|
 | Call of Duty 4 | First mission | 60 | Multiplayer matches were too slow when last tried. |
-| Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 29 to 40 | Dips to about 20. |
+| Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 26 to 40 | Dips to about 20. |
 | Halo: Reach | First mission, on foot | 30, its limit | Dark areas have green bands for a moment after a cut in a cutscene. It is not known if a console shows them. |
 | Skate 3 | In the open world | 59 | Its sound was not checked. |
 

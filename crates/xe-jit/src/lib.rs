@@ -1011,6 +1011,9 @@ unsafe extern "C" fn clock(ctx: *mut Ctx, _: u64, _: u64, _: u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };
     t.tick(bus.passed());
+    if t.interrupt_due() {
+        ctx.stop();
+    }
     0
 }
 

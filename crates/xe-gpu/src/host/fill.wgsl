@@ -18,5 +18,8 @@ fn fill(@builtin(global_invocation_id) id: vec3u) {
     edram[w] = f.value.x;
     // What was there may round to the same bits.
     depths[w] = -1.0;
-    if f.surface.words == 2u { edram[w + 1u] = f.value.y; }
+    if f.surface.words == 2u {
+        edram[w + 1u] = f.value.y;
+        depths[w + 1u] = -1.0;
+    }
 }
