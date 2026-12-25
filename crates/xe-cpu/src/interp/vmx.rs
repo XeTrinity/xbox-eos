@@ -7,6 +7,9 @@
 //! way the architecture numbers elements. Floating point follows the
 //! non-Java mode the console runs in when VSCR[NJ] is set: denormal
 //! inputs and results become zero.
+//!
+//! How the VMX128 instructions are encoded follows powerpc-rs
+//! (<https://github.com/encounter/powerpc-rs>).
 
 use super::{Exc, R, d3d, program, srr1, vector};
 use crate::bus::Bus;
