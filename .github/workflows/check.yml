@@ -50,26 +50,28 @@ jobs:
       - run: cargo test --workspace --release --locked --no-fail-fast -- --test-threads=4
 
   launcher:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwebkit2gtk-4.1-dev
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwebkit2gtk-4.1-dev
       - run: rustup toolchain install stable --profile minimal --component clippy; rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: launcher/src-tauri
+          key: both-systems
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
         working-directory: launcher
       - run: bun run build
         working-directory: launcher
       - run: cargo clippy --locked
+        working-directory: launcher/src-tauri
+      # Tauri's build for Windows needs llvm-rc.
+      - run: |
+          sudo apt-get install -y --no-install-recommends llvm
+          rustup target add x86_64-pc-windows-msvc
+          cargo clippy --locked --target x86_64-pc-windows-msvc
         working-directory: launcher/src-tauri
