@@ -7323,7 +7323,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xbox-eos"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7342,7 +7342,7 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xe-boot"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "dirs",
  "serde",
@@ -7354,21 +7354,21 @@ dependencies = [
 
 [[package]]
 name = "xe-cpu"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "xe-state",
 ]
 
 [[package]]
 name = "xe-crypto"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "xe-gpu"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "pollster 1.0.3",
  "rayon",
@@ -7381,7 +7381,7 @@ dependencies = [
 
 [[package]]
 name = "xe-jit"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -7393,7 +7393,7 @@ dependencies = [
 
 [[package]]
 name = "xe-machine"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "aes",
  "des",
@@ -7409,7 +7409,7 @@ dependencies = [
 
 [[package]]
 name = "xe-nand"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "xe-cpu",
  "xe-crypto",
@@ -7417,11 +7417,11 @@ dependencies = [
 
 [[package]]
 name = "xe-state"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "xe-view"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cpal",
  "eframe",
@@ -7441,7 +7441,7 @@ dependencies = [
 
 [[package]]
 name = "xe-xma"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "xe-state",
 ]
