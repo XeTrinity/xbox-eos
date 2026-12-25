@@ -80,9 +80,10 @@ GitHub's computers have no real graphics card, so run the drawing tests on your 
 
 1. Set the same version in `Cargo.toml` and `launcher/src-tauri/Cargo.toml`, and build once so that
    both `Cargo.lock` files follow.
-2. Push a tag such as `v0.1.0`. GitHub makes a draft release with the Windows program.
-3. Try that download, then publish it. Do not hand out one built on your own computer: it has your
-   folder names in it.
+2. Start the `Release` workflow by hand on that commit, and try the Windows program it makes.
+3. Push a tag such as `v0.1.0` on the same commit. GitHub makes a draft release with that program,
+   or builds one, to try now, if step 2 was skipped.
+4. Publish it. Do not hand out one built on your own computer: it has your folder names in it.
 
 After a change to the libraries, install cargo-about
 (`cargo install cargo-about --locked --version 0.9.3 --features cli`), run `bun scripts/licenses.ts`

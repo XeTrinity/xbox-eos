@@ -10,23 +10,52 @@ on:
 permissions:
   contents: read
 
-# A tag can use what a run on main has cached, but not the other way around: start this
-# by hand on main shortly before a release, and the release is quick.
+# Start this by hand for the commit that will get the tag: the tag then releases that
+# same download instead of building it again.
 jobs:
+  earlier:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          for file in Cargo.toml launcher/src-tauri/Cargo.toml; do
+            grep -qF "version = \"${GITHUB_REF_NAME#v}\"" "$file" || {
+              echo "::error::The tag is $GITHUB_REF_NAME, but $file has another version."
+              exit 1
+            }
+          done
+      - id: find
+        run: |
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          runs=$(gh api "$actions/workflows/release.yml/runs?head_sha=$(git rev-parse HEAD)&event=workflow_dispatch&status=success" --jq '.workflow_runs[].id')
+          for run in $runs; do
+            files=$(gh api "$actions/runs/$run/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')
+            if grep -qx xbox-eos.exe <<< "$files"; then
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   windows:
+    needs: earlier
+    if: ${{ !failure() && !cancelled() && !needs.earlier.outputs.run }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: github.ref_type == 'tag'
-        run: |
-          foreach ($file in "Cargo.toml", "launcher/src-tauri/Cargo.toml") {
-            if (-not (Select-String -Path $file -SimpleMatch "version = `"$($env:GITHUB_REF_NAME.Substring(1))`"" -Quiet)) {
-              throw "The tag is $env:GITHUB_REF_NAME, but $file has another version."
-            }
-          }
       - run: rustup toolchain install stable --profile minimal; rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -43,16 +72,19 @@ jobs:
           if-no-files-found: error
 
   draft:
-    if: github.ref_type == 'tag'
-    needs: windows
+    if: ${{ github.ref_type == 'tag' && !failure() && !cancelled() }}
+    needs: [earlier, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xbox-eos.exe
+          run-id: ${{ needs.earlier.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "xbox-eos $GITHUB_REF_NAME" xbox-eos.exe
         env:
           GH_TOKEN: ${{ github.token }}
