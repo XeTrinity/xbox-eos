@@ -454,6 +454,30 @@ fn a_cleared_surface_has_no_depth_from_before() {
 }
 
 #[test]
+fn a_copy_to_an_unknown_format_still_clears() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.draw(6, &quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        s.regs[0x231E] = 0x1234_5678;
+        s.store(32, 32, 1 << 20 | 1 << 8 | 6 << 4, 63);
+        assert!(s.resolve(32, 32).iter().all(|&v| v == 0x1234_5678), "software {}", s.software);
+    });
+}
+
+#[test]
+fn a_draw_without_a_surface_pitch_changes_nothing() {
+    both(|new| {
+        let mut s = new(32, 32);
+        let pitch = std::mem::take(&mut s.regs[0x2000]);
+        s.regs[0x2002] = 0x400;
+        s.regs[0x2200] = 7 << 4 | 6;
+        s.draw(6, &quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        s.regs[0x2000] = pitch;
+        assert!(s.resolve(32, 32).iter().all(|&v| v == 0), "software {}", s.software);
+    });
+}
+
+#[test]
 fn polygon_offset_moves_depth() {
     both(|new| {
         // A surface that recedes by 1/128 a pixel, then a second one a little

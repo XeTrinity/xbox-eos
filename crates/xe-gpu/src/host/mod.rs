@@ -641,9 +641,13 @@ impl Host {
         let width = draw::pitch(regs);
         let depth = target::Key::new(r.depth.base, width, r.msaa, target::DEPTH + r.float as u32);
         let color = r.color.map(|(s, f)| target::Key::new(s.base, width, r.msaa, f));
+        let unknown = r.command < 2 && color.is_some() && crate::format::encode(r.format, [0.0; 4]).is_none();
+        if unknown {
+            self.note(format!("resolve to texture format {}", r.format));
+        }
         // One that stores nothing needs nothing read either: only the
         // software renderer keeps the hash.
-        if r.command < 2 {
+        if r.command < 2 && !unknown {
             let key = color.unwrap_or(depth);
             let d = &r.dest;
             let format = r.format as u32;
@@ -654,10 +658,6 @@ impl Host {
                 38 if color.is_some() => 4,
                 _ => 2,
             };
-            if color.is_some() && crate::format::encode(r.format, [0.0; 4]).is_none() {
-                self.note(format!("resolve to texture format {format}"));
-                return Ok(());
-            }
             let row = d.pitch.next_multiple_of(32) as usize;
             let (from, len) = if d.volume {
                 (0, row * d.height.next_multiple_of(32) as usize * 4 * (d.slice as usize / 4 + 1))
@@ -755,6 +755,9 @@ impl Drawing {
             return Ok(None);
         }
         let (width, msaa) = (draw::pitch(regs), draw::msaa(regs));
+        if width == 0 {
+            return Ok(None);
+        }
         let samples = 1 << (msaa.0 + msaa.1);
         let window = Window::new(regs);
         let pixels = regs[reg::MODECONTROL] & 7 == 4;
