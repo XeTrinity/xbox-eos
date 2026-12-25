@@ -13,6 +13,7 @@ use xe_boot::settings::Settings;
 use xe_boot::shelf::{self, Shelf};
 use xe_gpu::host::Card;
 use xe_machine::Stage;
+use xe_machine::disc::Disc;
 
 use crate::bar;
 use crate::console::{Console, Launch};
@@ -80,7 +81,7 @@ pub struct App {
     by_eject: bool,
     toast: Option<Toast>,
     /// The last message of the emulator that was shown.
-    told: String,
+    told: Arc<str>,
     developer: bool,
     machine_inside: bool,
     /// Whether the bar stays over the picture.
@@ -126,7 +127,7 @@ impl App {
             question: None,
             by_eject: options.eject,
             toast: None,
-            told: String::new(),
+            told: Arc::default(),
             developer: options.developer,
             machine_inside: false,
             menu: false,
@@ -199,7 +200,6 @@ impl App {
         let game = self.tray.as_ref().and_then(|d| self.shelf.entry(d));
         self.art = game.and_then(|e| shelf::picture(&self.home, e)).and_then(|png| texture(ctx, &png));
         let card = self.card.clone().filter(|_| !self.options.software);
-        self.told.clear();
         self.menu = false;
         self.moved = Instant::now();
         self.console.start(Launch {
@@ -210,6 +210,25 @@ impl App {
             card,
             script: self.options.script.clone(),
         });
+    }
+
+    /// Pass on what the emulator has said since the last time.
+    fn hear(&mut self) {
+        if Arc::ptr_eq(&self.console.snap.message, &self.told) {
+            return;
+        }
+        self.told = self.console.snap.message.clone();
+        if self.told.is_empty() {
+            return;
+        }
+        let bad = !["saved", "resumed", "inserted"].iter().any(|w| self.told.starts_with(w));
+        let text = match self.told.split_whitespace().next() {
+            Some("saved") => "Saved. F9 comes back to this moment.".into(),
+            Some("resumed") => "Back at the saved moment.".into(),
+            Some("inserted") => format!("{} is in the drive.", self.disc_name().unwrap_or_default()),
+            _ => plain(&self.told),
+        };
+        self.say(text, bad);
     }
 
     fn say(&mut self, text: impl Into<String>, bad: bool) {
@@ -257,12 +276,15 @@ impl App {
             Act::PickDisc => {
                 self.picking_disc = Some(job::pick_file(ctx, frame, "Disc image", ("Disc images", &["iso"])));
             }
-            Act::Insert(p) => {
-                self.shelf.add(&self.home, &self.settings.folders, &p);
-                self.console.send(Cmd::Disc(Some(p.clone())));
-                self.menu = false;
-                self.tray = Some(p);
-            }
+            Act::Insert(p) => match Disc::open(&p) {
+                Ok(disc) => {
+                    self.shelf.add(&self.home, &self.settings.folders, &p);
+                    self.console.send(Cmd::Disc(Some(Box::new(disc))));
+                    self.menu = false;
+                    self.tray = Some(p);
+                }
+                Err(e) => self.say(format!("{}: {e}", p.display()), true),
+            },
             Act::TakeOut => {
                 self.tray = None;
                 self.console.send(Cmd::Disc(None));
@@ -405,7 +427,8 @@ impl App {
     fn watch_page(&mut self, ui: &mut Ui, frame: &eframe::Frame, covered: f32) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-        let paused = self.console.snap.state == RunState::Paused;
+        // A picture for the library is of the game alone.
+        let paused = self.console.snap.state == RunState::Paused && self.console.cover.is_none();
         let dim = if paused { 0.55 } else { 1.0 };
         if self.console.trouble().is_some() {
             self.console.paint(ui, rect, 0.2);
@@ -712,19 +735,7 @@ impl eframe::App for App {
                 Err(e) => self.say(format!("The picture could not be kept: {e}."), true),
             }
         }
-        if self.console.snap.message != self.told {
-            self.told = self.console.snap.message.clone();
-            if !self.told.is_empty() {
-                let bad = !["saved", "resumed", "inserted"].iter().any(|w| self.told.starts_with(w));
-                let text = match self.told.split_whitespace().next() {
-                    Some("saved") => "Saved. F9 comes back to this moment.".into(),
-                    Some("resumed") => "Back at the saved moment.".into(),
-                    Some("inserted") => format!("{} is in the drive.", self.disc_name().unwrap_or_default()),
-                    _ => plain(&self.told),
-                };
-                self.say(text, bad);
-            }
-        }
+        self.hear();
         if ctx.input(|i| i.pointer.delta() != vec2(0.0, 0.0) || i.pointer.any_down()) {
             self.moved = Instant::now();
         }
@@ -845,6 +856,43 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
         assert!(written);
         assert!(sent.values().flatten().any(|c| *c == egui::ViewportCommand::Close));
+    }
+
+    fn app(name: &str) -> (App, PathBuf) {
+        let home = std::env::temp_dir().join(format!("xe-view-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let options = Options { home: home.clone(), mute: true, ..Default::default() };
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        (App::new(&cc, options, None, Arc::default()), home)
+    }
+
+    #[test]
+    fn saving_twice_is_confirmed_twice() {
+        let (mut app, home) = app("told");
+        for _ in 0..2 {
+            app.console.snap.message = "saved quick.state".into();
+            app.hear();
+            assert!(app.toast.take().is_some_and(|t| !t.bad));
+            app.hear();
+            assert!(app.toast.is_none(), "once each");
+        }
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_disc_that_cannot_be_read_does_not_take_the_place_of_the_one_in_the_drive() {
+        let (mut app, home) = app("insert");
+        let (good, bad) = (home.join("good.iso"), home.join("bad.iso"));
+        std::fs::write(&good, [0; 2048]).unwrap();
+        std::fs::write(&bad, [0; 100]).unwrap();
+        let (ctx, frame) = (egui::Context::default(), eframe::Frame::_new_kittest());
+        app.act(&ctx, &frame, Act::Insert(good.clone()));
+        app.act(&ctx, &frame, Act::Insert(bad));
+        assert_eq!(app.tray, Some(good));
+        assert!(app.toast.as_ref().is_some_and(|t| t.bad));
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

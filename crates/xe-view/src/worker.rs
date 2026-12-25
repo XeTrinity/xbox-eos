@@ -27,7 +27,7 @@ pub enum Cmd {
     /// Press the eject button.
     Eject,
     /// Change what is in the tray.
-    Disc(Option<PathBuf>),
+    Disc(Option<Box<Disc>>),
     /// Tell the name and the picture of the title with this number, if it is
     /// running.
     Name(u32, Sender<(String, Vec<u8>)>),
@@ -100,8 +100,9 @@ pub struct Snapshot {
     pub fps: f32,
     /// The console's time over real time.
     pub speed: f32,
-    /// The outcome of the last save or load.
-    pub message: String,
+    /// The outcome of the last save or load. Each is an `Arc` of its own, which
+    /// tells two with the same text apart.
+    pub message: Arc<str>,
     pub threads: Vec<ThreadView>,
     pub uart: String,
     pub plugged: bool,
@@ -161,7 +162,7 @@ impl Default for Snapshot {
             flow: Vec::new(),
             fps: 0.0,
             speed: 0.0,
-            message: String::new(),
+            message: Arc::default(),
             threads: Vec::new(),
             uart: String::new(),
             plugged: false,
@@ -248,7 +249,7 @@ struct Session {
     drawn: Drawn,
     fps: f32,
     speed: f32,
-    message: String,
+    message: Arc<str>,
 }
 
 fn start(cfg: &Config) -> Result<Session, String> {
@@ -272,7 +273,7 @@ fn start(cfg: &Config) -> Result<Session, String> {
         drawn: (0, 0),
         fps: 0.0,
         speed: 0.0,
-        message: String::new(),
+        message: Arc::default(),
     })
 }
 
@@ -333,7 +334,7 @@ fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String>
         swap_drives(s, &mut new);
         return Err(format!("{}: {e}", path.display()));
     }
-    new.message = format!("resumed {}", path.display());
+    new.message = format!("resumed {}", path.display()).into();
     // Codes from before the save have no arrival time.
     new.post_seen = new.m.soc.post.iter().map(|&c| (c, 0, Stage::Other)).collect();
     *s = new;
@@ -371,7 +372,7 @@ fn run(
     if let Some(p) = resume
         && let Err(e) = resume_from(&mut s, &cfg, &p)
     {
-        s.message = e;
+        s.message = e.into();
     }
     let began = s.m.cpus[0].tb;
     let mut running = autorun;
@@ -435,11 +436,12 @@ fn run(
                     s.message = match s.m.save_file(&p) {
                         Ok(()) => format!("saved {}", p.display()),
                         Err(e) => format!("{}: {e}", p.display()),
-                    };
+                    }
+                    .into();
                 }
                 Cmd::Load(p) => {
                     if let Err(e) = resume_from(&mut s, &cfg, &p) {
-                        s.message = e;
+                        s.message = e.into();
                     } else {
                         sound.lock().unwrap().clear();
                     }
@@ -448,13 +450,10 @@ fn run(
                 Cmd::Plug(on) => s.m.soc.plug_pad(on),
                 Cmd::Eject => s.m.soc.press_eject(),
                 Cmd::Disc(None) => s.m.soc.change_disc(None),
-                Cmd::Disc(Some(p)) => match Disc::open(&p) {
-                    Ok(d) => {
-                        s.message = format!("inserted {}", p.display());
-                        s.m.soc.change_disc(Some(d));
-                    }
-                    Err(e) => s.message = format!("{}: {e}", p.display()),
-                },
+                Cmd::Disc(Some(d)) => {
+                    s.message = format!("inserted {}", d.path.display()).into();
+                    s.m.soc.change_disc(Some(*d));
+                }
                 Cmd::Name(id, tell) => {
                     if let Some(found) = xe_boot::games::find_resource(&s.m.soc.ram, id) {
                         let _ = tell.send(found);
