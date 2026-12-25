@@ -48,6 +48,9 @@ use xe_cpu::{Bus, Event, Fast, Halt, Thread, ctrl, irq, msr, spr, tscr};
 use xe_gpu::host::{Claims, Held};
 use xe_jit::{Found, Jit, Key, Mode};
 
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+
+use flate2::{CrcReader, CrcWriter};
 use pace::Pace;
 
 pub use soc::{Soc, Watch, phys};
@@ -55,7 +58,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0037;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0038;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -940,23 +943,42 @@ impl Machine {
             c.insn = 0;
         }
         self.soc.sync();
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        let file = std::fs::File::create(&part)?;
+        let saved = self.write_state(file).and_then(|()| std::fs::rename(&part, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        saved
+    }
+
+    fn write_state(&self, file: std::fs::File) -> std::io::Result<()> {
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, CrcWriter::new(file));
         STATE_FORMAT.save(&mut w)?;
         self.save(&mut w)?;
-        std::io::Write::flush(&mut w)
+        w.flush()?;
+        let sum = w.get_ref().crc().sum();
+        sum.save(&mut w)?;
+        w.flush()
     }
 
     /// Resume from a saved state. On an error the machine is part old and
     /// part new, so it must not be run.
     pub fn load_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         self.finish_graphics();
-        let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let mut file = std::fs::File::open(path)?;
         let mut format = 0;
-        format.load(&mut r)?;
+        format.load(&mut file)?;
         if format != STATE_FORMAT {
             return Err(xe_state::bad("made by another version"));
         }
-        self.load(&mut r)?;
+        // What follows is trusted: lengths and indices in it are not checked again.
+        if !is_whole(&mut file)? {
+            return Err(xe_state::bad("the file is damaged"));
+        }
+        file.seek(SeekFrom::Start(size_of_val(&format) as u64))?;
+        self.load(&mut std::io::BufReader::with_capacity(1 << 20, file))?;
         // Whether others wrote there since is not in the file.
         self.cpus.iter_mut().for_each(|c| c.reservation = None);
         Ok(())
@@ -970,6 +992,21 @@ impl Machine {
     pub fn trace_dump(&self) -> String {
         self.trace.iter().map(|&(t, pc, w)| format!("  t{t} {pc:016x}: {w:08x}  {}\n", xe_cpu::disasm::disasm(pc, w))).collect()
     }
+}
+
+/// Whether a saved state ends with the checksum of all that is before it.
+fn is_whole(file: &mut std::fs::File) -> std::io::Result<bool> {
+    let mut sum = 0u32;
+    let Some(len) = file.metadata()?.len().checked_sub(size_of_val(&sum) as u64) else { return Ok(false) };
+    file.rewind()?;
+    let mut r = CrcReader::new(std::io::BufReader::with_capacity(1 << 20, Read::by_ref(file).take(len)));
+    while let n @ 1.. = r.fill_buf()?.len() {
+        r.consume(n);
+    }
+    let found = r.crc().sum();
+    file.seek(SeekFrom::Start(len))?;
+    sum.load(file)?;
+    Ok(sum == found)
 }
 
 /// Stand in for the CPU boot ROM (1BL): put the decrypted first bootloader

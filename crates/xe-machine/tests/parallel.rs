@@ -445,6 +445,37 @@ fn a_reservation_from_a_round_is_good_for_nothing_after_it() {
 }
 
 #[test]
+fn a_damaged_state_is_refused_and_a_failed_save_keeps_the_last_one() {
+    let dir = std::env::temp_dir().join(format!("xe-damaged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("quick.state");
+    machine(0, &[]).save_file(&path).unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+    let good = std::fs::read(&path).unwrap();
+    machine(0, &[]).load_file(&path).unwrap();
+
+    let mut damaged: Vec<Vec<u8>> = [8, good.len() / 3, good.len() / 2, good.len() - 1]
+        .map(|at| {
+            let mut bytes = good.clone();
+            bytes[at] ^= 0xFF;
+            bytes
+        })
+        .into();
+    damaged.extend([good[..good.len() - 1].to_vec(), good[..8].to_vec(), Vec::new()]);
+    for bytes in damaged {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(machine(0, &[]).load_file(&path).is_err());
+    }
+
+    std::fs::write(&path, &good).unwrap();
+    // Nothing can be written where the new one is made.
+    std::fs::create_dir(dir.join("quick.state.part")).unwrap();
+    assert!(machine(0, &[]).save_file(&path).is_err());
+    assert!(std::fs::read(&path).unwrap() == good);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_reservation_does_not_outlive_a_saved_state() {
     let load = |mut m: Machine| {
         let path = std::env::temp_dir().join(format!("xe-reservation-{}", std::process::id()));
