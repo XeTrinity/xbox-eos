@@ -31,7 +31,7 @@ fn own_file(home: &Path, key: &str) -> PathBuf {
 
 /// The best picture there is of a game, a PNG.
 pub fn picture(home: &Path, e: &Entry) -> Option<Vec<u8>> {
-    let own = || e.picture.clone().or_else(|| std::fs::read(own_file(home, &key(e))).ok());
+    let own = || e.picture.clone().or_else(|| std::fs::read(own_file(home, &key(e))).ok().filter(|p| !p.is_empty()));
     std::fs::read(cover_file(home, e)).ok().or_else(own)
 }
 
@@ -99,7 +99,8 @@ impl Shelf {
         self.entry(path).filter(|e| e.guessed && !self.names.contains_key(&key(e)))?.title_id
     }
 
-    /// Keep what a running game has said about itself.
+    /// Keep what a running game has said about itself. `picture` is empty if it
+    /// has none.
     pub fn learn(&mut self, home: &Path, id: u32, name: String, picture: &[u8]) -> Result<(), String> {
         let id = format!("{id:08X}");
         let folder = home.join("covers");
@@ -108,7 +109,7 @@ impl Shelf {
         let names = toml::to_string(&self.names).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::write(folder.join("names.toml"), names))
-            .and_then(|()| std::fs::write(own_file(home, &id), picture))
+            .and_then(|()| if picture.is_empty() { Ok(()) } else { std::fs::write(own_file(home, &id), picture) })
             .map_err(|e| format!("{}: {e}", folder.display()))
     }
 }
@@ -152,6 +153,18 @@ mod tests {
         assert_eq!(picture(&home, &e).unwrap(), b"chosen");
         set_cover(&home, &e, None).unwrap();
         assert_eq!(picture(&home, &e).unwrap(), b"own");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_game_with_a_name_and_no_picture_has_none() {
+        let home = std::env::temp_dir().join(format!("xe-boot-no-picture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut e = games::unreadable(Path::new("Some Game.iso"), &std::io::ErrorKind::NotFound.into());
+        e.title_id = Some(0x1234);
+        Shelf::empty(&home).learn(&home, 0x1234, "Harbour Lights".into(), &[]).unwrap();
+        assert_eq!(picture(&home, &e), None);
+        assert_eq!(Shelf::empty(&home).names["00001234"], "Harbour Lights");
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
