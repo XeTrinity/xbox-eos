@@ -51,7 +51,8 @@ The most common defect in this repo is a change that works on the path you teste
 - **Libraries.** After adding, updating or removing one, run `bun scripts/licenses.ts` and
   include `THIRD-PARTY-LICENSES.txt`. Keep both `Cargo.lock` files on the same versions.
   Do not add a license to `about.toml` without asking.
-- **Docs.** Correct what the change made wrong, `docs/ROADMAP.md` included.
+- **Docs.** Correct what the change made wrong, the games in `README.md` and the known gaps in
+  `docs/DEVELOPMENT.md` included.
 
 # Check your work
 

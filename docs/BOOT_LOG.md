@@ -1,11 +1,11 @@
 # Boot log
 
-Findings from running a real console's boot chain, newest last. Each one is
-what the emulator observed on the user's own Corona 16MB dump (CB 13181,
-CD 13181, kernel 17511), not copied from elsewhere. Offsets are into the decrypted
-loader.
+What the emulator observed while running real consoles' own software, by topic. It is not copied
+from elsewhere; where a fact comes from another source, it says so. Unless it says otherwise, it
+was seen on the user's Corona 16 MB dump (CB 13181, CD 13181, kernel 17511), and addresses are
+those of that version. Offsets are into the decrypted loader.
 
-## NAND format (verified)
+## NAND image
 
 - Raw dump: 528-byte pages (512 data + 16 spare). The EDC algorithm described
   on Free60 checks every page of the dump.
@@ -13,7 +13,6 @@ loader.
   SMC 0x800 (len 0x3800).
 - Keyvault: RC4 over bytes 0x10.., keyed with HMAC-SHA1(CPU key, first 16
   bytes). DVD key at KV+0x100, serial at KV+0xB0.
-
 - **Update slots.** An updated console has two, 0x1_0000 apart, each with a CF and
   the start of a CG. The older update stays in its slot, and either slot can have
   the newer one. Byte 0x21F of the decrypted CF is the number of the update; the kernel
@@ -21,7 +20,7 @@ loader.
   digit each, from fuse row 7 on). Seen on three dumps: two Coronas and a Trinity.
 - CF: RC4 from 0x30, keyed with HMAC-SHA1(1BL key, bytes 0x20-0x2F).
 
-## Key chain (verified)
+### Keys of the loaders
 
 | Loader | Key |
 |---|---|
@@ -33,7 +32,9 @@ Salt is header bytes 0x10-0x1F; RC4 covers everything from 0x20. After a
 loader is decrypted, the derived key replaces the salt at header+0x10. The
 next stage reads it from there.
 
-## Boot ROM contract (observed)
+## Boot chain
+
+### Boot ROM
 
 - CB is entered at EA `0x0200_0000 + (entry & 0xFFFF)`, through a 64 KB
   translation window onto SRAM (physical 0x200_0001_0000). Data accesses use
@@ -45,7 +46,7 @@ next stage reads it from there.
 - The hardware RNG is read at 0x200_0002_6000.
 - The POST register is at 0x200_0006_1010, with the code in the top byte.
 
-## CB_A (13181)
+### CB_A (13181)
 
 Relocates itself to SRAM+0xC000, reads the fuses, loads the CB_B header from
 the mapped NAND (0x200_C800_0000 + r31), checks it, derives the CB_B key,
@@ -57,7 +58,7 @@ the result of comparing that target into the thread-enable bits of the CTRL
 SPR, so a bad target turns the thread off. The emulator gets
 `0x0200_03E0` and enters CB_B. About 2.2 M instructions.
 
-## CB_B (13181)
+### CB_B (13181)
 
 - First action: invalidates a TLB entry, then works from SRAM.
 - **Boot ROM data table.** CB_B reads a 32-bit offset at ROM+0xFC. That
@@ -98,27 +99,7 @@ SPR, so a bad target turns the thread off. The emulator gets
   hypervisor real mode honors TLB entries. CD's first instruction confirms
   this: it is a tlbiel of the page CB_B ran from.
 
-## Software TLB (from CD and the hypervisor)
-
-These registers follow the Cell PPE layout: 946 index hint, 947 index,
-948 VPN, 949 RPN. Writing the VPN commits the entry.
-
-- VPN: (VA >> 23) << 7, L = 0x4 (large page), V = 0x1.
-- RPN: real page | attributes. LP = 0x1000 selects 16 MB when set and
-  64 KB when clear.
-- Index: congruence class in bits 4..12 and way in bits 0..4. VA bits
-  20..23 go at bit 45. For 64 KB pages the class is
-  (VA >> 16) ^ ((VA >> 24) & 0xF) << 4. For 4 KB pages it is
-  (VA >> 12) ^ ((VA >> 24) & 0xF) << 4. The hypervisor's refill routine
-  computes these.
-- Flushing: the hypervisor empties the whole TLB (0x1838, also a system call)
-  with one tlbiel for each of the 256 classes, RB = class << 12 | 0xC00. The
-  0xC00 (IS = 3) means all of the class, not a page. Treating it as a page
-  leaves old translations behind. Nothing shows until an address range is used
-  again: starting a game then stops the kernel with 0x1E.
-- The TLB belongs to the core, so tlbiel reaches both of its threads.
-
-## CD (13181)
+### CD (13181)
 
 - Programs segment 1 (VSID 1, large pages) and maps the following:
   - 16 MB pages: 0x1000_0000 → SoC 0x200_0000_0000, and 0x1800_0000+ →
@@ -138,7 +119,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   passes control to the hypervisor at its reset vector with
   HRMOR = 0x100_0000_0000 (DRAM 0, protected view).
 
-## Hypervisor (17511)
+### Hypervisor (17511)
 
 - Copies the kernel PE image through physical 0x300_0004_0000. That is
   another DRAM view, for DRAM 0x4_0000 where the kernel's 0x8004_0000 base
@@ -153,11 +134,35 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - Enters the kernel with rfid to 0x8007_8DC0, in 32-bit mode with IR, DR,
   FP and VMX on, at about 305.9 M instructions.
 
-## Kernel (17511)
+## Software TLB
 
+These registers follow the Cell PPE layout: 946 index hint, 947 index,
+948 VPN, 949 RPN. Writing the VPN commits the entry.
+
+- VPN: (VA >> 23) << 7, L = 0x4 (large page), V = 0x1.
+- RPN: real page | attributes. LP = 0x1000 selects 16 MB when set and
+  64 KB when clear.
+- Index: congruence class in bits 4..12 and way in bits 0..4. VA bits
+  20..23 go at bit 45. For 64 KB pages the class is
+  (VA >> 16) ^ ((VA >> 24) & 0xF) << 4. For 4 KB pages it is
+  (VA >> 12) ^ ((VA >> 24) & 0xF) << 4. The hypervisor's refill routine
+  computes these.
+- Flushing: the hypervisor empties the whole TLB (0x1838, also a system call)
+  with one tlbiel for each of the 256 classes, RB = class << 12 | 0xC00. The
+  0xC00 (IS = 3) means all of the class, not a page. Treating it as a page
+  leaves old translations behind. Nothing shows until an address range is used
+  again: starting a game then stops the kernel with 0x1E.
+- The TLB belongs to the core, so tlbiel reaches both of its threads.
 - **Software TLB replacement.** The refill handler takes the way to replace
   from SPR 946. If that register always reads the same way, a code page and
   a data page of one class evict each other forever.
+- **XeLL's TLB refill** (0x400 and 0x300) writes TLB_INDEX_HINT to TLB_INDEX as it is, with
+  the VA bits at 45 left zero, for 64 KB pages. So the hint has to hold the class of the
+  page that missed, and that class has to hold VA bits 20..24. It does by the hypervisor's
+  own computation above.
+
+## Kernel (17511)
+
 - **CPU clock change.** The hypervisor reprograms the PLL through
   0x200_0006_1188, waits for the lock bit (0x2000) in 0x200_0005_6020 to
   drop and return, and can sleep until the relock interrupt (0x1_0000).
@@ -168,6 +173,24 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   hide the first cause.
 - **E77** is the Ethernet PHY. The kernel resets it through the MDIO port at
   0xEA00_1444 and accepts PHY id 1 of 0x15, 0x22, 0x4D, 0x141 or 0x143.
+- **Interrupts.** The command processor's INTERRUPT packet raises 0x54 on
+  the threads in its mask. The display raises 0x58 for vertical blank and
+  the programmable line. Mixing them up hangs the kernel.
+- **First title.** Before it starts the first title the kernel sends SMC
+  command 0x90 and waits for event 0x83 0x44 (inferred from its wait).
+- **USB.** Two OHCI hosts (bridge interrupts 4 and 6) and two EHCI hosts (5
+  and 7), whose registers start at their base address. The kernel drops a
+  controller that does not complete the security exchange in `xsm3.rs`, which
+  uses keys from the console's own keyvault.
+- **Clock.** The answer to SMC command 0x04 is five bytes of milliseconds
+  since 2001-11-15 UTC, lowest first, then a byte whose bit 0 says the clock
+  is set. Without that bit the kernel ignores the time and starts at
+  2005-11-22 12:00 (0x8006_95E8, 0x8006_1124). Command 0x85 sets the clock in
+  the same format. The emulated clock starts at the host's time or `--rtc`,
+  and then runs with the machine, not with the host.
+
+## Graphics and sound (kernel 17511)
+
 - **E74** comes from the EDRAM test at 0x800C_CC00: a state machine that
   programs the memory interface (GPU registers 0x3C04..0x3CB4), draws two
   test images and reads checksums that the hardware link to the EDRAM die
@@ -178,9 +201,6 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   rendering bug still ends in E74. Changing how the test images render
   (sample positions, rounding) needs a new hash, after checking the image.
   `--blind` from the start leaves the test images out, which gives E74 too.
-- **Interrupts.** The command processor's INTERRUPT packet raises 0x54 on
-  the threads in its mask. The display raises 0x58 for vertical blank and
-  the programmable line. Mixing them up hangs the kernel.
 - **Gamma table.** The kernel polls bit 1 of 0x64A0 after starting a table
   fill.
 - **Tiled rendering.** The animation renders 1280x720 with 4 samples in
@@ -195,18 +215,6 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   waits silently: nothing reports an error. Programs drive the XMA decoder's
   registers themselves, with a library of their own; the kernel only hands
   out contexts and acknowledges the interrupt.
-- **First title.** Before it starts the first title the kernel sends SMC
-  command 0x90 and waits for event 0x83 0x44 (inferred from its wait).
-- **USB.** Two OHCI hosts (bridge interrupts 4 and 6) and two EHCI hosts (5
-  and 7), whose registers start at their base address. The kernel drops a
-  controller that does not complete the security exchange in `xsm3.rs`, which
-  uses keys from the console's own keyvault.
-- **Clock.** The answer to SMC command 0x04 is five bytes of milliseconds
-  since 2001-11-15 UTC, lowest first, then a byte whose bit 0 says the clock
-  is set. Without that bit the kernel ignores the time and starts at
-  2005-11-22 12:00 (0x8006_95E8, 0x8006_1124). Command 0x85 sets the clock in
-  the same format. The emulated clock starts at the host's time or `--rtc`,
-  and then runs with the machine, not with the host.
 
 ## Flash on an eMMC chip (Corona 4GB, kernel 17511)
 
@@ -248,6 +256,9 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   as passed only when it finds that note. The report lists it each time.
 - **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
   event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
+
+## Game discs (kernel 17511)
+
 - **Drive recognition.** The hypervisor makes a mode page (0x28 on this
   console, 0x3B on older ones) at 0x2_50B8 and checks the drive's answer at
   0x2_68A0, with the DVD key from the keyvault. See `dvd_auth.rs`. **Tradeoff:** the emulated
@@ -295,6 +306,9 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
     their security information.
   - READ DVD STRUCTURE has to return the physical format (0). Without it the
     dashboard says "This disc is unreadable".
+
+## Keys and packages (kernel 17511)
+
 - **Keys to games.** The hypervisor reads a 64-bit register of the CPU's security
   engine (0x200_0002_50B8, at 0x2DC0) into address 0x18 and makes the keys to
   programs and question tables from it with HMAC-SHA1 (0x3F88), also described
@@ -344,10 +358,6 @@ Seen on the images xeBuild made for the user's three consoles (type `glitch2`, 1
 - **XeLL** starts instead of the kernel if the SMC says that the eject button turned the
   console on: command 0x01 answers 0x12 instead of 0x11 (values from the Free60 wiki,
   "SMC Command 0x01"). `--eject` does that. Stock images start as usual then.
-- **XeLL's TLB refill** (0x400 and 0x300) writes TLB_INDEX_HINT to TLB_INDEX as it is, with
-  the VA bits at 45 left zero, for 64 KB pages. So the hint has to hold the class of the
-  page that missed, and that class has to hold VA bits 20..24. It does by the hypervisor's
-  own computation, see "Software TLB".
 - XeLL then shows the fuses and keys, all as in the user's files. It looks for a network
   for about 20 s first. **Known gap:** it calls every console "Xenon/Zephyr", because the
   emulated CPU has the version number of the first one (PVR 0x0071_0200).

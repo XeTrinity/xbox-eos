@@ -11,14 +11,18 @@ code and no games**, and does not say where to download any.
 
 - The dashboard, with sound, a controller, profiles and a hard drive. Tried with
   backups of a Corona with 16 MB, a Corona with 4 GB and a Trinity.
-- Call of Duty 4, from a dump of its disc, into the first mission at about full
-  speed on a fast computer.
-- Halo: Reach, Skate 3 and Grand Theft Auto: Episodes from Liberty City, from dumps of
-  their discs, into the game. On a fast computer they run at the right speed; Grand
-  Theft Auto drops to about 20 pictures per second at times.
+- These games, from dumps of their discs. Nobody has played any of them for long.
 
-Expect other games to have problems. There is no network and no Kinect. The
-[roadmap](docs/ROADMAP.md) has the details.
+| Game | How far | Pictures per second | Known problems |
+|---|---|---|---|
+| Call of Duty 4 | First mission | 60 | Multiplayer matches were too slow when last tried |
+| Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 26 to 40 | Dips to about 20 |
+| Halo: Reach | First mission, on foot | 30, its limit | Green bands in dark areas for a moment after some cuts |
+| Skate 3 | In the open world | 59 | Its sound was not checked |
+
+Measured over 12 seconds in one place in each game, on a GeForce RTX 2080.
+
+Expect other games to have problems. There is no network and no Kinect.
 
 ## Get started
 
@@ -40,8 +44,7 @@ and open it. Windows may warn about it, because the program is not signed. You c
 Everything stays on your computer. Treat the folder with your console's files, saved
 states included, like your keys.
 
-The [guide](docs/GUIDE.md) has all controls, quick saves, games, hard drives and how
-to take it with you.
+The [guide](docs/GUIDE.md) has the controls, and what to know about games, hard drives and homebrew.
 
 ## Contributing
 
