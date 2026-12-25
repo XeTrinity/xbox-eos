@@ -1,7 +1,7 @@
 //! Random programs, run by the interpreter and by compiled code, must end
 //! in the same state.
 
-use xe_cpu::asm::{mftb, mr};
+use xe_cpu::asm::{mfspr, mftb, mr};
 use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, TlbEntry, irq, msr, spr};
 use xe_jit::{Found, Jit, Key, Mode, PAGE};
 use xe_state::State;
@@ -122,7 +122,7 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
         return vector(g, b);
     }
     if g.below(40) == 0 {
-        return mftb(reg(g));
+        return if g.below(2) == 0 { mftb(reg(g)) } else { mfspr(reg(g), spr::TBL_RO) };
     }
     if dense && g.below(3) != 0 {
         // Few registers, so that they meet again.

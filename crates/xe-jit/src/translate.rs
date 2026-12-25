@@ -2073,10 +2073,8 @@ impl Tr<'_, '_> {
             spr::LR => self.get(LR),
             spr::CTR => self.get(CTR),
             spr::TBL_RO | spr::TBL_WR => {
-                if i.xo10() == 371 {
-                    let (f, none) = (self.symbol(Symbol::Clock), self.imm(0));
-                    self.b.ins().call_indirect(self.sig_mem, f, &[self.ctx, none, none, none]);
-                }
+                let (f, none) = (self.symbol(Symbol::Clock), self.imm(0));
+                self.b.ins().call_indirect(self.sig_mem, f, &[self.ctx, none, none, none]);
                 self.thread_field(offset_of!(Thread, tb))
             }
             spr::SPRG3_RO | spr::PIR | spr::PVR => {

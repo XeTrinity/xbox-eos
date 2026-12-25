@@ -434,6 +434,26 @@ fn a_surface_drawn_again_has_the_same_depth() {
 }
 
 #[test]
+fn a_cleared_surface_has_no_depth_from_before() {
+    both(|new| {
+        let mut s = new(80, 32);
+        s.z = true;
+        s.regs[0x2002] = 0x100 | 1 << 16;
+        s.regs[0x2104] = 0;
+        s.regs[0x2200] = 7 << 4 | 6;
+        // This is 1 in 24 bits.
+        s.draw(6, &quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.999_999_9, 1.0]));
+        s.regs[0x231D] = 0xF000_0000;
+        s.store(80, 32, 1 << 20 | 1 << 9 | 4, 22);
+        s.regs[0x2104] = 15;
+        s.regs[0x2200] = 2 << 4 | 2;
+        s.draw(6, &quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        let lost = s.resolve(80, 32).iter().filter(|&&v| v == 0).count();
+        assert_eq!(lost, 0, "software {}", s.software);
+    });
+}
+
+#[test]
 fn polygon_offset_moves_depth() {
     both(|new| {
         // A surface that recedes by 1/128 a pixel, then a second one a little

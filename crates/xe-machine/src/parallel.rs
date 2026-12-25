@@ -204,6 +204,10 @@ impl Free {
                 self.stop();
             }
         }
+        // It has been given something to do that is done before this ends.
+        if d.next_event().is_some_and(|n| n < self.length) {
+            self.stop();
+        }
         // While it draws, that is the first thing to happen afterwards.
         if d.gpu.kicked() && !self.drawing.load(Relaxed) {
             self.stop();
@@ -659,7 +663,8 @@ impl Slice<'_> {
         let mut inside = false;
         let mut looked = 0;
         let mut worked_from = 0;
-        while self.t.running && !free.stop.load(Acquire) {
+        // One that ends each round soon must not keep the others from starting.
+        while self.t.running && (self.n == 0 || !free.stop.load(Acquire)) {
             round.flushes[self.id].answer(self.t);
             match self.t.event.take() {
                 None => {}
@@ -896,7 +901,7 @@ impl Machine {
         self.soc.gpu.defer = false;
         // In real time the threads get to see what came of the graphics
         // commands, or of a device that was due, before any time is skipped.
-        let news = drew || self.soc.gpu.kicked() || self.soc.gpu.behind() || free.is_some_and(|f| ticks == Some(f.length));
+        let news = free.is_some_and(|f| drew || self.soc.gpu.kicked() || self.soc.gpu.behind() || ticks == Some(f.length));
         // With all threads waiting there is nothing to go beside, and what
         // they wait for may be this.
         let beside = room && !idle && self.soc.gpu.can_go_beside();
@@ -930,7 +935,7 @@ impl Machine {
             self.time_acc %= INSNS_PER_TICK;
             self.elapse(ticks);
         }
-        if idle && !(self.real_time && news) && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
+        if idle && !news && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
             self.skip_ahead();
         }
         stop

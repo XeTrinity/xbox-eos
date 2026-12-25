@@ -29,6 +29,10 @@ fn depth_bits(z: f32) -> u32 {
     return depth24(z);
 }
 
+fn stands_for(z: f32, v: u32) -> bool {
+    return z >= 0.0 && depth_bits(z) == v;
+}
+
 fn from_depth_bits(v: u32) -> f32 {
     if t.float != 0u { return 0.5 * from_20e4(v); }
     return from_depth24(v);
@@ -67,7 +71,7 @@ fn store_depth(@builtin(global_invocation_id) id: vec3u) {
         edram[w] = v << 8u | textureLoad(stencil, p, SAMPLE).x & 0xFFu;
         // Tiles pass through surfaces with the other kind of depth unchanged
         // when a draw's scissor is open: leave them what they had.
-        if z != from_depth_bits(v) || depth_bits(depths[w]) == v { depths[w] = z; }
+        if z != from_depth_bits(v) || stands_for(depths[w], v) { depths[w] = z; }
     }
 }
 
@@ -102,7 +106,7 @@ fn load_depth(@builtin(position) p: vec4f, @builtin(sample_index) sample: u32) -
     // A surface that is drawn again must find the depth it left, not that
     // depth in 24 bits, or half its pixels are behind themselves.
     let z = depths[w];
-    if depth_bits(z) == v { return z; }
+    if stands_for(z, v) { return z; }
     return from_depth_bits(v);
 }
 

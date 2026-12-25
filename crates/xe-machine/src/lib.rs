@@ -351,7 +351,7 @@ impl Machine {
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let stop = self.run_on(max, breakpoints);
         // In real time they go on beside the next round.
-        if !self.real_time {
+        if !self.real_time || !matches!(stop, Stop::Limit) {
             self.finish_graphics();
         }
         stop
@@ -696,13 +696,7 @@ impl Machine {
         if self.soc.gpu.stalled {
             soonest = soonest.min(GPU_POLL.saturating_sub(self.gpu_acc).max(1));
         }
-        if let Some(n) = self.soc.gpu.next_display_event() {
-            soonest = soonest.min(n);
-        }
-        for n in [self.soc.usb.next_event(), self.soc.audio.next_event()].into_iter().flatten() {
-            soonest = soonest.min(n);
-        }
-        if let Some(n) = self.soc.sata_next_event() {
+        if let Some(n) = self.soc.next_event() {
             soonest = soonest.min(n);
         }
         for t in 0..THREADS {

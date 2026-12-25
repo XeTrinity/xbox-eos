@@ -138,7 +138,8 @@ pub(crate) struct Core {
     pub mem: Buffer,
     pub edram: Buffer,
     /// For each word of EDRAM the depth that was last stored there, as exact
-    /// as the host had it. Out of date where it does not round to that word.
+    /// as the host had it. Out of date where it is negative or does not round
+    /// to that word.
     pub depths: Buffer,
     uniforms: Buffer,
     indices: Buffer,
@@ -464,7 +465,7 @@ impl Back {
         };
         Back {
             resolve: program(&[storage_entry(0, c, true), uniform, storage_entry(2, c, false)], include_str!("resolve.wgsl"), "resolve"),
-            fill: program(&[storage_entry(0, c, false), uniform], include_str!("fill.wgsl"), "fill"),
+            fill: program(&[storage_entry(0, c, false), uniform, storage_entry(2, c, false)], include_str!("fill.wgsl"), "fill"),
             targets: Targets::new(d),
             textures: Textures::default(),
             pipelines: Vec::new(),
@@ -522,7 +523,8 @@ impl Back {
             Work::Fill { key, rows, words, groups } => {
                 f.room(0);
                 self.targets.replace(f, key, rows);
-                f.dispatch(&self.fill, &b.words[words], None, groups);
+                let depths = f.depths.clone();
+                f.dispatch(&self.fill, &b.words[words], Some(depths.as_entire_binding()), groups);
             }
             Work::Count => f.start_counting(),
             Work::CountFrom(n) => {

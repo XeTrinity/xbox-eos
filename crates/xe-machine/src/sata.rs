@@ -59,6 +59,11 @@ impl Soc {
         [swap, self.hdd.next_event(), self.dvd.next_event(), self.smc.tray.next_event()].into_iter().flatten().min()
     }
 
+    /// Ticks until a device does something.
+    pub fn next_event(&self) -> Option<u64> {
+        [self.gpu.next_display_event(), self.usb.next_event(), self.audio.next_event(), self.sata_next_event()].into_iter().flatten().min()
+    }
+
     /// The eject button on the console's front.
     pub fn press_eject(&mut self) {
         self.smc.move_tray(matches!(self.smc.tray.state, tray::state::CLOSED | tray::state::CLOSING));

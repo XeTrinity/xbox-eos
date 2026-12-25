@@ -135,10 +135,16 @@ fn time_is_not_skipped_while_threads_answer_each_other() {
 
 #[test]
 fn time_is_skipped_while_everyone_waits_for_it() {
-    // 8 << 16 ticks from now, about 10 ms. In real time some of it may pass
-    // before the threads get to run.
-    let prog = [mftb(6), addis(6, 6, 8), mftb(7), PAUSE, cmpd(0, 7, 6), blt(0, -12), li(31, 1), b(0)];
-    run(2, &prog, |m| assert!(m.skipped_ticks > if m.real_time { 0 } else { 4 << 16 }, "{}", m.skipped_ticks));
+    // 8 << 16 ticks from now, about 10 ms.
+    let prog = [mftb(6), addis(6, 6, 8), mftb(7), PAUSE, cmpd(0, 7, 6), blt(0, -12), li(31, 1), PAUSE, b(-4)];
+    for real_time in [false, true] {
+        let mut m = machine(2, &prog);
+        m.real_time = real_time;
+        // An hour ahead of the host, so that no time passes by itself.
+        m.ticks = 3600 * 50_000_000;
+        let m = run_machine(m, 2, |_| false);
+        assert!(m.skipped_ticks > 4 << 16, "{}", m.skipped_ticks);
+    }
 }
 
 #[test]
