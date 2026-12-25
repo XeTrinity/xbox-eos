@@ -52,34 +52,22 @@ Help is welcome, most of all trying games and consoles. Start with
 
 What is known about this console was worked out by others. Thank you to:
 
-- [Free60](https://free60.org) with [libxenon](https://github.com/Free60Project/libxenon),
-  [XeLL](https://github.com/Free60Project/xell-reloaded) and the
-  [Linux port](https://github.com/Free60Project/linux-kernel-xbox360): the NAND, the
+- [Free60](https://free60.org), with libxenon, XeLL and the Linux port: the NAND, the
   boot process and the devices.
-- [Xenia](https://github.com/xenia-project/xenia),
-  [Xenia Canary](https://github.com/xenia-canary/xenia-canary) and
-  [xell-rs](https://github.com/xenia-project/xell-rs): the graphics processor, XMA
-  audio and starting the processor.
-- [InvoxiPlayGames](https://github.com/InvoxiPlayGames):
-  [research notes](https://github.com/InvoxiPlayGames/x360-research) on the hypervisor's
-  keys, and [libxsm3](https://github.com/InvoxiPlayGames/libxsm3) on how controllers
-  prove themselves.
+- [Xenia](https://github.com/xenia-project/xenia) and
+  [Xenia Canary](https://github.com/xenia-canary/xenia-canary): the graphics processor,
+  XMA audio and starting the processor.
+- [InvoxiPlayGames](https://github.com/InvoxiPlayGames): the hypervisor's keys, and how
+  controllers prove themselves.
 - [TEIR1plus2](https://github.com/TEIR1plus2/Xbox-Reversing): the first bootloaders.
-- [powerpc-rs](https://github.com/encounter/powerpc-rs): how VMX128 instructions are encoded.
 - [FFmpeg](https://ffmpeg.org): the WMA Pro format and its tables, which XMA builds on.
-- [redumper](https://github.com/superg/redumper) and
-  [OmniDrive](https://github.com/RibShark/OmniDrive): reading game discs, and what is on them.
-- [J-Runner](https://github.com/Octal450/J-Runner-with-Extras): the backups that setup reads.
 
-It is built with [Cranelift](https://cranelift.dev), [wgpu](https://wgpu.rs),
-[egui](https://github.com/emilk/egui), [Tauri](https://tauri.app),
-[React](https://react.dev), [Base UI](https://base-ui.com),
-[Lucide](https://lucide.dev) and [Geist](https://github.com/vercel/geist-font), and the
-many Rust crates named in `Cargo.toml`.
-
-None of these projects is involved in xbox-eos or endorses it.
+Where the code relies on one source in particular, it says so there. None of these
+projects is involved in xbox-eos or endorses it.
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). Xbox and Xbox 360 are trademarks of Microsoft, which has nothing to
-do with this project.
+[GPL-3.0-or-later](LICENSE). The libraries in the download keep their own licenses, listed
+in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+
+Xbox and Xbox 360 are trademarks of Microsoft, which has nothing to do with this project.
