@@ -1,18 +1,19 @@
 import clsx from "clsx";
 import { Cpu, HardDrive, Library, Settings2 } from "lucide-react";
+import type { ReactNode } from "react";
 
 const pages = [
   { page: "library", name: "Library", icon: Library },
   { page: "drives", name: "Hard drives", icon: HardDrive },
-  { page: "console", name: "Console files", icon: Cpu },
+  { page: "console", name: "Console setup", icon: Cpu },
   { page: "settings", name: "Settings", icon: Settings2 },
 ] as const;
 
 export type PageName = (typeof pages)[number]["page"];
 
-type Props = { page: PageName; onGo: (page: PageName) => void; on: boolean; playing: string | null };
+type Props = { page: PageName; onGo: (page: PageName) => void; children: ReactNode };
 
-export function Sidebar({ page: here, onGo, on, playing }: Props) {
+export function Sidebar({ page: here, onGo, children }: Props) {
   return (
     <aside className="flex w-52 shrink-0 flex-col border-r border-line max-[760px]:w-12">
       <div data-tauri-drag-region className="flex h-12 items-center gap-2.5 px-4 max-[760px]:px-3.5">
@@ -41,12 +42,7 @@ export function Sidebar({ page: here, onGo, on, playing }: Props) {
           </button>
         ))}
       </nav>
-      <div className="flex h-12 items-center gap-2.5 border-t border-line px-4 text-[13px] max-[760px]:justify-center">
-        <span className={clsx("size-[7px] shrink-0", on ? "bg-good" : "bg-strong")} />
-        <span className="truncate text-muted max-[760px]:hidden" role="status">
-          {on ? (playing ?? "Dashboard") : "Console is off"}
-        </span>
-      </div>
+      {children}
     </aside>
   );
 }

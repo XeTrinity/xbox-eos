@@ -16,7 +16,7 @@ type Props = PageProps & { drives: Drives };
 
 const isImage = (path: string) => path.toLowerCase().endsWith(".img");
 
-export function DrivesPage({ running, tell, drives }: Props) {
+export function DrivesPage({ prefs, running, tell, drives }: Props) {
   const { list, look, work, start, note, setNote } = drives;
   const [chosen, setChosen] = useState<string | null>();
   const [making, setMaking] = useState(false);
@@ -46,7 +46,7 @@ export function DrivesPage({ running, tell, drives }: Props) {
     <>
       <Button onClick={() => add(null)} title="A hard drive made by xbox-eos that is somewhere else">
         <FilePlus />
-        Add a file
+        Add existing
       </Button>
       <Button onClick={() => setMaking(true)}>
         <Plus />
@@ -57,9 +57,6 @@ export function DrivesPage({ running, tell, drives }: Props) {
   return (
     <Page name="Hard drives" tools={tools}>
       <Column>
-        <p className="text-[13px] text-pretty text-muted">
-          Profiles, saved games and installed games live on the console's hard drive. It has one at a time.
-        </p>
         <div className={clsx("space-y-3", over && "outline-1 outline-offset-8 outline-accent outline-dashed")}>
           {work && <Working work={work} />}
           {note && (
@@ -75,8 +72,7 @@ export function DrivesPage({ running, tell, drives }: Props) {
           {list?.length === 0 && (
             <div className="flex flex-col items-center gap-1 border border-dashed border-line py-16 text-center">
               <HardDrive className="mb-3 size-6 text-strong" />
-              <p className="font-medium">No hard drives yet</p>
-              <p className="mb-4 text-[13px] text-muted">Without one the console starts, but keeps nothing.</p>
+              <p className="mb-4 font-medium">No hard drives</p>
               <Button onClick={() => setMaking(true)}>
                 <Plus />
                 New drive
@@ -91,8 +87,8 @@ export function DrivesPage({ running, tell, drives }: Props) {
               onOpen={(open) => setChosen(open ? d.path : null)}
               on={on}
               busy={work !== null}
-              onAttach={(path) => attempt("The console keeps its drive", native.attachDrive(path))}
-              onForget={() => attempt("The drive is still on the list", native.forgetDrive(d.path))}
+              onAttach={(path) => attempt("The drive was not changed", native.attachDrive(path))}
+              onRemove={() => attempt("The drive was not removed", native.unlinkDrive(d.path))}
               onFormat={() =>
                 start(`Formatting ${d.name}`, (progress) => native.formatDrive(d.path, progress).then(() => `${d.name} is ready.`))
               }
@@ -107,7 +103,7 @@ export function DrivesPage({ running, tell, drives }: Props) {
           ))}
         </div>
       </Column>
-      <NewDrive open={making} taken={list?.map((d) => d.name) ?? []} onClose={() => setMaking(false)} onMade={look} />
+      <NewDrive open={making} usual={prefs.drives_folder} onClose={() => setMaking(false)} onMade={look} />
     </Page>
   );
 }
@@ -139,7 +135,7 @@ type PanelProps = {
   /** Whether a drive is being worked on. */
   busy: boolean;
   onAttach: (path: string | null) => void;
-  onForget: () => void;
+  onRemove: () => void;
   onFormat: () => void;
   onInstall: () => void;
   onCopy: (name: string, path: string[]) => void;
@@ -155,40 +151,36 @@ function DrivePanel(props: PanelProps) {
         <HardDrive className={clsx("size-4 shrink-0", d.attached ? "text-accent" : "text-muted")} />
         <div className="min-w-0 flex-1">
           <h2 className="flex items-center gap-2 text-[14px] font-medium">
-            <span className="truncate" title={d.path}>
+            <span className="truncate" title={[d.path, d.on_disk !== null && `${size(d.on_disk)} on this computer`].filter(Boolean).join("\n")}>
               {d.name}
             </span>
             {d.attached && (
-              <span className="shrink-0 rounded-ui border border-line px-1.5 text-[11px] leading-[18px] font-normal text-muted">In the console</span>
+              <span className="shrink-0 rounded-ui border border-line px-1.5 text-[11px] leading-[18px] font-normal text-muted">Connected</span>
             )}
           </h2>
-          <p className={clsx("text-[13px]", d.state === "bad" ? "text-bad" : "text-muted")}>
-            {inside && `${size(inside.free)} free of ${size(inside.bytes)}`}
-            {d.state === "blank" && `${size(d.bytes)}, not formatted yet`}
-            {d.state === "in_use" && !inside && "A console is using it. What is on it can be seen when that is off."}
-            {d.state === "bad" && d.why}
-            {(inside || d.state === "blank") && d.on_disk !== null && `. Takes ${size(d.on_disk)} on this computer.`}
-          </p>
+          {d.state === "bad" && <p className="text-[13px] text-bad">{d.why}</p>}
+          {d.state === "in_use" && !inside && <p className="text-[13px] text-muted">In use</p>}
         </div>
         {d.state === "blank" && (
           <Button onClick={props.onFormat} disabled={busy}>
             Format
           </Button>
         )}
-        {d.state === "bad" &&
-          !d.attached &&
-          (d.listed ? (
-            <Button onClick={props.onForget}>Take off the list</Button>
-          ) : (
-            <Button onClick={() => native.reveal(d.path)}>Show the file</Button>
-          ))}
+        <Button
+          look="ghost"
+          disabled={busy || (on && d.attached)}
+          title={on && d.attached ? "Turn the console off first" : "The file won't be deleted"}
+          onClick={props.onRemove}
+        >
+          Remove
+        </Button>
         {(d.attached || d.state !== "bad") && (
           <Button
             disabled={on || busy}
             title={on ? "Turn the console off first" : undefined}
             onClick={() => onAttach(d.attached ? null : d.path)}
           >
-            {d.attached ? "Take out" : "Put in"}
+            {d.attached ? "Disconnect" : "Connect"}
           </Button>
         )}
         {inside && (
@@ -206,7 +198,7 @@ function DrivePanel(props: PanelProps) {
 const kinds: { name: string; kinds: native.Thing["kind"][]; colour: string }[] = [
   { name: "Games", kinds: ["game"], colour: "bg-ink" },
   { name: "Add-ons and updates", kinds: ["add-on", "update"], colour: "bg-accent" },
-  { name: "Profiles and saves", kinds: ["save", "profile"], colour: "bg-good" },
+  { name: "Profiles and saves", kinds: ["save", "profile"], colour: "bg-muted" },
 ];
 
 /** How full the drive is, and of what. */
@@ -229,6 +221,10 @@ function Room({ inside, legend }: { inside: native.Inside; legend: boolean }) {
       </div>
       {legend && (
         <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[12px] text-muted">
+          <li className="flex items-center gap-2">
+            <span className="size-2 bg-line" />
+            Free {size(inside.free)}
+          </li>
           {shown.map((s) => (
             <li key={s.name} className="flex items-center gap-2">
               <span className={clsx("size-2", s.colour)} />
@@ -269,21 +265,16 @@ function Contents({ drive, inside, held, busy, onInstall, onCopy }: ContentsProp
           <FolderOpen />
           Show the file
         </Button>
-        <Button disabled={!free} onClick={onInstall} title="A game, demo or add-on from a console's drive, or an .xcp">
+        <Button disabled={!free} onClick={onInstall} title={held ? "Turn the console off first" : undefined}>
           <PackagePlus />
           Install a package
         </Button>
       </div>
-      {held && (
-        <p className="px-4 pb-3 text-[13px] text-pretty text-muted">
-          This is how it was before the console took it. Turn the console off to change it or to copy from it.
-        </p>
-      )}
       <div className="max-h-[420px] overflow-y-auto border-t border-line py-1 text-[13px]">
         {view === "files" ? (
           <Files nodes={inside.files} above={[]} things={inside.contents} free={free} onCopy={onCopy} />
         ) : inside.contents.length === 0 ? (
-          <p className="px-4 py-6 text-center text-muted">Nothing yet. The console puts profiles and saves here.</p>
+          <p className="px-4 py-6 text-center text-muted">Nothing here yet</p>
         ) : (
           inside.contents.map((c) => (
             <Line key={c.path.join("/")} bytes={c.bytes} free={free} name={c.name} onCopy={() => onCopy(c.name, c.path)}>
@@ -357,31 +348,28 @@ function Line({ bytes, free, name, onCopy, children }: LineProps) {
 /** Sizes the console was sold with, in GB. */
 const sizes = ["20", "60", "120", "250", "320", "500"].map((gb) => ({ value: gb, name: gb }));
 
-type NewDriveProps = { open: boolean; taken: string[]; onClose: () => void; onMade: () => void };
+type NewDriveProps = { open: boolean; usual: string; onClose: () => void; onMade: () => void };
 
-function NewDrive({ open, taken, onClose, onMade }: NewDriveProps) {
+function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
   const [name, setName] = useState("");
   const [gb, setGb] = useState("120");
+  const [folder, setFolder] = useState(usual);
   const [trouble, setTrouble] = useState<string | null>(null);
 
-  const fresh = () => {
-    const free = (n: string) => !taken.some((t) => t.toLowerCase() === n.toLowerCase());
-    for (let i = 1; ; i++) {
-      const name = i === 1 ? "Hard drive" : `Hard drive ${i}`;
-      if (free(name)) return name;
-    }
-  };
   const [before, setBefore] = useState(open);
   if (open !== before) {
     setBefore(open);
     if (open) {
-      setName(fresh());
+      setFolder(usual);
       setTrouble(null);
     }
   }
+  useEffect(() => {
+    if (open) void native.newDriveName(usual).then(setName);
+  }, [open, usual]);
   const make = (e: FormEvent) => {
     e.preventDefault();
-    native.makeDrive(name, Number(gb)).then(
+    native.makeDrive(folder, name, Number(gb)).then(
       () => {
         onClose();
         onMade();
@@ -389,9 +377,13 @@ function NewDrive({ open, taken, onClose, onMade }: NewDriveProps) {
       (e) => setTrouble(String(e)),
     );
   };
+  const choose = async () => {
+    const picked = await native.pickDriveFolder();
+    if (picked) setFolder(picked);
+  };
   const actions = (
     <Button look="primary" type="submit" form="new-drive">
-      Make it
+      Create
     </Button>
   );
   return (
@@ -408,7 +400,16 @@ function NewDrive({ open, taken, onClose, onMade }: NewDriveProps) {
             <Field type="number" min={8} max={2000} required value={gb} onChange={(e) => setGb(e.target.value)} aria-label="Size in GB" className="w-20" />
           </div>
         </div>
-        <p className="text-pretty text-muted">The console keeps 5 GB for itself. The file starts small and grows with what is on the drive.</p>
+        <div className="space-y-1.5">
+          <span className="text-muted">Saved in</span>
+          <div className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 rounded-ui border border-line px-2.5 py-[5px] break-all select-text">{folder}</span>
+            <Button onClick={choose}>
+              <FolderOpen />
+              Change
+            </Button>
+          </div>
+        </div>
         {trouble && (
           <p role="alert" className="text-bad">
             {trouble}

@@ -9,6 +9,7 @@ mod input;
 mod job;
 mod machine;
 mod perf;
+mod remote;
 mod sound;
 mod step;
 mod theme;
@@ -53,7 +54,10 @@ It starts your console as the launcher has set it up. Options for this once:
   --cache DIR          keep translated code and shaders there instead of in the user's folder
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
-  --size WIDTHxHEIGHT  open the window like that";
+  --size WIDTHxHEIGHT  open the window like that
+  --remote             do what is written to its input, a word a line: pause, run,
+                       restart, off. Its output then tells how the console is:
+                       starting, running, paused, stopped";
 
 /// What the command line asks for.
 #[derive(Default)]
@@ -68,6 +72,7 @@ struct Options {
     pub disc: Option<PathBuf>,
     pub resume: Option<PathBuf>,
     pub paused: bool,
+    pub remote: bool,
     pub mute: bool,
     pub software: bool,
     pub one_thread: bool,
@@ -98,6 +103,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--disc" => o.disc = Some(value()?.into()),
             "--load" => o.resume = Some(value()?.into()),
             "--paused" => o.paused = true,
+            "--remote" => o.remote = true,
             "--one-thread" => o.one_thread = true,
             // What used to be asked for with these is the rule now.
             "--lax" | "--boot" => {}

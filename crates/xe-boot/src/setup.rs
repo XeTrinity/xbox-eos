@@ -8,6 +8,9 @@ use xe_crypto::parse_hex;
 use xe_machine::fuses;
 use xe_nand::{Keys, Nand, NandImage, boot};
 
+use crate::BootConfig;
+use crate::about::About;
+
 type Key = [u8; 16];
 
 const SMALLEST_NAND: u64 = 1 << 20;
@@ -43,6 +46,8 @@ enum Label {
 #[derive(Default)]
 pub struct Collection {
     backups: Vec<Backup>,
+    /// How many of the backups were the console's already, and not brought to replace it.
+    settled: usize,
     keys: Vec<(Label, Key)>,
     fuses: Vec<[u64; 12]>,
     security_values: Vec<u64>,
@@ -165,7 +170,7 @@ impl Collection {
             }
             *left -= 1;
             // A link may lead back to where it is.
-            if !p.is_symlink() {
+            if !p.is_symlink() && !set_aside(&p) {
                 self.walk(&p, left, false);
             }
         }
@@ -325,9 +330,22 @@ impl Collection {
         if self.backups.iter().any(|b| opens_loader(&b.nand, &key)) { Some("1BL key") } else { Some("key") }
     }
 
+    pub fn of_home(home: &Path) -> Collection {
+        let mut c = Collection::default();
+        let has = BootConfig::in_folder(home);
+        if has.complete() {
+            [&has.nand, &has.keys, &has.fuses].into_iter().for_each(|p| c.add(p));
+            c.settle();
+        } else if home.is_dir() {
+            c.add(home);
+        }
+        c
+    }
+
     /// What is here so far is the console in use, and not news.
     pub fn settle(&mut self) {
         self.found.clear();
+        self.settled = self.backups.len();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -346,7 +364,7 @@ impl Collection {
         let opens = |b: &Backup| cpu_keys.iter().any(|k| opens_keyvault(&b.nand.image, &b.nand.header, k));
         let backup = (0..self.backups.len()).min_by_key(|&i| {
             let b = &self.backups[i];
-            (!opens(b), b.odd_size, made(b), b.damaged, Reverse(i))
+            (!opens(b), b.odd_size, i < self.settled, made(b), b.damaged, Reverse(i))
         });
         let b = backup.map(|i| &self.backups[i]);
         let cpu = b.and_then(|b| cpu_keys.iter().find(|k| opens_keyvault(&b.nand.image, &b.nand.header, k)));
@@ -386,11 +404,11 @@ impl Collection {
             }
             _ => State::Missing,
         };
-        let claimed = self.keys.iter().any(|k| k.0 == Label::OneBl);
+        let claimed = self.keys.iter().any(|k| matches!(k.0, Label::OneBl | Label::Typed));
         let onebl_state = match (b, onebl) {
             (Some(_), Some(_)) => State::Good("It opens the first bootloader.".into()),
             (None, _) if claimed => State::Good("Not checked yet: that takes the NAND backup.".into()),
-            (Some(_), None) if claimed || self.keys.iter().any(|k| k.0 == Label::Typed) => {
+            (Some(_), None) if claimed => {
                 State::Bad("The key given does not open the first bootloader. Check it for a wrong digit.".into())
             }
             _ => State::Missing,
@@ -409,36 +427,61 @@ impl Collection {
         }
     }
 
+    pub fn about(&self, v: &Verdict) -> Option<About> {
+        let nand = Nand::open(self.backups[v.backup?].raw.clone(), &v.keys).ok()?;
+        Some(About::of(&nand, v.rows.as_ref()))
+    }
+
     /// Keep a copy of what the console needs in `dir`, under the names
-    /// [`crate::BootConfig::in_folder`] looks for.
-    pub fn store(&self, v: &Verdict, dir: &Path) -> Result<(), String> {
+    /// [`crate::BootConfig::in_folder`] looks for. Returns whether that was any news.
+    pub fn store(&self, v: &Verdict, dir: &Path) -> Result<bool, String> {
         let (Some(b), Some(rows), true) = (v.backup.map(|i| &self.backups[i]), v.rows, v.ready()) else {
             return Err("something is still missing".into());
         };
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let listing: String = rows.iter().enumerate().map(|(i, r)| format!("fuseset {i:02}: {r:016X}\n")).collect();
-        keep(dir, "nand", "bin", &b.raw)?;
-        keep(dir, "fuses", "txt", listing.as_bytes())?;
-        keep(dir, "keys", "toml", v.keys.write().as_bytes())
+        let nand = keep(dir, "nand", "bin", &b.raw)?;
+        let fuses = keep(dir, "fuses", "txt", listing.as_bytes())?;
+        Ok(keep(dir, "keys", "toml", v.keys.write().as_bytes())? || nand || fuses)
     }
 }
 
+pub fn unlink(home: &Path) -> Result<(), String> {
+    let has = BootConfig::in_folder(home);
+    let away = |p: &PathBuf| put_aside(p).map_err(|e| format!("{}: {e}", p.display()));
+    [has.nand, has.fuses, has.keys].iter().filter(|p| p.exists()).try_for_each(away)
+}
+
+fn put_aside(path: &Path) -> std::io::Result<()> {
+    let ending = path.extension().unwrap_or_default().to_string_lossy();
+    let stem = ["nand", "keys", "fuses"].into_iter().find(|s| path.file_stem().is_some_and(|n| n == *s)).unwrap_or("nand");
+    let data = std::fs::read(path)?;
+    let free = |p: &PathBuf| !p.exists() || std::fs::read(p).is_ok_and(|old| old == data);
+    let old = (1..).map(|n| path.with_file_name(format!("{stem}-old-{n}.{ending}"))).find(free).unwrap();
+    std::fs::rename(path, old)
+}
+
+pub(crate) fn set_aside(path: &Path) -> bool {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let number = ["nand", "keys", "fuses"].iter().find_map(|stem| name.strip_prefix(stem)?.strip_prefix("-old-"));
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Write a file whole or not at all. One of that name with something else in
-/// it stays, under another name.
-fn keep(dir: &Path, stem: &str, ending: &str, data: &[u8]) -> Result<(), String> {
+/// it stays, under another name. Returns whether it was not there yet.
+fn keep(dir: &Path, stem: &str, ending: &str, data: &[u8]) -> Result<bool, String> {
     let (to, part) = (dir.join(format!("{stem}.{ending}")), dir.join(format!("{stem}.{ending}.part")));
     let write = || {
         if to.exists() {
             if std::fs::read(&to)? == data {
-                return Ok(());
+                return Ok(false);
             }
-            let old = (1..).map(|n| dir.join(format!("{stem}-old-{n}.{ending}"))).find(|p| !p.exists()).unwrap();
             std::fs::write(&part, data)?;
-            std::fs::rename(&to, old)?;
+            put_aside(&to)?;
         } else {
             std::fs::write(&part, data)?;
         }
-        std::fs::rename(&part, &to)
+        std::fs::rename(&part, &to).map(|()| true)
     };
     write().map_err(|e: std::io::Error| format!("{}: {e}", to.display()))
 }
@@ -503,6 +546,9 @@ mod tests {
         assert!(c.typed("0011").is_err());
         assert!(c.typed(&"1".repeat(31)).unwrap_err().contains("31 digits"), "a digit was missed");
         assert!(c.typed("not a key").is_err());
+        let mut fresh = Collection::default();
+        fresh.typed(hex).unwrap();
+        assert!(fresh.verdict().onebl.good(), "a key typed before there is a NAND is not lost");
         assert_eq!(c.typed("00 11 22 33 44 55 66 77").unwrap(), "security value");
     }
 
@@ -541,6 +587,19 @@ mod tests {
     }
 
     #[test]
+    fn an_image_a_tool_made_takes_the_place_of_the_console_in_use() {
+        let cpu = [0x11; 16];
+        let mut c = Collection::default();
+        c.keys.push((Label::Cpu, cpu));
+        c.backup(Path::new("nand.bin"), backup(&cpu, 1)).unwrap();
+        c.settle();
+        c.backup(Path::new("updflash.bin"), backup(&cpu, 2)).unwrap();
+        assert_eq!(c.verdict().backup, Some(1));
+        c.backup(Path::new("nanddump1.bin"), backup(&cpu, 3)).unwrap();
+        assert_eq!(c.verdict().backup, Some(2), "of those brought, the console's own");
+    }
+
+    #[test]
     fn the_backup_the_keys_open_is_the_one_in_use() {
         let dir = std::env::temp_dir().join(format!("xe-boot-several-{}", std::process::id()));
         for (name, cpu) in [("a", [0x11; 16]), ("b", [0x22; 16]), ("c", [0x33; 16])] {
@@ -554,11 +613,35 @@ mod tests {
     }
 
     #[test]
+    fn an_unlinked_console_is_gone_but_its_files_are_not() {
+        let home = std::env::temp_dir().join(format!("xe-boot-unlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let fill = || {
+            std::fs::write(home.join("nand.bin"), backup(&[0x11; 16], 1)).unwrap();
+            std::fs::write(home.join("fuses.txt"), "fuseset").unwrap();
+            std::fs::write(home.join("keys.toml"), format!("onebl_key = \"{}\"\n", "22".repeat(16))).unwrap();
+        };
+        for _ in 0..2 {
+            fill();
+            assert!(BootConfig::in_folder(&home).complete());
+            unlink(&home).unwrap();
+            assert!(matches!(Collection::of_home(&home).verdict().nand, State::Missing));
+            let mut left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            left.sort();
+            assert_eq!(left, ["fuses-old-1.txt", "keys-old-1.toml", "nand-old-1.bin"]);
+        }
+        assert_eq!(std::fs::read(home.join("nand-old-1.bin")).unwrap(), backup(&[0x11; 16], 1));
+        unlink(&home).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_file_that_was_there_before_is_kept_under_another_name() {
         let dir = std::env::temp_dir().join(format!("xe-boot-keep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for text in ["one", "one", "two", "three"] {
-            keep(&dir, "keys", "toml", text.as_bytes()).unwrap();
+        for (text, news) in [("one", true), ("one", false), ("two", true), ("three", true)] {
+            assert_eq!(keep(&dir, "keys", "toml", text.as_bytes()), Ok(news));
         }
         let mut all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
         all.sort();

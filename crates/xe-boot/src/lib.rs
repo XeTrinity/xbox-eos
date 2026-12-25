@@ -3,6 +3,7 @@
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
+pub mod about;
 pub mod cache;
 pub mod controls;
 pub mod drives;
@@ -68,9 +69,8 @@ impl Default for BootConfig {
 }
 
 impl BootConfig {
-    /// Whether the console's files are there.
     pub fn complete(&self) -> bool {
-        self.nand.exists() && self.keys.exists() && self.fuses.exists()
+        self.nand.exists() && self.fuses.exists() && load_keys(&self.keys).is_ok_and(|k| k.onebl.is_some())
     }
 
     /// The console whose files are in `dir`.
@@ -113,7 +113,7 @@ pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
                 continue;
             }
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-            if !name.ends_with(".bin") {
+            if !name.ends_with(".bin") || setup::set_aside(&p) {
                 continue;
             }
             if name.starts_with("nanddump") {

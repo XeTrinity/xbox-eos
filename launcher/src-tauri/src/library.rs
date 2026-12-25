@@ -30,6 +30,7 @@ pub struct Game {
     kind: &'static str,
     /// Why it cannot be started.
     trouble: Option<String>,
+    download: bool,
     /// Its number in [`Pictures`].
     picture: Option<String>,
     /// Whether the user has chosen the picture. A game's own is a small icon.
@@ -61,7 +62,7 @@ pub fn library(home: State<'_, Home>, pictures: State<'_, Pictures>) -> Vec<Game
             Kind::Data => ("data", None),
             Kind::Unplayable(why) => ("unplayable", Some(why)),
         };
-        Game { path: e.path, title: e.title, bytes: e.bytes, disc: e.disc, kind, trouble, picture, covered }
+        Game { path: e.path, title: e.title, bytes: e.bytes, disc: e.disc, kind, trouble, download: e.download, picture, covered }
     });
     let games = games.collect();
     *lock(&pictures.0) = shown;
@@ -73,7 +74,7 @@ pub fn library(home: State<'_, Home>, pictures: State<'_, Pictures>) -> Vec<Game
 pub fn set_cover(home: State<'_, Home>, path: PathBuf, png: Option<String>) -> Result<(), String> {
     let png = png.map(|p| STANDARD.decode(p)).transpose().map_err(|e| e.to_string())?;
     let mut shelf = Shelf::empty(&home.0);
-    shelf.add(&path);
+    shelf.add(&home.0, &Settings::load(&home.0).0.folders, &path);
     let game = shelf.entry(&path).ok_or("The game is not there any more.")?;
     shelf::set_cover(&home.0, game, png.as_deref())
 }

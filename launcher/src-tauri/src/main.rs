@@ -39,18 +39,22 @@ fn main() {
         .manage(drives::Drives::default())
         .manage(library::Pictures::default())
         .manage(setup::Files::default())
+        .manage(setup::Known::default())
         .register_uri_scheme_protocol("picture", |ctx, request| library::serve(ctx.app_handle(), &request))
         .invoke_handler(tauri::generate_handler![
+            console::order,
             console::play,
             console::running,
             drives::add_drives,
             drives::attach_drive,
             drives::copy_out,
             drives::drives,
-            drives::forget_drive,
             drives::format_drive,
             drives::install,
             drives::make_drive,
+            drives::new_drive_name,
+            drives::pick_drive_folder,
+            drives::unlink_drive,
             library::library,
             library::reveal,
             library::set_cover,
@@ -60,16 +64,17 @@ fn main() {
             settings::change_settings,
             settings::clear_cache,
             settings::controls,
-            settings::licenses,
             settings::open_home,
+            settings::open_licenses,
             settings::preferences,
             settings::remove_folder,
             settings::reset_controls,
             setup::add_files,
+            setup::about_console,
             setup::console_files,
             setup::pick_files,
             setup::type_key,
-            setup::use_files,
+            setup::unlink_console,
         ])
         // Here rather than from the configuration, to keep what the browser stores with
         // everything else of the user's.

@@ -25,11 +25,11 @@ card with a current driver for Vulkan or Direct3D 12.
 Download `xbox-eos.exe` from [Releases](https://github.com/XeTrinity/xbox-eos/releases)
 and open it. Windows may warn about it, because the program is not signed. You can also [build it yourself](docs/DEVELOPMENT.md#build).
 
-1. **Set up your console.** Drop the folder with your console's backups on the
-   console files page. It says what is right, what is wrong and what is missing.
+1. **Set up your console.** Drop or select your console's NAND files on the
+   console setup page. It says if something is missing, and is done once all is there.
    You need a NAND backup, the fuses and the 1BL key, and for games the security
    value: [where to get them](docs/KEYS.md).
-2. **Press Dashboard** to start the console. Plug in a gamepad, or use the keyboard:
+2. **Press Turn on**, at the bottom left, to start the console. Plug in a gamepad, or use the keyboard:
    arrow keys to move, Enter for A, Backspace for B.
 3. **Add games.** Choose the folder with dumps of your discs and press Play on one.
    When the dashboard is there, press A.

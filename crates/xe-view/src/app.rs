@@ -18,6 +18,7 @@ use crate::bar;
 use crate::console::{Console, Launch};
 use crate::input::{Controls, Input};
 use crate::job::{self, Picked};
+use crate::remote::{Order, Remote};
 use crate::sound::Sound;
 use crate::step::Step;
 use crate::theme::{self, BAD, GROUND, INK, LINE, MUTED, muted, small};
@@ -90,6 +91,7 @@ pub struct App {
     snapped: bool,
     closing: bool,
     naming: Option<(u32, Receiver<(String, Vec<u8>)>)>,
+    remote: Option<Remote>,
     asked_name: Instant,
     /// What the window is called.
     called: Option<String>,
@@ -134,6 +136,7 @@ impl App {
             snapped: false,
             closing: false,
             naming: None,
+            remote: options.remote.then(|| Remote::new(ctx)),
             asked_name: Instant::now(),
             called: None,
             home,
@@ -158,7 +161,7 @@ impl App {
                 *to = f.clone();
             }
         }
-        b.strict = self.settings.strict || o.strict;
+        b.strict = o.strict;
         b.eject = self.by_eject;
         b.trace_len = 0;
         b.disc = self.tray.clone();
@@ -168,18 +171,34 @@ impl App {
         b
     }
 
+    fn obey(&mut self, ctx: &egui::Context) {
+        let Some(mut remote) = self.remote.take() else { return };
+        while let Some(order) = remote.next() {
+            match order {
+                Order::Pause => self.console.send(Cmd::Pause),
+                Order::Run => self.console.send(Cmd::Run),
+                Order::Restart => {
+                    (self.question, self.by_eject) = (None, false);
+                    self.start(ctx, None);
+                }
+                Order::Off => self.leave(ctx),
+            }
+        }
+        remote.tell(&self.console);
+        self.remote = Some(remote);
+    }
+
     fn drive(&self) -> Option<PathBuf> {
         self.options.hdd.clone().or_else(|| self.settings.attached(&self.home))
     }
 
     fn start(&mut self, ctx: &egui::Context, resume: Option<PathBuf>) {
         if let Some(disc) = &self.tray {
-            self.shelf.add(disc);
+            self.shelf.add(&self.home, &self.settings.folders, disc);
         }
         let game = self.tray.as_ref().and_then(|d| self.shelf.entry(d));
         self.art = game.and_then(|e| shelf::picture(&self.home, e)).and_then(|png| texture(ctx, &png));
-        let card = self.card.clone().filter(|_| !self.settings.software && !self.options.software);
-        let parallel = self.settings.parallel && !self.options.one_thread;
+        let card = self.card.clone().filter(|_| !self.options.software);
         self.told.clear();
         self.menu = false;
         self.moved = Instant::now();
@@ -187,7 +206,7 @@ impl App {
             boot: self.boot(),
             resume,
             paused: self.options.paused,
-            parallel,
+            parallel: !self.options.one_thread,
             card,
             script: self.options.script.clone(),
         });
@@ -239,7 +258,7 @@ impl App {
                 self.picking_disc = Some(job::pick_file(ctx, frame, "Disc image", ("Disc images", &["iso"])));
             }
             Act::Insert(p) => {
-                self.shelf.add(&p);
+                self.shelf.add(&self.home, &self.settings.folders, &p);
                 self.console.send(Cmd::Disc(Some(p.clone())));
                 self.menu = false;
                 self.tray = Some(p);
@@ -461,7 +480,8 @@ impl App {
         let Some(why) = self.console.trouble().map(str::to_string) else { return };
         let boot = self.boot();
         let missing = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| !p.exists());
-        let gone = [(!boot.complete(), Gone::Files), (missing(&boot.hdd), Gone::Drive), (missing(&boot.disc), Gone::Disc)];
+        let no_files = [&boot.nand, &boot.keys, &boot.fuses].iter().any(|p| !p.exists());
+        let gone = [(no_files, Gone::Files), (missing(&boot.hdd), Gone::Drive), (missing(&boot.disc), Gone::Disc)];
         let gone = gone.into_iter().find(|g| g.0).map(|g| g.1);
         let (title, text) = explain(&why, self.console.never_started(), gone);
         let ctx = ui.ctx().clone();
@@ -637,10 +657,10 @@ fn explain(why: &str, never_started: bool, gone: Option<Gone>) -> (&'static str,
         } else if let Some(gone) = gone {
             match gone {
                 Gone::Drive => {
-                    "Its hard drive is not where it was. Attach another one on the launcher's page \"Hard drives\", or take it out."
+                    "Its hard drive is not where it was. Connect another one on the launcher's page \"Hard drives\", or disconnect it."
                 }
                 Gone::Disc => "The disc image is not where it was.",
-                Gone::Files => "One of its files is not where it was. The launcher's page \"Console files\" says which.",
+                Gone::Files => "One of its files is not where it was. The launcher's page \"Console setup\" says which.",
             }
         } else {
             "One of its files cannot be used."
@@ -664,6 +684,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.screenshot(ctx);
         self.console.update(ctx, frame, &self.sound.queue);
+        self.obey(ctx);
         self.sound.update();
         if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
             b.update(ctx, self.t0, &mut m);

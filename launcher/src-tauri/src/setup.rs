@@ -3,17 +3,26 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
+use xe_boot::about::About;
 use xe_boot::setup::{self, Collection};
 use xe_boot::{BootConfig, drives};
 
+use crate::console::Console;
 use crate::{Home, lock};
 
 #[derive(Default)]
-pub struct Files(Mutex<Collection>);
+pub struct Files(Mutex<Brought>);
+
+#[derive(Default)]
+struct Brought {
+    all: Collection,
+    unsaved: bool,
+}
 
 #[derive(Serialize)]
 #[serde(tag = "state", content = "text", rename_all = "snake_case")]
@@ -37,95 +46,120 @@ impl From<setup::State> for Need {
 pub struct Setup {
     /// Whether all that a console cannot start without is there.
     ready: bool,
+    in_place: bool,
+    unsaved: bool,
+    about: Option<About>,
     nand: Need,
     fuses: Need,
     onebl: Need,
     security_value: Need,
     warnings: Vec<String>,
-    /// Files that were of use, and what each is.
-    found: Vec<(PathBuf, String)>,
-    /// Files that were not, and why.
     refused: Vec<(PathBuf, String)>,
 }
 
 impl Setup {
-    fn of(c: &Collection) -> Setup {
+    fn of(b: &Brought, home: &Path) -> Setup {
+        let c = &b.all;
         let v = c.verdict();
         Setup {
             ready: v.ready(),
+            in_place: !b.unsaved && BootConfig::in_folder(home).complete(),
+            unsaved: b.unsaved,
+            about: c.about(&v),
             nand: v.nand.into(),
             fuses: v.fuses.into(),
             onebl: v.onebl.into(),
             security_value: v.security_value.into(),
             warnings: v.warnings,
-            found: c.found.clone(),
             refused: c.refused.clone(),
         }
     }
 }
 
-fn add(files: &Files, paths: &[PathBuf]) -> Setup {
-    let mut c = lock(&files.0);
-    c.refused.clear();
-    paths.iter().for_each(|p| c.add(p));
-    Setup::of(&c)
+#[derive(Serialize)]
+pub struct Taken {
+    setup: Setup,
+    /// None if something is still missing, otherwise whether there was any news in them.
+    saved: Option<bool>,
+    trouble: Option<String>,
 }
 
-/// What the user's folder has already.
-fn gather(home: &Path) -> Collection {
-    let mut c = Collection::default();
-    let has = BootConfig::in_folder(home);
-    if has.complete() {
-        [&has.nand, &has.keys, &has.fuses].into_iter().for_each(|p| c.add(p));
-        c.settle();
-    } else if home.is_dir() {
-        // Whatever the user has put there by hand.
-        c.add(home);
+fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut Collection) -> Result<(), String>) -> Result<Taken, String> {
+    // Before anything is taken in: the console has these files open.
+    console.while_off(|| Ok(()))?;
+    let mut b = lock(&files.0);
+    b.all.refused.clear();
+    bring(&mut b.all)?;
+    b.unsaved = true;
+    let v = b.all.verdict();
+    if !v.ready() {
+        return Ok(Taken { setup: Setup::of(&b, home), saved: None, trouble: None });
     }
-    c
+    let news = console.while_off(|| b.all.store(&v, home))?;
+    let refused = std::mem::take(&mut b.all.refused);
+    *b = Brought { all: Collection::of_home(home), unsaved: false };
+    b.all.refused = refused;
+    Ok(Taken { setup: Setup::of(&b, home), saved: Some(news), trouble: drives::make_first(home).err() })
 }
 
-/// Start over with what is in the user's folder.
+type Stamps = [(PathBuf, Option<SystemTime>); 3];
+
+/// The console in the user's folder, looked at once for as long as its files stay the same.
+#[derive(Default)]
+pub struct Known(Mutex<Option<(Stamps, Option<About>)>>);
+
 #[tauri::command(async)]
-pub fn console_files(home: State<'_, Home>, files: State<'_, Files>) -> Setup {
-    let mut c = lock(&files.0);
-    *c = gather(&home.0);
-    Setup::of(&c)
+pub fn about_console(home: State<'_, Home>, known: State<'_, Known>) -> Option<About> {
+    let b = BootConfig::in_folder(&home.0);
+    let files = [b.nand, b.keys, b.fuses].map(|p| {
+        let changed = p.metadata().and_then(|m| m.modified()).ok();
+        (p, changed)
+    });
+    let mut known = lock(&known.0);
+    match &*known {
+        Some((then, about)) if *then == files => about.clone(),
+        _ => known.insert((files, About::in_folder(&home.0))).1.clone(),
+    }
 }
 
 #[tauri::command(async)]
-pub fn add_files(files: State<'_, Files>, paths: Vec<PathBuf>) -> Setup {
-    add(&files, &paths)
+pub fn unlink_console(home: State<'_, Home>, console: State<'_, Console>, files: State<'_, Files>) -> Result<Setup, String> {
+    console.while_off(|| setup::unlink(&home.0))?;
+    Ok(console_files(home, files, true))
 }
 
-/// Let the user choose a folder, or files. They may choose nothing.
+/// What there is so far: what the user has brought, or with `afresh` only what
+/// is in their folder.
 #[tauri::command(async)]
-pub fn pick_files(app: AppHandle, window: tauri::Window, files: State<'_, Files>, folder: bool) -> Option<Setup> {
-    let dialog = app.dialog().file().set_parent(&window);
-    let picked = if folder {
-        dialog.set_title("Folder with your console's files").blocking_pick_folder().map(|f| vec![f])
-    } else {
-        dialog.set_title("Your console's files").blocking_pick_files()
-    };
-    let paths: Vec<PathBuf> = picked?.into_iter().filter_map(|f| f.into_path().ok()).collect();
-    Some(add(&files, &paths))
+pub fn console_files(home: State<'_, Home>, files: State<'_, Files>, afresh: bool) -> Setup {
+    let mut b = lock(&files.0);
+    if afresh || !b.unsaved {
+        *b = Brought { all: Collection::of_home(&home.0), unsaved: false };
+    }
+    Setup::of(&b, &home.0)
 }
 
-/// Take in a key the user typed. Tells what it is.
 #[tauri::command(async)]
-pub fn type_key(files: State<'_, Files>, text: String) -> Result<(String, Setup), String> {
-    let mut c = lock(&files.0);
-    let what = c.typed(&text)?;
-    Ok((what, Setup::of(&c)))
+pub fn add_files(
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    files: State<'_, Files>,
+    paths: Vec<PathBuf>,
+) -> Result<Taken, String> {
+    take(&home.0, &console, &files, |c| {
+        paths.iter().for_each(|p| c.add(p));
+        Ok(())
+    })
 }
 
-/// Keep copies in the user's folder, for the console to start from. Tells what
-/// went wrong after that.
 #[tauri::command(async)]
-pub fn use_files(home: State<'_, Home>, files: State<'_, Files>) -> Result<Option<String>, String> {
-    let mut c = lock(&files.0);
-    c.store(&c.verdict(), &home.0)?;
-    // The keys and the backup need not stay in memory.
-    *c = Collection::default();
-    Ok(drives::make_first(&home.0).err())
+pub fn pick_files(app: AppHandle, window: tauri::Window) -> Vec<PathBuf> {
+    let dialog = app.dialog().file().set_parent(&window).set_title("Your Xbox NAND files");
+    let picked = dialog.add_filter("Xbox NAND files", &["bin", "txt", "toml", "ini"]).blocking_pick_files();
+    picked.unwrap_or_default().into_iter().filter_map(|f| f.into_path().ok()).collect()
+}
+
+#[tauri::command(async)]
+pub fn type_key(home: State<'_, Home>, console: State<'_, Console>, files: State<'_, Files>, text: String) -> Result<Taken, String> {
+    take(&home.0, &console, &files, |c| c.typed(&text).map(drop))
 }
