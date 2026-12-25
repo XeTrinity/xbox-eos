@@ -207,8 +207,8 @@ impl Pages {
     pub fn settled(&mut self, ranges: &[Range<usize>]) {
         for r in ranges {
             self.state[r.start >> SHIFT..r.end >> SHIFT].iter().for_each(|s| s.store(CURRENT, Release));
+            self.pending -= (r.len() >> SHIFT) as u32;
         }
-        self.pending = 0;
     }
 
     /// Forget everything about the copy.
@@ -291,5 +291,15 @@ mod tests {
         p.settled(&all);
         assert!(!p.pending(2 * PAGE, PAGE) && p.watched(2 * PAGE, 1));
         assert!(p.all_pending().is_empty());
+    }
+
+    #[test]
+    fn settling_one_range_leaves_the_others_pending() {
+        let mut p = Pages::new(16 * PAGE);
+        p.resolved(2 * PAGE, 2 * PAGE);
+        p.resolved(8 * PAGE, PAGE);
+        p.settled(&[2 * PAGE..4 * PAGE]);
+        assert!(!p.pending(2 * PAGE, 2 * PAGE) && p.pending(8 * PAGE, 1));
+        assert_eq!((p.pending, p.all_pending()), (1, vec![8 * PAGE..9 * PAGE]));
     }
 }

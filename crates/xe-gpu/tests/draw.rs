@@ -355,6 +355,29 @@ fn counts_arrive_on_their_own() {
 }
 
 #[test]
+fn reading_one_picture_leaves_the_others_on_the_card() {
+    const OTHER: u32 = DEST + 0x1_0000;
+    both(|new| {
+        let mut s = new(64, 32);
+        s.regs[0x2104] = 15;
+        s.draw(6, &quad(64.0, 32.0));
+        s.store(64, 32, 1 << 20 | 6 << 4, 6);
+        s.regs[0x2208] = 6;
+        s.regs[0x2319] = OTHER;
+        s.draw(8, &[[-0.5, -0.5, 0.0, 0.0], [63.5, -0.5, 0.0, 0.0], [63.5, 31.5, 0.0, 0.0]]);
+        let size = 64 * 32 * 4;
+        s.r.before_read(DEST as usize, size, &mut s.ram);
+        if let Some(p) = s.r.pages() {
+            assert!(!p.pending(DEST as usize, size) && p.pending(OTHER as usize, size));
+        }
+        s.r.before_read(OTHER as usize, size, &mut s.ram);
+        let at = |at: u32| s.ram[at as usize..][..size].to_vec();
+        assert!(at(DEST).iter().any(|&b| b != 0));
+        assert!(at(DEST) == at(OTHER), "software {}", s.software);
+    });
+}
+
+#[test]
 fn polygon_offset_moves_depth() {
     both(|new| {
         // A surface that recedes by 1/128 a pixel, then a second one a little

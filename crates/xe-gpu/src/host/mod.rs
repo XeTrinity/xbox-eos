@@ -364,7 +364,17 @@ impl Host {
 
     /// Get everything resolves wrote to `ram`.
     pub fn settle(&mut self, ram: &mut [u8]) {
-        let ranges = self.pages.all_pending();
+        self.fetch(self.pages.all_pending(), ram);
+    }
+
+    /// Get what resolves wrote to this range and right beside it.
+    pub fn settle_range(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        let mut ranges = self.pages.all_pending();
+        ranges.retain(|r| r.start < at + len && at < r.end);
+        self.fetch(ranges, ram);
+    }
+
+    fn fetch(&mut self, ranges: Vec<Range<usize>>, ram: &mut [u8]) {
         if ranges.is_empty() {
             return;
         }
