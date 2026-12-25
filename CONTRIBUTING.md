@@ -3,16 +3,7 @@
 The most useful thing you can do here needs no code: run a game or a console that nobody has
 tried, and [say what happened](#report-a-problem).
 
-Code is welcome when it fixes a bug. Reviewing a pull request takes more work than making one, so
-the rules below are strict. Following them does not guarantee a review or a merge.
-
-We will close:
-
-- Features, new settings and new platforms that nobody agreed to in an issue first
-- Launcher redesigns
-- Rewrites, cleanup and refactors that fix nothing
-- Special cases that get one game past a check
-- Anything with console files, keys, Microsoft code, or code from leaked source or SDKs
+Code is welcome when it fixes a bug.
 
 ## Report a problem
 
