@@ -1,6 +1,6 @@
-# xbox-eos
+# Xbox Emulated OS
 
-**Xbox Emulated OS**: an Xbox 360 emulator that runs your own console's system
+A Xbox 360 emulator that runs your own console's system
 software. Its bootloaders, hypervisor, kernel and dashboard run the way they do on
 the hardware, instead of being imitated. Written in Rust.
 
@@ -41,9 +41,6 @@ and open it. Windows may warn about it, because the program is not signed. You c
 3. **Add games.** Choose the folder with dumps of your discs and press Play on one.
    When the dashboard is there, press A.
 
-Everything stays on your computer. Treat the folder with your console's files, saved
-states included, like your keys.
-
 The [guide](docs/GUIDE.md) has the controls, and what to know about games, hard drives and homebrew.
 
 ## Contributing
@@ -52,8 +49,6 @@ Help is welcome, most of all trying games and consoles. Start with
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Credits
-
-What is known about this console was worked out by others. Thank you to:
 
 - [Free60](https://free60.org), with libxenon, XeLL and the Linux port: the NAND, the
   boot process and the devices.
@@ -64,9 +59,6 @@ What is known about this console was worked out by others. Thank you to:
   controllers prove themselves.
 - [TEIR1plus2](https://github.com/TEIR1plus2/Xbox-Reversing): the first bootloaders.
 - [FFmpeg](https://ffmpeg.org): the WMA Pro format and its tables, which XMA builds on.
-
-Where the code relies on one source in particular, it says so there. None of these
-projects is involved in xbox-eos or endorses it.
 
 ## License
 
