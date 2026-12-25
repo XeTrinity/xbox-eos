@@ -408,6 +408,23 @@ fn a_game_disc_answers_the_console_and_then_shows_the_game() {
     assert_eq!(receive(&mut s, CAPACITY, 8)[..4], [0, 0, 0, 3]);
     assert_eq!([0, 3].map(|b| receive(&mut s, read(b), 2048)[0]), [2, 5]);
 
+    // When some games start, the hypervisor asks for the angle between two
+    // places it has in a list, and once between two that are in none.
+    s.ram[0x900..0x908].copy_from_slice(&(0x0E_1FF0u64 << 40 | 0x0F_3BA0 << 16 | 123).to_be_bytes());
+    let mut angle = |from: u32, to: u32| {
+        let mut secret = [&[0x11, 0][..], &from.to_be_bytes(), &to.to_be_bytes(), &[0, 0], &360u16.to_be_bytes(), &[0; 2]].concat();
+        dvd_auth::encrypt(&session, iv, &mut secret);
+        send(&mut s, &[&[0x39, 0x20], &secret[..], &iv].concat());
+        let page = receive(&mut s, [0x5A, 0, 0x39, 0, 0, 0, 0, 0, 0x2A, 0, 0, 0], 0x2A).split_off(8);
+        assert_eq!(page[..2], [0x39, 0x20]);
+        let mut answer = page[2..18].to_vec();
+        dvd_auth::decrypt(&session, iv, &mut answer);
+        assert_eq!(answer[..10], [&[0x11, 0][..], &from.to_be_bytes(), &to.to_be_bytes()].concat());
+        u16::from_be_bytes([answer[12], answer[13]])
+    };
+    assert_eq!(angle(0x0E_1FF0, 0x0F_3BA0), 123);
+    assert!(angle(0x0E_1FF0, 0x0F_3BB0) < 360);
+
     s.press_eject();
     settle(&mut s);
     s.press_eject();

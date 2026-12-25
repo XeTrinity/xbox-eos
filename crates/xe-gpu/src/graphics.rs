@@ -164,7 +164,7 @@ impl Graphics {
         if let Some(h) = &mut self.host {
             h.collect(at, len, ram);
             if h.pages().pending(at, len) {
-                h.settle(ram);
+                h.settle_range(at, len, ram);
             }
         }
     }

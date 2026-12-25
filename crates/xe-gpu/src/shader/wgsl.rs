@@ -556,7 +556,16 @@ impl Writer<'_> {
                     lod += " + lod";
                 }
                 let kind = if self.volumes >> t.slot & 1 != 0 { "volume" } else { "flat" };
-                format!("sample_{kind}({k}t{n}, {k}s{sampler}, i, c, {offset}, {}, {lod} + {})", t.unnormalized, float(t.lod_bias))
+                let nearest = match t.mag {
+                    0 => "true",
+                    1 => "false",
+                    _ => "(i.flags & 32u) != 0u",
+                };
+                format!(
+                    "sample_{kind}({k}t{n}, {k}s{sampler}, i, c, {offset}, {}, {nearest}, {lod} + {})",
+                    t.unnormalized,
+                    float(t.lod_bias)
+                )
             }
             TexOp::Lod => format!("vec4f({slope})"),
             TexOp::Gradients if k == 'p' => "vec4f(dpdxCoarse(c.x), dpdyCoarse(c.x), dpdxCoarse(c.y), dpdyCoarse(c.y))".into(),

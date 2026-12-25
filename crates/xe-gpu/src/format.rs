@@ -136,7 +136,7 @@ pub fn block(format: u8) -> Block {
         11 | 12 => (2, 1, 4),
         18 | 51 | 58 | 59 | 60 | 61 => (4, 4, 8),
         19 | 20 | 49 | 52 | 53 => (4, 4, 16),
-        21 | 26 | 29 | 32 | 34 | 37 | 50 => (1, 1, 8),
+        21 | 26 | 29 | 32 | 34 | 37 => (1, 1, 8),
         35 | 38 => (1, 1, 16),
         _ => (1, 1, 4),
     };
@@ -456,6 +456,15 @@ mod tests {
                 let back = target::store(f, target::load(f, w));
                 let diff = (0..4).map(|n| (w >> (16 * n)) as u16 ^ (back >> (16 * n)) as u16);
                 assert!(diff.into_iter().all(|d| d == 0 || d == 0x8000), "format {f}: {w:#x} {back:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_pixel_is_as_big_as_the_texel_read_back() {
+        for f in 0..64 {
+            if let Some((_, size)) = encode(f, [0.0; 4]) {
+                assert_eq!((block(f).w, block(f).bytes), (1, size), "format {f}");
             }
         }
     }

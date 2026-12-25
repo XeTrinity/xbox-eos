@@ -24,6 +24,19 @@ blending and depth tests in the pixel shader, straight in the buffer. That
 would be exact, but needs ordered access between pixels, which wgpu does not
 offer, and gives up the card's own blending and depth hardware.
 
+Depth is the exception. The card has it in 32 bits and EDRAM in 24, and a game
+that draws a surface again to add light to it wants exactly the depth it left. So
+a second buffer keeps the card's own value for each word. It counts only while it
+still rounds to the 24 bits in EDRAM.
+
+## Polygon offset
+
+The part of the offset that goes with a polygon's slope is worked out in the
+vertex shader, from all three corners. Vulkan and Direct3D can do it, but wgpu
+makes it part of the pipeline, and Halo: Reach has another slope for almost every
+decal: it built more than 80,000 pipelines where about 500 do, and
+used up the computer's memory.
+
 ## Memory
 
 The card has a copy of the console's 512 MB, with a state for each 4 KB page.
@@ -36,6 +49,8 @@ processor or a device looks at it. So devices must reach memory through
 `xeos boot --compare DIR` plays the draws of a run through both renderers.
 Known causes of differences:
 
+- The lowest bits of depth differ. Where a game copies depth as a colour, the
+  report counts them as large differences. The same goes for half floats.
 - Samples lie elsewhere in a pixel with 2x and 4x antialiasing, so edges come
   out up to one sample different. This is nearly all of what can be seen.
 - The card's texture filter has 8 bits of fraction: gradients differ by 1.
@@ -47,6 +62,13 @@ Known causes of differences:
 A draw that blends with both the constant colour and the constant alpha, or
 whose front and back stencil masks or references differ, is drawn in software,
 which is slow.
+
+A coordinate exactly between two texels means the second. Graphics cards were seen
+to pick either, so fetches without a filter are moved by 1/512 of a texel.
+
+A position with a w of 0 lies as far out as coordinates go, except where it is 0
+itself. Halo: Reach fills a surface with a rectangle like that. This follows from
+what the game expects, not from a description of the hardware.
 
 ## Counting samples
 

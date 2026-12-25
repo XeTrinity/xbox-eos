@@ -1,7 +1,7 @@
 //! Random programs, run by the interpreter and by compiled code, must end
 //! in the same state.
 
-use xe_cpu::asm::mr;
+use xe_cpu::asm::{mfspr, mftb, mr};
 use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, TlbEntry, irq, msr, spr};
 use xe_jit::{Found, Jit, Key, Mode, PAGE};
 use xe_state::State;
@@ -15,6 +15,7 @@ const LEN: usize = 60;
 struct Ram {
     flat: FlatRam,
     heard: Vec<(u64, u8)>,
+    asked: u64,
 }
 
 const WATCHED: u64 = DATA + 0x1000;
@@ -42,6 +43,10 @@ impl Bus for Ram {
     }
     fn code_addr(&self, addr: u64) -> Option<u32> {
         self.flat.code_addr(Ram::place(addr))
+    }
+    fn passed(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
     }
 }
 
@@ -115,6 +120,9 @@ fn insn(g: &mut Rng, at: usize, dense: bool) -> u32 {
     if g.below(4) == 0 {
         let b = base(g);
         return vector(g, b);
+    }
+    if g.below(40) == 0 {
+        return if g.below(2) == 0 { mftb(reg(g)) } else { mfspr(reg(g), spr::TBL_RO) };
     }
     if dense && g.below(3) != 0 {
         // Few registers, so that they meet again.
@@ -333,8 +341,10 @@ fn setup(seed: u64) -> (Thread, Ram) {
         t.irq = g.pick(&[irq::EXTERNAL, irq::DECREMENTER, irq::HDECREMENTER, irq::HDECREMENTER]);
         t.sprs[spr::LPCR as usize] |= g.below(2);
     }
+    // Compiled code may take the interrupts of these a little later.
+    (t.sprs[spr::DEC as usize], t.sprs[spr::HDEC as usize]) = (0x7FFF_FFFF, 0x7FFF_FFFF);
     t.pc = CODE;
-    (t, Ram { flat: ram, heard: Vec::new() })
+    (t, Ram { flat: ram, heard: Vec::new(), asked: 0 })
 }
 
 fn run_compiled(jit: &mut Jit, t: &mut Thread, ram: &mut Ram, max: u64, budget: &mut Rng) -> Result<(), Halt> {

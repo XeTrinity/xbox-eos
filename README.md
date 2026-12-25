@@ -13,8 +13,11 @@ code and no games**, and does not say where to download any.
   backups of a Corona with 16 MB, a Corona with 4 GB and a Trinity.
 - Call of Duty 4, from a dump of its disc, into the first mission at about full
   speed on a fast computer.
+- Halo: Reach, Skate 3 and Grand Theft Auto: Episodes from Liberty City, from dumps of
+  their discs, into the game. On a fast computer they run at the right speed; Grand
+  Theft Auto drops to about 20 pictures per second at times.
 
-Expect most other games to have problems. There is no network and no Kinect. The
+Expect other games to have problems. There is no network and no Kinect. The
 [roadmap](docs/ROADMAP.md) has the details.
 
 ## Get started

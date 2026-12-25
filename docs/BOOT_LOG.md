@@ -271,6 +271,15 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   0x108. **Stand-in:** the emulated drive takes the answers from the table
   itself, see `game_disc.rs`. An answer that is an angle has its lowest byte
   first.
+- **More angles (page 0x39).** When Halo: Reach starts, the hypervisor asks for
+  the angle between two blocks of the disc, several times. The page has 16 bytes
+  encrypted with the session key: the first block in bytes 2 to 5, the second in 6
+  to 9, and 360 in 12 and 13, where the angle belongs, highest byte first. If the
+  drive refuses the page, the game says "This disc is unreadable". The right angles
+  are in the hypervisor's memory in plain form, 8 bytes for each: three for each
+  block, two for the angle. One question is about blocks that are in no list, and
+  the hypervisor accepts any angle under 360 for it. **Stand-in:** the emulated drive takes
+  the angles from that list, see `game_disc.rs`.
 - **Images without a security sector.** **Stand-in:** the drive shows them with a
   sector of its own, which has a note in place of Microsoft's signature. When
   `hle.rs` finds that note at the hypervisor's check (0x2_0680) it encrypts the
