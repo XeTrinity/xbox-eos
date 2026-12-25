@@ -242,7 +242,6 @@ pub fn angle(session: &[[u8; 16]; 2], sent: &[u8], ram: &[u8]) -> Option<Vec<u8>
     let blocks = [&secret[3..6], &secret[7..10]].concat();
     let entries = ram[..ram.len().min(HYPERVISOR)].as_chunks::<8>().0.iter().filter(|e| e[..6] == blocks);
     let mut angles = entries.map(|e| u16::from_be_bytes([e[6], e[7]])).filter(|&a| a < CIRCLE);
-    // One question is about blocks in no list, and any angle will do.
     secret[12..14].copy_from_slice(&angles.next().unwrap_or(0).to_be_bytes());
     Some(page(secret, session))
 }

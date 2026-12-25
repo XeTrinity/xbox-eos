@@ -1007,7 +1007,6 @@ unsafe extern "C" fn store_reserved(ctx: *mut Ctx, ea: u64, size: u64, v: u64) -
     0
 }
 
-/// Bring the thread's clock up to date.
 unsafe extern "C" fn clock(ctx: *mut Ctx, _: u64, _: u64, _: u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };

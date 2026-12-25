@@ -23,7 +23,6 @@ fn wanted(x: u32, y: u32) -> bool {
     return (t.mask[tile / 128u][tile / 32u % 4u] >> (tile % 32u) & 1u) != 0u;
 }
 
-// The guest's 24 bits of a depth the host has.
 fn depth_bits(z: f32) -> u32 {
     // The host keeps float depth at half its value, to reach 2.
     if t.float != 0u { return small(2.0 * z, 20u, 4u, 15) & 0xFFFFFFu; }

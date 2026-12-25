@@ -37,7 +37,6 @@ fn near(p: vec4f) -> f32 {
     return select(p.z, p.z + p.w, mode(GL));
 }
 
-// The corner of a polygon at guest position p, all but what is passed on.
 fn polygon(p: vec4f) -> Out {
     var o: Out;
     if mode(CLIP) {

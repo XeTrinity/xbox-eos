@@ -672,7 +672,6 @@ impl Back {
             pass.set_index_buffer(f.indices.slice(..), IndexFormat::Uint32);
             pass.draw_indexed(first..first + n, 0, 0..1);
         } else {
-            // Lists of triangles; the other shapes make two of each.
             pass.draw(0..if d.shape == Shape::Sloped { n } else { 2 * n }, 0..1);
         }
     }

@@ -172,15 +172,11 @@ impl Parallel {
     }
 }
 
-/// What only a round in real time needs.
 struct Free {
     /// When it began, for the console.
     from: Instant,
-    /// Ticks until it ends.
     length: u64,
-    /// Everyone has to stop.
     stop: AtomicBool,
-    /// The threads' interrupt lines.
     lines: [AtomicBool; THREADS],
     running: [bool; THREADS],
     /// Threads that do not just wait for something.
@@ -194,7 +190,6 @@ impl Free {
         self.stop.store(true, Release);
     }
 
-    /// Ticks since the round began.
     fn now(&self) -> u64 {
         (Instant::now().saturating_duration_since(self.from).as_nanos() as u64 / 20).min(self.length)
     }
@@ -500,7 +495,6 @@ struct Slice<'a> {
     waits: &'a mut Waits,
     /// Steps so far.
     n: u64,
-    /// Ticks of this round its clock has been moved along.
     ticked: u64,
     retired: u64,
     /// Times recompiled code was entered.
@@ -653,7 +647,6 @@ impl Slice<'_> {
         }
     }
 
-    /// In real time: it does not just wait.
     fn wake(&mut self, free: &Free) {
         self.worked = true;
         if std::mem::take(&mut self.spinning) {
@@ -661,7 +654,6 @@ impl Slice<'_> {
         }
     }
 
-    /// Run until all threads have to stop.
     fn go_free(&mut self, port: &mut Port, free: &Free) {
         let round = port.round;
         let mut inside = false;

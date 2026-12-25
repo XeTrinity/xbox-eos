@@ -597,7 +597,6 @@ impl Gpu {
         self.renderer.can_go_beside() && !self.testing() && self.capture.is_none()
     }
 
-    /// Whether the CPUs have announced commands since the last run.
     pub fn kicked(&self) -> bool {
         self.kicked
     }

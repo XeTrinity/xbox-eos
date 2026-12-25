@@ -17,7 +17,6 @@ impl Pace {
         Pace { at: Instant::now(), ticks }
     }
 
-    /// When it is, or was, time for `ticks`.
     pub fn due(&mut self, now: Instant, ticks: u64) -> Instant {
         let due = self.at + Duration::from_nanos(ticks.saturating_sub(self.ticks) * 20);
         if now.saturating_duration_since(due) > Pace::BEHIND {
