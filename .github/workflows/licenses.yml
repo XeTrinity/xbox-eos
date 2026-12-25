@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   licenses:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,5 +40,7 @@ jobs:
           tool: cargo-about@0.9.3
       - run: bun scripts/licenses.ts
       - run: |
-          git diff --stat --exit-code -- THIRD-PARTY-LICENSES.txt
-          if ($LASTEXITCODE) { throw "The libraries changed. Run bun scripts/licenses.ts and commit THIRD-PARTY-LICENSES.txt." }
+          git diff --stat --exit-code -- THIRD-PARTY-LICENSES.txt || {
+            echo "::error::The libraries changed. Run bun scripts/licenses.ts and commit THIRD-PARTY-LICENSES.txt."
+            exit 1
+          }
