@@ -131,23 +131,6 @@ fn hex_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-fn read_fuses(text: &str) -> Option<[u64; 12]> {
-    let mut rows = [None; 12];
-    for part in text.to_ascii_lowercase().split("fuseset").skip(1) {
-        let (n, value) = part.split_once(':')?;
-        let row = rows.get_mut(n.trim().parse::<usize>().ok()?)?;
-        let value = hex_words(value).map(|w| w.1).find(|w| w.len() == 16)?;
-        let value = u64::from_str_radix(value, 16).ok();
-        // A tool's guess at the fuses lists one row twice.
-        if row.is_some() && *row != value {
-            return None;
-        }
-        *row = value;
-    }
-    let rows: Vec<u64> = rows.into_iter().collect::<Option<_>>()?;
-    rows.try_into().ok()
-}
-
 impl Collection {
     /// Take in a file, or every file in a folder and the folders in it.
     pub fn add(&mut self, path: &Path) {
@@ -257,7 +240,7 @@ impl Collection {
     /// what was in it.
     fn text(&mut self, text: &str) -> Vec<String> {
         let mut what = Vec::new();
-        if let Some(rows) = read_fuses(text) {
+        if let Ok(rows) = fuses::parse(text) {
             self.fuses.push(rows);
             what.push("fuses".to_string());
         }
@@ -518,19 +501,6 @@ mod tests {
                 assert!(!valid_cpu_key(&typo), "digit {digit} changed by {change:#x}");
             }
         }
-    }
-
-    #[test]
-    fn fuses_are_read_from_the_listings_tools_make() {
-        let rows = |f: &dyn Fn(usize) -> String| (0..12).map(f).collect::<String>();
-        let xell = rows(&|i| format!("fuseset {i:02}: {:016x}\r\n", i)) + "\r\nYour CPU key : 00112233445566778899AABBCCDDEEFF\n";
-        assert_eq!(read_fuses(&xell).unwrap()[11], 11);
-        assert_eq!(read_fuses(&xell.replace("\r\n", " ")).unwrap()[11], 11, "pasted into one line");
-        let noted = rows(&|i| format!("  FUSESET {i:02}: {:016X} (retail)\n", i * 16));
-        assert_eq!(read_fuses(&noted).unwrap()[11], 176);
-        let guess = xell.clone() + "fuseset 02: 00000000000000F0 (allow cseq 2)\n";
-        assert_eq!(read_fuses(&guess), None);
-        assert_eq!(read_fuses("fuseset 00: 0000000000000000"), None);
     }
 
     #[test]

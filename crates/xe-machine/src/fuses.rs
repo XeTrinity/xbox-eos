@@ -1,24 +1,24 @@
 //! eFuse rows, read from a J-Runner / XeLL style `fuseset NN: HEX` listing.
 
+/// Letters may be capitals, line breaks may be lost and notes may follow a value.
+/// Errors do not repeat the values, which hold the CPU key.
 pub fn parse(text: &str) -> Result<[u64; 12], String> {
-    let mut rows = [0u64; 12];
-    let mut seen = [false; 12];
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("fuseset") else { continue };
-        let (idx, val) = rest.split_once(':').ok_or_else(|| format!("bad fuse line `{line}`"))?;
-        let idx: usize = idx.trim().parse().map_err(|e| format!("bad fuse index in `{line}`: {e}"))?;
-        if idx >= 12 {
-            return Err(format!("fuse index {idx} out of range"));
+    let mut rows = [None; 12];
+    for part in text.to_ascii_lowercase().split("fuseset").skip(1) {
+        let (n, value) = part.split_once(':').ok_or("a fuseset has no value")?;
+        let n: usize = n.trim().parse().map_err(|_| "a fuseset has no number")?;
+        let row = rows.get_mut(n).ok_or_else(|| format!("there is no fuseset {n}"))?;
+        let words = value.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.strip_prefix("0x").unwrap_or(w));
+        let digits = words.filter(|w| w.len() == 16).find_map(|w| u64::from_str_radix(w, 16).ok());
+        let value = digits.ok_or_else(|| format!("fuseset {n:02} does not have 16 digits"))?;
+        // A tool's guess at the fuses lists one row twice.
+        if row.is_some_and(|r| r != value) {
+            return Err(format!("fuseset {n:02} is there twice, with different values"));
         }
-        let hex: String = val.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        rows[idx] = u64::from_str_radix(&hex, 16).map_err(|e| format!("bad fuse value in `{line}`: {e}"))?;
-        seen[idx] = true;
+        *row = Some(value);
     }
-    if !seen.iter().all(|&s| s) {
-        return Err("expected fusesets 00 through 11".into());
-    }
-    Ok(rows)
+    let rows: Option<Vec<u64>> = rows.into_iter().collect();
+    rows.and_then(|r| r.try_into().ok()).ok_or_else(|| "expected fusesets 00 through 11".into())
 }
 
 /// The CPU key as the boot code derives it from fuse rows 3 and 5
@@ -50,6 +50,19 @@ mod tests {
         assert_eq!(rows[11], 0xBBBB_BBBB_BBBB_BBBB);
         assert_eq!(&cpu_key(&rows)[..2], &[0x33, 0x33]);
         assert!(parse("fuseset 00: 00").is_err());
+    }
+
+    #[test]
+    fn listings_from_other_tools_are_read_the_same() {
+        let rows = |f: &dyn Fn(usize) -> String| (0..12).map(f).collect::<String>();
+        let xell = rows(&|i| format!("fuseset {i:02}: {:016x}\r\n", i)) + "\r\nYour CPU key : 00112233445566778899AABBCCDDEEFF\n";
+        assert_eq!(parse(&xell).unwrap()[11], 11);
+        assert_eq!(parse(&xell.replace("\r\n", " ")).unwrap()[11], 11, "pasted into one line");
+        let noted = rows(&|i| format!("  FUSESET {i:02}: {:016X} (retail)\n", i * 16));
+        assert_eq!(parse(&noted).unwrap()[11], 176);
+        let guess = xell.clone() + "fuseset 02: 00000000000000F0 (allow cseq 2)\n";
+        assert!(parse(&guess).is_err(), "one row twice");
+        assert!(parse(&(xell + "fuseset 12: 0000000000000000")).is_err());
     }
 
     #[test]
