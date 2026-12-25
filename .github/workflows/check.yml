@@ -3,7 +3,13 @@ name: Check
 on:
   push:
     branches: [main, "ci/**"]
+    paths-ignore: &documents
+      - "**.md"
+      - "docs/**"
+      - ".agents/**"
+      - ".claude/**"
   pull_request:
+    paths-ignore: *documents
 
 permissions:
   contents: read
