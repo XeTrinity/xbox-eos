@@ -9,9 +9,10 @@ Before filing, check whether a PR for this branch already exists. Review the
 diff locally against the base branch (usually `origin/main`) to make sure its
 contents match the goal. Check that it holds no console files: `AGENTS.md` lists them.
 
-PR titles usually become commit messages, so follow the repository's title
-conventions. Look at recently merged PRs and Git history for examples. Prefer a
-concise, human-readable title that explains why the change matters:
+PR titles are conventional commits, `type(scope): result`, with the types and scopes
+in `CONTRIBUTING.md`. Do not take the style from older PRs or Git history, which
+predate this rule. Prefer a concise, human-readable title that explains why the change
+matters:
 
 BAD
 
@@ -21,9 +22,9 @@ GOOD
 
 > ✅ perf(server): cut websocket frame size by 70%+ with gzipping
 
-Open the description with a simple explanation of the problem based on the
-user's original prompt, then briefly explain the solution. Do not lead with an
-implementation inventory:
+Use the sections of `.github/pull_request_template.md`. Open the description with a
+simple explanation of the problem based on the user's original prompt, then briefly
+explain the solution. Do not lead with an implementation inventory:
 
 BAD
 

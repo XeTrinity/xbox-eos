@@ -96,8 +96,11 @@ cd launcher && bun install && bun run build         # after a change to the laun
 Use the skills `file-pr` and `leaving-pr-comments` in `.agents/skills`.
 
 - Commit, push, or open a pull request or issue only when the person you work for asks.
-- One problem per pull request. Say what was wrong, what you changed, which surfaces
-  applied, what you checked and what you did not.
+- Titles of commits and pull requests are conventional commits in plain words:
+  `perf(cpu): games no longer slow down when six threads are busy`. Older history is
+  not, so do not take your style from it. [CONTRIBUTING.md](CONTRIBUTING.md#title) has
+  the types and scopes.
+- One problem per pull request. Fill in `.github/pull_request_template.md`, briefly.
 - Say which AI tools were used and for what. The person who submits it has read it,
   understands it and can answer questions about it.
 - Do not answer reviewers or comment on your own. Post only what the person you work for
