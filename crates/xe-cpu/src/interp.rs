@@ -1187,6 +1187,7 @@ impl Thread {
             }
             371 => {
                 // mftb
+                self.tick(bus.passed());
                 self.gpr[rt] = self.mfspr(i.spr());
             }
             // ---- indexed loads

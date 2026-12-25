@@ -26,6 +26,7 @@ pub mod game_disc;
 pub mod gpu;
 pub mod hle;
 pub mod iic;
+pub mod pace;
 pub mod package;
 pub mod pad;
 mod parallel;
@@ -46,6 +47,8 @@ use std::path::PathBuf;
 use xe_cpu::{Bus, Event, Fast, Halt, Thread, ctrl, irq, msr, spr, tscr};
 use xe_gpu::host::{Claims, Held};
 use xe_jit::{Found, Jit, Key, Mode};
+
+use pace::Pace;
 
 pub use soc::{Soc, Watch, phys};
 pub use xe_state::State;
@@ -143,6 +146,11 @@ pub struct Machine {
     /// exactly, and may go on past the limit for up to a round.
     pub parallel: bool,
     in_parallel: Option<parallel::Parallel>,
+    /// With [`Machine::parallel`]: let time pass as it does for the host, and
+    /// each thread get as far as it can. Otherwise time goes by the
+    /// instructions, and threads that are ahead wait for the others.
+    pub real_time: bool,
+    pub pace: Pace,
     pub jit: Option<Jit>,
     /// Times recompiled code was entered from outside.
     pub entered: u64,
@@ -311,6 +319,8 @@ impl Machine {
             code_cache: None,
             parallel: false,
             in_parallel: None,
+            real_time: false,
+            pace: Pace::new(0),
             jit: None,
             entered: 0,
             jit_for: (0, 0),
@@ -340,7 +350,10 @@ impl Machine {
 
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let stop = self.run_on(max, breakpoints);
-        self.finish_graphics();
+        // In real time they go on beside the next round.
+        if !self.real_time {
+            self.finish_graphics();
+        }
         stop
     }
 
@@ -374,6 +387,7 @@ impl Machine {
                 }
                 continue;
             }
+            self.finish_graphics();
             if let Some(stop) = self.run_slice(t, end - self.icount, breakpoints) {
                 return stop;
             }
@@ -669,6 +683,12 @@ impl Machine {
     /// Ticks until time next changes something: the clock interrupt, a
     /// decrementer reaching zero, or a parked GPU's next poll.
     fn next_deadline(&self) -> u64 {
+        let running = self.cpus.iter().filter(|c| c.running).map(|c| c.sprs[spr::DEC as usize] as u32 as i32);
+        running.filter(|&d| d >= 0).map(|d| d as u64 + 1).fold(self.next_outside_deadline(), u64::min)
+    }
+
+    /// The same without the decrementers of running threads.
+    fn next_outside_deadline(&self) -> u64 {
         let mut soonest = u64::MAX;
         if self.soc.clock_enabled() {
             soonest = CLOCK_PERIOD.saturating_sub(self.clock_acc).max(1);
@@ -687,7 +707,7 @@ impl Machine {
         }
         for t in 0..THREADS {
             let dec = self.cpus[t].sprs[spr::DEC as usize] as u32 as i32;
-            if dec >= 0 && (self.cpus[t].running || self.wakes_on_dec(t)) {
+            if dec >= 0 && !self.cpus[t].running && self.wakes_on_dec(t) {
                 soonest = soonest.min(dec as u64 + 1);
             }
         }
@@ -696,11 +716,14 @@ impl Machine {
 
     /// Let `ticks` of machine time pass, delivering whatever comes due.
     fn elapse(&mut self, ticks: u64) {
+        self.cpus.iter_mut().for_each(|c| c.tick(ticks));
+        self.elapse_outside(ticks);
+    }
+
+    /// The same for everything but the threads' own clocks.
+    fn elapse_outside(&mut self, ticks: u64) {
         self.ticks += ticks;
-        for t in 0..THREADS {
-            self.cpus[t].tick(ticks);
-            self.check_dec_wake(t);
-        }
+        (0..THREADS).for_each(|t| self.check_dec_wake(t));
         self.clock(ticks);
         self.soc.display_tick(ticks);
         self.soc.usb_tick(ticks);
@@ -905,6 +928,7 @@ impl Machine {
     /// Forgets the cached translations first, which changes nothing but
     /// makes equal machines equal files.
     pub fn save_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.finish_graphics();
         for c in &mut self.cpus {
             c.mmu_changed();
             c.insn = 0;
@@ -919,6 +943,7 @@ impl Machine {
     /// Resume from a saved state. On an error the machine is part old and
     /// part new, so it must not be run.
     pub fn load_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.finish_graphics();
         let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
         let mut format = 0;
         format.load(&mut r)?;
@@ -1032,4 +1057,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, code_cache, parallel, in_parallel, entered, jit, jit_for, jit_stops, stage_at, ticks, until });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, code_cache, parallel, in_parallel, real_time, pace, entered, jit, jit_for, jit_stops, stage_at, ticks, until });

@@ -811,6 +811,7 @@ impl Part {
         addrs[Symbol::Reserve as usize] = reserve as *const () as usize;
         addrs[Symbol::StoreReserved as usize] = store_reserved as *const () as usize;
         addrs[Symbol::Interp as usize] = interpret as *const () as usize;
+        addrs[Symbol::Clock as usize] = clock as *const () as usize;
         addrs[Symbol::Links as usize] = links;
         Done {
             id: self.id,
@@ -1003,6 +1004,14 @@ unsafe extern "C" fn store_reserved(ctx: *mut Ctx, ea: u64, size: u64, v: u64) -
     if bus.attention() {
         ctx.stop();
     }
+    0
+}
+
+/// Bring the thread's clock up to date.
+unsafe extern "C" fn clock(ctx: *mut Ctx, _: u64, _: u64, _: u64) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };
+    t.tick(bus.passed());
     0
 }
 

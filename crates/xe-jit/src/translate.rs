@@ -146,11 +146,12 @@ pub enum Symbol {
     Reserve,
     StoreReserved,
     Interp,
+    Clock,
     /// The addresses of the page's code, by word.
     Links,
 }
 
-pub const SYMBOLS: usize = 6;
+pub const SYMBOLS: usize = 7;
 
 /// Marks on two loads in a row that are to become prefetches, which Cranelift
 /// does not know. The mark goes on to the end of what the register allocator
@@ -2071,7 +2072,13 @@ impl Tr<'_, '_> {
         let v = match n {
             spr::LR => self.get(LR),
             spr::CTR => self.get(CTR),
-            spr::TBL_RO | spr::TBL_WR => self.thread_field(offset_of!(Thread, tb)),
+            spr::TBL_RO | spr::TBL_WR => {
+                if i.xo10() == 371 {
+                    let (f, none) = (self.symbol(Symbol::Clock), self.imm(0));
+                    self.b.ins().call_indirect(self.sig_mem, f, &[self.ctx, none, none, none]);
+                }
+                self.thread_field(offset_of!(Thread, tb))
+            }
             spr::SPRG3_RO | spr::PIR | spr::PVR => {
                 let p = self.sprs();
                 let n = if n == spr::SPRG3_RO { spr::SPRG3 } else { n };

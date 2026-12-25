@@ -61,6 +61,10 @@ What is easy to get wrong:
 - `xe-view` runs the console's six CPU threads side by side, `xeos boot` only with
   `--parallel`. Such a run does not repeat exactly, so look for bugs without it
   (`--one-thread` in `xe-view`).
+- In `xe-view` they also run in real time: if the host is too slow, a game makes fewer
+  pictures, but its time and sound go on. That takes a host with more than six logical
+  processors. With fewer, and in `xeos boot`, time goes by the instructions, so all of
+  the console gets slower.
 - `xeos boot` draws in software, `xe-view` on the graphics card; `--renderer` changes it.
 - A saved state (`--save`, `--load`) holds the console's memory, **keys included**. It
   fits only the drive contents it was saved with. With `--hdd-scratch` the drive's file
