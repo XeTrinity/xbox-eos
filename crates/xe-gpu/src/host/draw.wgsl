@@ -13,8 +13,13 @@ const W_PLAIN = 3u;
 const GL = 4u;
 
 // Window position, with pixel centres on halves.
-fn screen(p: vec4f) -> Screen {
+fn screen(at: vec4f) -> Screen {
     var s: Screen;
+    var p = at;
+    if mode(W_PLAIN) && p.w == 0.0 {
+        // As far as it goes, see `Window::place` in draw.rs.
+        p = vec4f(select(sign(p.xy) * 65536.0, p.xy, mode(XY_DIVIDED)), select(sign(p.z) * 65536.0, p.z, mode(Z_DIVIDED)), 1.0);
+    }
     s.rhw = select(p.w, 1.0 / p.w, mode(W_PLAIN));
     let xy = p.xy * select(s.rhw, 1.0, mode(XY_DIVIDED));
     s.x = xy.x * u.scale.x + u.offset.x;
@@ -32,12 +37,9 @@ fn near(p: vec4f) -> f32 {
     return select(p.z, p.z + p.w, mode(GL));
 }
 
-//#polygon
-@vertex
-fn vertex(@builtin(vertex_index) n: u32) -> Out {
+// The corner of a polygon at guest position p, all but what is passed on.
+fn polygon(p: vec4f) -> Out {
     var o: Out;
-    run(n);
-    let p = v_position;
     if mode(CLIP) {
         let z = p.z * select(1.0, p.w, mode(Z_DIVIDED)) * u.scale.z + p.w * u.offset.z;
         let xy = p.xy * u.scale.xy + p.w * u.offset.xy;
@@ -49,7 +51,57 @@ fn vertex(@builtin(vertex_index) n: u32) -> Out {
         o.pos = from_screen(screen(p));
         for (var k = 0u; k < 8u; k++) { o.clip[k] = 1.0; }
     }
+    return o;
+}
+
+// How much depth changes across a triangle in one pixel, along x or y,
+// whichever is more. Corners are window x, y, z and 1, all times w, which is
+// not positive behind the eye.
+fn steepness(corners: array<vec4f, 3>) -> f32 {
+    var p = corners;
+    var k = select(0u, 1u, p[1].w > p[0].w);
+    if p[2].w > p[k].w { k = 2u; }
+    // Seen from the farthest corner, which is not behind the eye, w falls out.
+    let a = p[k] / p[k].w;
+    let b = p[(k + 1u) % 3u] - a * p[(k + 1u) % 3u].w;
+    let c = p[(k + 2u) % 3u] - a * p[(k + 2u) % 3u].w;
+    let area = abs(b.x * c.y - c.x * b.y);
+    if area == 0.0 { return 0.0; }
+    return max(abs(b.z * c.y - c.z * b.y), abs(b.x * c.z - c.x * b.z)) / area;
+}
+
+fn corner(s: Screen) -> vec4f {
+    return vec4f(s.x, s.y, s.z, 1.0);
+}
+
+//#polygon
+@vertex
+fn vertex(@builtin(vertex_index) n: u32) -> Out {
+    run(n);
+    var o = polygon(v_position);
     pass_on(&o, hold());
+    return o;
+}
+
+//#sloped
+@vertex
+fn vertex(@builtin(vertex_index) n: u32) -> Out {
+    var corners: array<vec4f, 3>;
+    var o: Out;
+    for (var k = 0u; k < 3u; k++) {
+        run(list[u.first + n / 3u * 3u + k]);
+        let p = v_position;
+        if mode(CLIP) {
+            corners[k] = vec4f(p.xy * u.scale.xy, p.z * select(1.0, p.w, mode(Z_DIVIDED)) * u.scale.z, p.w);
+        } else {
+            corners[k] = corner(screen(p));
+        }
+        if k == n % 3u {
+            o = polygon(p);
+            pass_on(&o, hold());
+        }
+    }
+    o.pos.z += steepness(corners) * u.offset.w * u.scale.w * o.pos.w;
     return o;
 }
 
@@ -62,6 +114,10 @@ fn vertex(@builtin(vertex_index) n: u32) -> Out {
         run(list[u.first + n / 6u * 3u + k]);
         s[k] = screen(v_position);
         h[k] = hold();
+    }
+    if u.offset.w != 0.0 {
+        let add = steepness(array(corner(s[0]), corner(s[1]), corner(s[2]))) * u.offset.w;
+        for (var k = 0u; k < 3u; k++) { s[k].z += add; }
     }
     // The fourth corner mirrors the one opposite the longest side.
     var d: array<f32, 3>;
@@ -137,6 +193,9 @@ fn vertex(@builtin(vertex_index) n: u32) -> Out {
     let end = ends[n % 6u];
     var s = a;
     if end == 1u { s = b; }
+    if u.offset.w != 0.0 {
+        s.z += steepness(array(corner(a), corner(b), corner(a) + vec4f(across, 0.0, 0.0))) * u.offset.w;
+    }
     s.x += across.x * sides[n % 6u];
     s.y += across.y * sides[n % 6u];
     o.pos = from_screen(s);

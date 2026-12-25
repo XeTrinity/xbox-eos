@@ -304,6 +304,9 @@ impl Targets {
             let (layout, pipeline) = &self.stores[&(key.depth(), key.samples())];
             let mut entries = vec![f.edram.as_entire_binding(), f.window()];
             entries.extend(self.list[n].read.iter().map(texture_view));
+            if key.depth() {
+                entries.push(f.depths.as_entire_binding());
+            }
             let bind = group(&f.card.device, layout, &entries);
             let mut pass = f.main().begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
@@ -316,7 +319,7 @@ impl Targets {
     fn load(&mut self, f: &mut Core, me: usize, rows: &std::ops::Range<u32>, tiles: &Tiles) {
         let key = self.list[me].key;
         let ready: Vec<_> = key.bits().iter().map(|&bit| (bit, f.uniform(&transfer(&key, rows, bit, tiles)))).collect();
-        let bind = group(&f.card.device, &self.layout, &[f.edram.as_entire_binding(), f.window()]);
+        let bind = group(&f.card.device, &self.layout, &[f.edram.as_entire_binding(), f.window(), f.depths.as_entire_binding()]);
         let view = &self.list[me].view;
         let mut pass = if key.depth() { begin(f.main(), &[], Some(view), None) } else { begin(f.main(), &[Some(view)], None, None) };
         let (w, h) = key.size();
@@ -363,9 +366,9 @@ pub fn begin<'a>(
     })
 }
 
-fn edram_entry(visibility: ShaderStages, read_only: bool) -> BindGroupLayoutEntry {
+fn words_entry(binding: u32, visibility: ShaderStages, read_only: bool) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
-        binding: 0,
+        binding,
         visibility,
         ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
         count: None,
@@ -388,10 +391,11 @@ fn store_layout(d: &Device, depth: bool, multisampled: bool) -> BindGroupLayout 
         ty: BindingType::Texture { sample_type, view_dimension: TextureViewDimension::D2, multisampled },
         count: None,
     };
-    let mut entries = vec![edram_entry(ShaderStages::COMPUTE, false), uniform_entry(1, ShaderStages::COMPUTE)];
+    let mut entries = vec![words_entry(0, ShaderStages::COMPUTE, false), uniform_entry(1, ShaderStages::COMPUTE)];
     if depth {
         entries.push(texture(2, TextureSampleType::Depth));
         entries.push(texture(3, TextureSampleType::Uint));
+        entries.push(words_entry(4, ShaderStages::COMPUTE, false));
     } else {
         entries.push(texture(2, TextureSampleType::Float { filterable: false }));
     }
@@ -401,7 +405,11 @@ fn store_layout(d: &Device, depth: bool, multisampled: bool) -> BindGroupLayout 
 fn load_layout(d: &Device) -> BindGroupLayout {
     d.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: None,
-        entries: &[edram_entry(ShaderStages::FRAGMENT, true), uniform_entry(1, ShaderStages::FRAGMENT)],
+        entries: &[
+            words_entry(0, ShaderStages::FRAGMENT, true),
+            uniform_entry(1, ShaderStages::FRAGMENT),
+            words_entry(2, ShaderStages::FRAGMENT, true),
+        ],
     })
 }
 

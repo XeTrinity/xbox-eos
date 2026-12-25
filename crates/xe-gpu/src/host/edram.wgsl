@@ -23,6 +23,18 @@ fn wanted(x: u32, y: u32) -> bool {
     return (t.mask[tile / 128u][tile / 32u % 4u] >> (tile % 32u) & 1u) != 0u;
 }
 
+// The guest's 24 bits of a depth the host has.
+fn depth_bits(z: f32) -> u32 {
+    // The host keeps float depth at half its value, to reach 2.
+    if t.float != 0u { return small(2.0 * z, 20u, 4u, 15) & 0xFFFFFFu; }
+    return depth24(z);
+}
+
+fn from_depth_bits(v: u32) -> f32 {
+    if t.float != 0u { return 0.5 * from_20e4(v); }
+    return from_depth24(v);
+}
+
 //#store_color
 @group(0) @binding(2) var source: SOURCE<f32>;
 @compute @workgroup_size(8, 8)
@@ -42,6 +54,7 @@ fn store_color(@builtin(global_invocation_id) id: vec3u) {
 //#store_depth
 @group(0) @binding(2) var source: DEPTH_SOURCE;
 @group(0) @binding(3) var stencil: SOURCE<u32>;
+@group(0) @binding(4) var<storage, read_write> depths: array<f32>;
 @compute @workgroup_size(8, 8)
 fn store_depth(@builtin(global_invocation_id) id: vec3u) {
     let p = vec2u(id.x, id.y + t.top);
@@ -50,23 +63,31 @@ fn store_depth(@builtin(global_invocation_id) id: vec3u) {
         let at = sample_at(t.surface, p, n);
         if !wanted(at.x, at.y) { continue; }
         let z = textureLoad(source, p, SAMPLE);
-        var v = 0u;
-        // The host keeps float depth at half its value, to reach 2.
-        if t.float != 0u { v = small(2.0 * z, 20u, 4u, 15) & 0xFFFFFFu; } else { v = depth24(z); }
-        edram[word_of(t.surface, at.x, at.y)] = v << 8u | textureLoad(stencil, p, SAMPLE).x & 0xFFu;
+        let w = word_of(t.surface, at.x, at.y);
+        let v = depth_bits(z);
+        edram[w] = v << 8u | textureLoad(stencil, p, SAMPLE).x & 0xFFu;
+        // Tiles pass through surfaces with the other kind of depth unchanged
+        // when a draw's scissor is open: leave them what they had.
+        if z != from_depth_bits(v) || depth_bits(depths[w]) == v { depths[w] = z; }
     }
 }
 
 //#load
+@group(0) @binding(2) var<storage, read> depths: array<f32>;
+
 @vertex
 fn cover(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {
     return vec4f(f32(n & 1u) * 4.0 - 1.0, f32(n >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }
 
-fn fetch(p: vec4f, sample: u32) -> vec2u {
+fn word_at(p: vec4f, sample: u32) -> u32 {
     let at = sample_at(t.surface, vec2u(p.xy), host_sample(t.surface, sample));
     if !wanted(at.x, at.y) { discard; }
-    let w = word_of(t.surface, at.x, at.y);
+    return word_of(t.surface, at.x, at.y);
+}
+
+fn fetch(p: vec4f, sample: u32) -> vec2u {
+    let w = word_at(p, sample);
     return vec2u(edram[w], edram[w + t.surface.words - 1u]);
 }
 
@@ -77,9 +98,13 @@ fn load_color(@builtin(position) p: vec4f, @builtin(sample_index) sample: u32) -
 
 @fragment
 fn load_depth(@builtin(position) p: vec4f, @builtin(sample_index) sample: u32) -> @builtin(frag_depth) f32 {
-    let v = fetch(p, sample).x >> 8u;
-    if t.float != 0u { return 0.5 * from_20e4(v); }
-    return from_depth24(v);
+    let w = word_at(p, sample);
+    let v = edram[w] >> 8u;
+    // A surface that is drawn again must find the depth it left, not that
+    // depth in 24 bits, or half its pixels are behind themselves.
+    let z = depths[w];
+    if depth_bits(z) == v { return z; }
+    return from_depth_bits(v);
 }
 
 @fragment

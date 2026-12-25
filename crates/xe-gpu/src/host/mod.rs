@@ -595,7 +595,7 @@ impl Host {
 
         // Without a clear, an effect or part of a menu the whole picture is
         // wrong, and it may be kept. None of those look at depth.
-        let solid = d.shape == Shape::Polygon && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
+        let solid = matches!(d.shape, Shape::Polygon | Shape::Sloped) && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
         let b = &mut self.batch;
         let from = b.words.len();
         b.words.extend(prims.iter().flatten());
@@ -735,7 +735,7 @@ struct Drawing {
     alpha: Option<u32>,
     constant: Color,
     /// Added to depth.
-    offset: f32,
+    offset: Offset,
     /// The parts of the pipeline key that do not depend on shaders.
     key: pipeline::Key,
 }
@@ -824,7 +824,6 @@ impl Drawing {
                 back: if stencil && both && polygon { face(20) } else { front_face },
                 read_mask: front >> 8 & 0xFF,
                 write_mask: if stencil { front >> 16 & 0xFF } else { 0 },
-                slope: offset.slope.to_bits(),
             });
         }
         let Some(any) = colors.iter().flatten().next().or(depth.as_ref()) else { return Ok(None) };
@@ -858,6 +857,7 @@ impl Drawing {
         }
 
         let cc = regs[reg::COLORCONTROL];
+        let shape = if polygon && offset.slope != 0.0 { Shape::Sloped } else { shape };
         let key = pipeline::Key {
             vertex: 0,
             pixels: None,
@@ -882,7 +882,7 @@ impl Drawing {
             depth,
             alpha: (pixels && cc & 8 != 0 && cc & 7 != 7).then_some(cc & 7),
             constant: Color { r: k[0], g: k[1], b: k[2], a: k[3] },
-            offset: offset.constant,
+            offset,
             key,
         }))
     }
@@ -896,7 +896,7 @@ impl Drawing {
         out.push(f(if half_depth { 0.5 } else { 1.0 }));
         // The host has pixel centres on halves.
         let shift = [w.shift.0, w.shift.1].map(|s| s as f32 - w.half + 0.5);
-        out.extend([f(w.offset[0] + shift[0]), f(w.offset[1] + shift[1]), f(w.offset[2] + self.offset), 0]);
+        out.extend([f(w.offset[0] + shift[0]), f(w.offset[1] + shift[1]), f(w.offset[2] + self.offset.constant), f(self.offset.slope)]);
         let point = regs[reg::POINT_SIZE];
         let half = match self.shape {
             Shape::Line => [(regs[reg::LINE_CNTL] & 0xFFFF).max(8), 0],

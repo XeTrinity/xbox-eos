@@ -1245,13 +1245,15 @@ impl Window {
         let rhw = self.rhw(v.pos[3]);
         let xy = if self.xy_divided { 1.0 } else { rhw };
         let z = if self.z_divided { 1.0 } else { rhw };
-        let at = |n: usize, m: f32| v.pos[n] * m * self.scale[n] + self.offset[n];
-        let fix = |v: f32| if v.is_finite() { v.clamp(-65536.0, 65536.0) } else { 0.0 };
+        // Dividing by a w of 0 leaves a 0 and takes everything else as far as
+        // it goes: Halo: Reach fills a whole surface with such a rectangle.
+        let at = |n: usize, m: f32| if v.pos[n] == 0.0 { self.offset[n] } else { v.pos[n] * m * self.scale[n] + self.offset[n] };
+        let fix = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(-65536.0, 65536.0) };
         Screen {
             x: (fix(at(0, xy)) - self.half) as f64 + self.shift.0 as f64,
             y: (fix(at(1, xy)) - self.half) as f64 + self.shift.1 as f64,
-            z: at(2, z),
-            rhw,
+            z: fix(at(2, z)),
+            rhw: if rhw.is_finite() { rhw } else { 1.0 },
             v: v.v,
         }
     }
