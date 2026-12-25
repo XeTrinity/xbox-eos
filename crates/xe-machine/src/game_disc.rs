@@ -10,6 +10,11 @@
 //! image has neither, so the emulated drive reads the answers from the table,
 //! with the key the console's own hypervisor has in memory.
 //!
+//! **Stand-in:** when some games start, the hypervisor asks for more angles,
+//! from a list it has in memory in plain form. The emulated drive looks them up
+//! there. One question is about two places in no list. The hypervisor accepts
+//! any angle for that, and gets 0.
+//!
 //! **Stand-in:** an image without its security sector still plays. The drive
 //! shows it with a sector made here, which holds questions of our own and says
 //! in plain words that Microsoft did not sign it. `hle.rs` accepts that note
@@ -27,6 +32,11 @@ use std::path::Path;
 
 /// The mode page that tests the disc.
 pub const PAGE: u8 = 0x3E;
+/// The mode page that asks for the angle between two blocks. Byte 2 of its
+/// secret has the first block, byte 6 the second, byte 12 the angle.
+pub const ANGLE_PAGE: u8 = 0x39;
+/// Degrees, which stand in a question where the angle will be.
+const CIRCLE: u16 = 360;
 pub const SECTOR: usize = 2048;
 /// The part of the sector that is sent encrypted with the session key.
 const SECRET: std::ops::Range<usize> = 0x11..0x661;
@@ -218,6 +228,23 @@ impl Game {
         secret[10..14].copy_from_slice(&answer);
         Some((page(secret, session), q.kind == LAST))
     }
+}
+
+/// The answer to a page that asks for an angle. `None` if `sent` has its angle
+/// already.
+pub fn angle(session: &[[u8; 16]; 2], sent: &[u8], ram: &[u8]) -> Option<Vec<u8>> {
+    let mut secret: [u8; 16] = sent.get(..16)?.try_into().ok()?;
+    dvd_auth::decrypt(&session[0], session[1], &mut secret);
+    if secret[12..14] != CIRCLE.to_be_bytes() {
+        return None;
+    }
+    // An entry of the list: three bytes for each block, two for the angle.
+    let blocks = [&secret[3..6], &secret[7..10]].concat();
+    let entries = ram[..ram.len().min(HYPERVISOR)].as_chunks::<8>().0.iter().filter(|e| e[..6] == blocks);
+    let mut angles = entries.map(|e| u16::from_be_bytes([e[6], e[7]])).filter(|&a| a < CIRCLE);
+    // One question is about blocks in no list, and any angle will do.
+    secret[12..14].copy_from_slice(&angles.next().unwrap_or(0).to_be_bytes());
+    Some(page(secret, session))
 }
 
 /// Two tables that let the hypervisor compare pieces of the disc it picks. The
