@@ -1,7 +1,7 @@
 //! Threads that work on the same memory at the same time.
 
-use xe_cpu::Bus;
 use xe_cpu::asm::*;
+use xe_cpu::{Bus, msr};
 use xe_machine::{Machine, Soc, Stage, Stop, THREADS};
 
 const CODE: u64 = 0x1000;
@@ -32,16 +32,31 @@ fn machine(threads: usize, prog: &[u32]) -> Machine {
     m
 }
 
-/// Run a [`machine`] until r31 of each thread is 1.
-fn run(threads: usize, prog: &[u32]) -> Machine {
-    run_until(threads, prog, |_| false)
+/// Run a [`machine`] until r31 of each thread is 1, once with rounds of a fixed
+/// length and once in real time, and check both.
+fn run(threads: usize, prog: &[u32], check: impl Fn(&Machine)) {
+    run_until(threads, prog, |_| false, check);
 }
 
-fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) -> Machine {
-    let mut m = machine(threads, prog);
+fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool, check: impl Fn(&Machine)) {
+    for real_time in [false, true] {
+        let mut m = machine(threads, prog);
+        m.real_time = real_time;
+        check(&run_machine(m, threads, &enough));
+    }
+}
+
+fn run_machine(mut m: Machine, threads: usize, enough: impl Fn(&Machine) -> bool) -> Machine {
     while !enough(&m) && m.cpus[..threads].iter().any(|c| c.gpr[31] != 1) {
-        assert!(m.icount < 2_000_000_000, "stuck: {:x?}", m.cpus.iter().map(|c| c.pc).collect::<Vec<_>>());
-        assert!(matches!(m.run(1_000_000, &[]), Stop::Limit));
+        assert!(
+            m.icount < 20_000_000_000,
+            "stuck: {:?} {:?} {:x?}",
+            m.soc.peek_u32(LOCK),
+            m.jit.as_ref().map(|j| j.stats.dropped),
+            m.cpus.iter().map(|c| c.pc).collect::<Vec<_>>()
+        );
+        let stop = m.run(1_000_000, &[]);
+        assert!(matches!(stop, Stop::Limit), "{stop:?}");
     }
     m
 }
@@ -49,8 +64,7 @@ fn run_until(threads: usize, prog: &[u32], enough: impl Fn(&Machine) -> bool) ->
 #[test]
 fn no_reserved_store_gets_lost() {
     let prog = [li(6, EACH), mtctr(6), lwarx(7, 0, 4), addi(7, 7, 1), stwcx_(7, 0, 4), bne(0, -12), bdnz(-16), li(31, 1), b(0)];
-    let m = run(THREADS, &prog);
-    assert_eq!(m.soc.peek_u32(COUNT), Some(THREADS as u32 * EACH as u32));
+    run(THREADS, &prog, |m| assert_eq!(m.soc.peek_u32(COUNT), Some(THREADS as u32 * EACH as u32)));
 }
 
 #[test]
@@ -82,9 +96,8 @@ fn a_spinlock_keeps_others_out() {
         li(31, 1),
         b(0),
     ];
-    let m = run(THREADS, &prog);
     let want = Some(THREADS as u32 * EACH as u32);
-    assert_eq!((m.soc.peek_u32(COUNT), m.soc.peek_u32(COUNT + 0x80)), (want, want));
+    run(THREADS, &prog, |m| assert_eq!((m.soc.peek_u32(COUNT), m.soc.peek_u32(COUNT + 0x80)), (want, want)));
 }
 
 #[test]
@@ -117,7 +130,102 @@ fn time_is_not_skipped_while_threads_answer_each_other() {
         li(31, 1),
         b(0),
     ];
-    assert_eq!(run(2, &prog).skipped_ticks, 0);
+    run(2, &prog, |m| assert_eq!(m.skipped_ticks, 0));
+}
+
+#[test]
+fn time_is_skipped_while_everyone_waits_for_it() {
+    // 8 << 16 ticks from now, about 10 ms.
+    let prog = [mftb(6), addis(6, 6, 8), mftb(7), PAUSE, cmpd(0, 7, 6), blt(0, -12), li(31, 1), PAUSE, b(-4)];
+    for real_time in [false, true] {
+        let mut m = machine(2, &prog);
+        m.real_time = real_time;
+        // An hour ahead of the host, so that no time passes by itself.
+        m.ticks = 3600 * 50_000_000;
+        let m = run_machine(m, 2, |_| false);
+        assert!(m.skipped_ticks > 4 << 16, "{}", m.skipped_ticks);
+    }
+}
+
+#[test]
+fn a_clock_is_never_behind_what_another_thread_has_read() {
+    let prog = [
+        li(6, EACH),
+        mtctr(6),
+        cmpwi(0, 5, 0),
+        bne(0, 28),
+        // Thread 0 keeps telling what time it is.
+        mftb(7),
+        std(7, 4, 0),
+        lwz(8, 3, 0),
+        cmpwi(0, 8, 1),
+        bne(0, -16),
+        b(36),
+        // Thread 1 compares that with its own clock.
+        ld(7, 4, 0),
+        LWSYNC,
+        mftb(8),
+        cmpd(0, 8, 7),
+        bc(4, 0, 8),
+        addi(30, 30, 1),
+        bdnz(-24),
+        stw(29, 3, 0),
+        li(31, 1),
+        b(0),
+    ];
+    for real_time in [false, true] {
+        let mut m = machine(2, &prog);
+        m.real_time = real_time;
+        m.cpus[1].gpr[29] = 1;
+        let m = run_machine(m, 2, |_| false);
+        assert_eq!(m.cpus[1].gpr[30], 0, "times that were still to come");
+    }
+}
+
+#[test]
+fn a_thread_interrupts_one_that_is_busy() {
+    const IIC: u64 = 1 << 63 | 0x200_0005_0000;
+    let turns = 2000;
+    let prog = [
+        cmpwi(0, 5, 0),
+        bne(0, 44),
+        // Thread 0 interrupts the other and waits until it has counted that.
+        li(12, 0),
+        addi(12, 12, 1),
+        std(8, 9, 0x10),
+        lwz(7, 4, 0),
+        cmpw(0, 7, 12),
+        bne(0, -8),
+        cmpwi(0, 12, turns),
+        bne(0, -24),
+        li(31, 1),
+        b(0),
+        // Thread 1 never looks up.
+        lwz(7, 4, 0),
+        cmpwi(0, 7, turns),
+        bne(0, -8),
+        li(31, 1),
+        b(0),
+    ];
+    let handler = [ld(20, 9, 0x50), lwz(21, 4, 0), addi(21, 21, 1), stw(21, 4, 0), std(20, 9, 0x60), rfid()];
+    for real_time in [false, true] {
+        let mut m = machine(2, &prog);
+        m.real_time = real_time;
+        for (i, w) in handler.iter().enumerate() {
+            m.soc.write(0x500 + 4 * i as u64, &w.to_be_bytes()).unwrap();
+        }
+        // The decrementer interrupts as well.
+        m.soc.write(0x900, &rfid().to_be_bytes()).unwrap();
+        for (n, c) in m.cpus.iter_mut().enumerate().take(2) {
+            c.gpr[9] = IIC + 0x1000 * n as u64;
+            // To thread 1, with priority 0x20.
+            c.gpr[8] = 1 << 17 | 0x20;
+        }
+        m.cpus[1].msr |= msr::EE;
+        m.soc.iic.threads[1].task_pri = 0;
+        let m = run_machine(m, 2, |_| false);
+        assert_eq!(m.soc.peek_u32(COUNT), Some(turns as u32));
+    }
 }
 
 #[test]
@@ -168,8 +276,7 @@ fn orders_a_load_after_a_store(fence: u32) {
     prog.extend(meet(0x80));
     prog.push(bdnz((top - prog.len() as i32) as i16 * 4));
     prog.extend([li(31, 1), b(0)]);
-    let m = run(2, &prog);
-    assert_eq!((m.cpus[0].gpr[14], m.cpus[1].gpr[14]), (0, 0));
+    run(2, &prog, |m| assert_eq!((m.cpus[0].gpr[14], m.cpus[1].gpr[14]), (0, 0)));
 }
 
 #[test]
@@ -227,9 +334,11 @@ fn others_call_new_code_once_it_is_announced() {
     prog.extend([li(7, 0), blr()]);
     // How often it gets compiled between two patches is up to the host.
     let replaced = |m: &Machine| m.jit.as_ref().is_some_and(|j| j.stats.dropped > 50);
-    let m = run_until(THREADS, &prog, |m| replaced(m) && m.soc.peek_u32(LOCK) >= Some(800));
-    assert!(m.cpus.iter().all(|c| c.gpr[14] == 0), "called old code");
-    assert!(replaced(&m), "the function was hardly ever compiled");
+    let enough = |m: &Machine| replaced(m) && m.soc.peek_u32(LOCK) >= Some(800);
+    run_until(THREADS, &prog, enough, |m| {
+        assert!(m.cpus.iter().all(|c| c.gpr[14] == 0), "called old code");
+        assert!(replaced(m), "the function was hardly ever compiled");
+    });
 }
 
 #[test]
@@ -277,10 +386,11 @@ fn a_flush_reaches_the_other_thread_before_what_follows_it() {
         prog.extend([lwz(7, 19, 0), add(14, 14, 7)]);
         prog.push(bdnz((top - prog.len() as i32) as i16 * 4));
         prog.extend([li(31, 1), b(0)]);
-        let m = run(2, &prog);
-        for c in &m.cpus[..2] {
-            assert_eq!((c.gpr[15], c.gpr[14]), (turns as u64, 0));
-        }
+        run(2, &prog, |m| {
+            for c in &m.cpus[..2] {
+                assert_eq!((c.gpr[15], c.gpr[14]), (turns as u64, 0));
+            }
+        });
     }
 }
 

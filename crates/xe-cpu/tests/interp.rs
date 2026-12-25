@@ -2,7 +2,7 @@
 //! runs them, and checks architectural state.
 
 use xe_cpu::asm::*;
-use xe_cpu::{Bus, FlatRam, Halt, Thread, msr, spr};
+use xe_cpu::{Bus, BusFault, FlatRam, Halt, Thread, msr, spr};
 
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x8000;
@@ -804,4 +804,29 @@ fn the_next_address_is_32_bits_long_once_sf_is_clear() {
     t.gpr[3] = t.msr & !msr::SF;
     t.run(&mut ram, 1).unwrap();
     assert_eq!(t.pc, CODE + 4);
+}
+
+#[test]
+fn clocks_are_up_to_date_when_read_and_when_set() {
+    struct Late(FlatRam);
+    impl Bus for Late {
+        fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+            self.0.read(addr, buf)
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BusFault> {
+            self.0.write(addr, data)
+        }
+        fn passed(&mut self) -> u64 {
+            100
+        }
+    }
+    let prog = [mftb(4), mfspr(5, spr::TBL_RO), mtspr(spr::DEC, 3), mfspr(6, spr::DEC), mfspr(7, spr::TBL_RO)];
+    let mut ram = Late(FlatRam::new(0, 0x10000));
+    ram.0.load_words(CODE, &prog);
+    let mut t = thread();
+    t.pc = CODE;
+    t.gpr[3] = 1000;
+    t.sprs[spr::DEC as usize] = 0x7FFF_FFFF;
+    t.run(&mut ram, prog.len() as u64).unwrap();
+    assert_eq!((t.gpr[4], t.gpr[5], t.gpr[6], t.gpr[7]), (100, 200, 900, 500));
 }

@@ -54,6 +54,12 @@ pub trait Bus {
     fn attention(&self) -> bool {
         false
     }
+    /// Ticks since the last call, where time passes while a thread runs. The
+    /// threads tell each other what time it is, so one that reads its clock
+    /// must not be behind.
+    fn passed(&mut self) -> u64 {
+        0
+    }
 
     fn read_u8(&mut self, addr: u64) -> Result<u8, BusFault> {
         let mut b = [0u8; 1];

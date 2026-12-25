@@ -14,6 +14,7 @@
 //! Free60 Linux drivers program.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use xe_gpu::scanout::Front;
 use xe_gpu::{Graphics, Indices};
@@ -46,6 +47,7 @@ pub mod reg {
     pub const CP_PFP_UCODE_DATA: u32 = 0x0460;
     pub const SCRATCH_REG0: u32 = 0x0578;
     pub const SCRATCH_REG7: u32 = 0x057F;
+    pub const WAIT_UNTIL: u32 = 0x05C8;
     pub const RBBM_STATUS: u32 = 0x05D0;
     /// Indirect access to the embedded DRAM die: read address, data.
     pub const EDRAM_READ: u32 = 0x3C44 / 4;
@@ -325,7 +327,11 @@ fn wr(ram: &mut [u8], addr: u32, v: u32) {
 fn wr_swapped(ram: &mut [u8], addr: u32, v: u32) {
     let le = swap(v, addr);
     let a = (addr & RAM_MASK & !3) as usize;
-    ram[a..a + 4].copy_from_slice(&le.to_le_bytes());
+    let p = ram[a..a + 4].as_mut_ptr() as *mut u32;
+    assert!(p.is_aligned());
+    // CPUs may be reading it.
+    // SAFETY: it is a dword of `ram`, and aligned.
+    unsafe { AtomicU32::from_ptr(p) }.store(le.to_le(), Relaxed);
 }
 
 fn rd_swapped(ram: &[u8], addr: u32) -> u32 {
@@ -596,6 +602,10 @@ impl Gpu {
         self.renderer.can_go_beside() && !self.testing() && self.capture.is_none()
     }
 
+    pub fn kicked(&self) -> bool {
+        self.kicked
+    }
+
     /// Whether there are commands for [`Gpu::step_beside`].
     pub fn behind(&self) -> bool {
         self.behind
@@ -664,16 +674,18 @@ impl Gpu {
             let pos = f.pos + n;
             rd(ram, f.base.wrapping_add(4 * if f.ring { pos % self.ring_size() } else { pos }))
         };
-        // Writes to registers past these have no side effects.
-        let quiet = |r: u32| if r >= 0x2000 { Next::Quiet } else { Next::Loud };
         let h = word(0);
+        let count = (h >> 16 & 0x3FFF) + 1;
+        // Writes to registers past these have no side effects, and neither
+        // has one to WAIT_UNTIL alone, which comes with many draws.
+        let quiet = |r: u32, n: u32| if r >= 0x2000 || r == reg::WAIT_UNTIL && n == 1 { Next::Quiet } else { Next::Loud };
         match h >> 30 {
-            0 => quiet(h & 0x7FFF),
+            0 => quiet(h & 0x7FFF, count),
             1 => Next::Loud,
             2 => Next::Quiet,
             _ => match (h >> 8 & 0x7F) as u8 {
                 op::DRAW_INDX | op::DRAW_INDX_2 if self.regs[reg::RB_MODECONTROL as usize] & 7 != 6 => Next::Draw,
-                op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => quiet(word(1) & 0xFFFF),
+                op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => quiet(word(1) & 0xFFFF, count - 1),
                 op::NOP
                 | op::INDIRECT_BUFFER
                 | op::INDIRECT_BUFFER_PFD
@@ -685,6 +697,9 @@ impl Gpu {
                 | op::WAIT_FOR_IDLE
                 | op::CONTEXT_UPDATE
                 | op::EVENT_WRITE
+                // It writes to memory, but nobody can tell from that which
+                // memory the draws before it are done with.
+                | op::EVENT_WRITE_EXT
                 | op::SET_BIN_MASK
                 | op::SET_BIN_SELECT
                 | op::SET_BIN_MASK_LO
@@ -1148,6 +1163,21 @@ mod tests {
         g.catch_up(true, &mut ram);
         assert_eq!(g.regs[reg::CP_RB_RPTR as usize], words.len() as u32 + 2);
         assert_eq!(g.read(status), 0);
+
+        // What comes with every draw does not keep the next one.
+        let extents = [0xC000_0000 | 1 << 16 | (op::EVENT_WRITE_EXT as u32) << 8, 0, 0x5002];
+        let at = g.regs[reg::CP_RB_WPTR as usize];
+        submit(&mut g, &mut ram, at, &[&draw[..], &extents, &[reg::WAIT_UNTIL, 0], &draw, &fence(3)].concat());
+        g.catch_up(true, &mut ram);
+        while g.step_beside(&mut ram) {}
+        assert_eq!((g.draws, rd(&ram, 0x5000), rd(&ram, 0x4000)), (4, 0x400_0000, 2));
+
+        // A packet that starts there and goes on to others does.
+        let at = g.regs[reg::CP_RB_WPTR as usize];
+        submit(&mut g, &mut ram, at, &[&draw[..], &[1 << 16 | reg::WAIT_UNTIL, 0, 0], &draw].concat());
+        g.catch_up(true, &mut ram);
+        while g.step_beside(&mut ram) {}
+        assert_eq!(g.draws, 5);
     }
 
     #[test]

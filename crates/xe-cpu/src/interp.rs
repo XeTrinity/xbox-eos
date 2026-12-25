@@ -1191,6 +1191,9 @@ impl Thread {
                 if n & 0x10 != 0 {
                     self.priv_check()?;
                 }
+                if is_clock(n) {
+                    self.tick(bus.passed());
+                }
                 self.gpr[rt] = self.mfspr(n);
             }
             467 => {
@@ -1199,10 +1202,14 @@ impl Thread {
                 if n & 0x10 != 0 {
                     self.priv_check()?;
                 }
+                if is_clock(n) {
+                    self.tick(bus.passed());
+                }
                 self.mtspr(n, self.gpr[rt]);
             }
             371 => {
                 // mftb
+                self.tick(bus.passed());
                 self.gpr[rt] = self.mfspr(i.spr());
             }
             // ---- indexed loads
@@ -1561,6 +1568,10 @@ fn double_to_single(d: u64) -> u32 {
     } else {
         ((d >> 32) as u32 & 0xC000_0000) | ((d >> 29) as u32 & 0x3FFF_FFFF)
     }
+}
+
+fn is_clock(n: u32) -> bool {
+    matches!(n, spr::TBL_RO | spr::TBU_RO | spr::TBL_WR | spr::TBU_WR | spr::DEC | spr::HDEC)
 }
 
 /// What the high nibble of a TLB congruence class is mixed with.

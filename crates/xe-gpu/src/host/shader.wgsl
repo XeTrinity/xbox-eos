@@ -46,6 +46,7 @@ struct Texture {
     // Texels across each filtered axis, 0 on the others.
     across: vec3f,
     // 1: there is one. 2: cube. 4, 8, 16: mirror x, y, z once.
+    // 32: not filtered.
     flags: u32,
     size: vec3f,
     swizzle: u32,
@@ -71,22 +72,27 @@ fn finish(t: vec4f, i: Texture) -> vec4f {
     return vec4f(component(t, i, 0u), component(t, i, 1u), component(t, i, 2u), component(t, i, 3u));
 }
 
-fn place(i: Texture, c: vec3f, offset: vec3f, whole: bool) -> vec3f {
+// Coordinates on the edge between two texels mean the second. Dividing by
+// the size can end just before it, and hosts were seen to pick the first even
+// without that, so texels that are not filtered are fetched a little later.
+const LATER = 1.0 / 512.0;
+
+fn place(i: Texture, c: vec3f, offset: vec3f, whole: bool, nearest: bool) -> vec3f {
     var p = c;
     if (i.flags & 2u) != 0u { p = vec3f(c.xy - 1.0, c.z); }
     if whole { p /= i.size; }
-    p += offset / i.size;
+    p += (offset + select(0.0, LATER, nearest)) / i.size;
     return select(p, abs(p), (vec3u(i.flags) & vec3u(4u, 8u, 16u)) != vec3u());
 }
 
-fn sample_flat(t: texture_2d_array<f32>, s: sampler, i: Texture, c: vec3f, offset: vec3f, whole: bool, lod: f32) -> vec4f {
-    let p = place(i, c, offset, whole);
+fn sample_flat(t: texture_2d_array<f32>, s: sampler, i: Texture, c: vec3f, offset: vec3f, whole: bool, nearest: bool, lod: f32) -> vec4f {
+    let p = place(i, c, offset, whole, nearest);
     // Slices are picked, not filtered.
     let z = select(c.z * i.size.z, c.z, whole || (i.flags & 2u) != 0u);
     let layer = clamp(i32(floor(z + 0.5)), 0, i32(textureNumLayers(t)) - 1);
     return finish(textureSampleLevel(t, s, p.xy, layer, lod + i.bias), i);
 }
 
-fn sample_volume(t: texture_3d<f32>, s: sampler, i: Texture, c: vec3f, offset: vec3f, whole: bool, lod: f32) -> vec4f {
-    return finish(textureSampleLevel(t, s, place(i, c, offset, whole), lod + i.bias), i);
+fn sample_volume(t: texture_3d<f32>, s: sampler, i: Texture, c: vec3f, offset: vec3f, whole: bool, nearest: bool, lod: f32) -> vec4f {
+    return finish(textureSampleLevel(t, s, place(i, c, offset, whole, nearest), lod + i.bias), i);
 }

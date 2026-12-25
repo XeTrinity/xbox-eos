@@ -379,6 +379,81 @@ fn counts_arrive_on_their_own() {
 }
 
 #[test]
+fn reading_one_picture_leaves_the_others_on_the_card() {
+    const OTHER: u32 = DEST + 0x1_0000;
+    both(|new| {
+        let mut s = new(64, 32);
+        s.regs[0x2104] = 15;
+        s.draw(6, &quad(64.0, 32.0));
+        s.store(64, 32, 1 << 20 | 6 << 4, 6);
+        s.regs[0x2208] = 6;
+        s.regs[0x2319] = OTHER;
+        s.draw(8, &[[-0.5, -0.5, 0.0, 0.0], [63.5, -0.5, 0.0, 0.0], [63.5, 31.5, 0.0, 0.0]]);
+        let size = 64 * 32 * 4;
+        s.r.before_read(DEST as usize, size, &mut s.ram);
+        if let Some(p) = s.r.pages() {
+            assert!(!p.pending(DEST as usize, size) && p.pending(OTHER as usize, size));
+        }
+        s.r.before_read(OTHER as usize, size, &mut s.ram);
+        let at = |at: u32| s.ram[at as usize..][..size].to_vec();
+        assert!(at(DEST).iter().any(|&b| b != 0));
+        assert!(at(DEST) == at(OTHER), "software {}", s.software);
+    });
+}
+
+#[test]
+fn a_surface_drawn_again_has_the_same_depth() {
+    both(|new| {
+        for float in 0..2 {
+            let mut s = new(80, 32);
+            s.z = true;
+            s.regs[0x2002] = 0x100 | float << 16;
+            let slope = quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.3 + x / 173.0 + y / 311.0, 1.0]);
+            s.regs[0x2104] = 0;
+            s.regs[0x2200] = 7 << 4 | 6;
+            s.draw(6, &slope);
+            // Set the stencil by drawing colour over it, as Halo: Reach does.
+            s.regs[0x2001] = 0x100;
+            s.regs[0x2104] = 1;
+            s.regs[0x2200] = 0;
+            s.draw(6, &quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.0, 1.0]));
+            // It is part of a surface with the other kind of depth for a while.
+            s.regs[0x2002] = 0x100 | (1 - float) << 16;
+            s.regs[0x2104] = 0;
+            s.regs[0x2200] = 2;
+            s.draw(6, &slope);
+            s.regs[0x2002] = 0x100 | float << 16;
+            s.regs[0x2001] = 0;
+            s.regs[0x2104] = 15;
+            s.regs[0x2200] = 6 << 4 | 2;
+            s.draw(6, &slope);
+            let lost = s.resolve(80, 32).iter().filter(|&&v| v == 0).count();
+            assert_eq!(lost, 0, "float {float}, software {}", s.software);
+        }
+    });
+}
+
+#[test]
+fn a_cleared_surface_has_no_depth_from_before() {
+    both(|new| {
+        let mut s = new(80, 32);
+        s.z = true;
+        s.regs[0x2002] = 0x100 | 1 << 16;
+        s.regs[0x2104] = 0;
+        s.regs[0x2200] = 7 << 4 | 6;
+        // This is 1 in 24 bits.
+        s.draw(6, &quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.999_999_9, 1.0]));
+        s.regs[0x231D] = 0xF000_0000;
+        s.store(80, 32, 1 << 20 | 1 << 9 | 4, 22);
+        s.regs[0x2104] = 15;
+        s.regs[0x2200] = 2 << 4 | 2;
+        s.draw(6, &quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        let lost = s.resolve(80, 32).iter().filter(|&&v| v == 0).count();
+        assert_eq!(lost, 0, "software {}", s.software);
+    });
+}
+
+#[test]
 fn polygon_offset_moves_depth() {
     both(|new| {
         // A surface that recedes by 1/128 a pixel, then a second one a little
@@ -430,8 +505,72 @@ fn polygon_offset_moves_depth() {
             // Shapes that are not polygons have a switch, and use the front's.
             assert!(shown(float, 8, false, others, near, none, 0.01));
             assert!(!shown(float, 8, false, front | back, near, near, 0.01));
+            let near = [-32.0, 0.0];
+            assert!(shown(float, 8, false, others, near, none, 0.015));
+            assert!(!shown(float, 8, false, others, near, none, 0.017));
         }
     });
+}
+
+#[test]
+fn polygon_offset_follows_a_slope_that_begins_behind_the_eye() {
+    both(|new| {
+        // A floor whose depth changes by 1/80 a pixel, then a second one a
+        // little behind it with an offset of -1 slope.
+        let shown = |float: u32, behind: f32| {
+            let mut s = new(32, 32);
+            s.regs[0x2002] = 0x100 | float << 16;
+            let floor = |s: &mut Scene, behind: f32| {
+                let corner = |x: f32, w: f32| [x, -0.5, (0.9 + behind) * w - 0.1, w];
+                s.vertices(&[corner(-8.0, -1.0), corner(8.0, -1.0), corner(-8.0, 4.0), corner(8.0, 4.0)]);
+                let position = [1 << 19 | 1 << 12, 38 << 16 | 0b011_010_001_000, 4];
+                let vs = [cf(exec_end(1, 3, 0b01), 0), position, mov(62, 1), mov(0, 1)].concat();
+                s.r.draw(&s.regs, &[vs, s.ps.clone()], 6, Indices::Auto(4), &mut s.ram);
+            };
+            s.regs[0x2208] = 4;
+            clip_space(&mut s);
+            s.regs[0x2104] = 0;
+            s.regs[0x2200] = 7 << 4 | 6;
+            floor(&mut s, 0.0);
+            s.regs[0x2104] = 15;
+            s.regs[0x2200] = 1 << 4 | 2;
+            s.regs[0x2205] = 1 << 11 | 1 << 12;
+            for n in [0, 2] {
+                s.regs[0x2380 + n] = (-16.0f32).to_bits();
+            }
+            floor(&mut s, behind);
+            s.regs[0x2205] = 0;
+            s.regs[0x2204] = 0x9_0000;
+            s.regs[0x2206] = 0x300;
+            s.resolve(32, 32)[19 * 32..].iter().filter(|&&v| v != 0).count()
+        };
+        for float in 0..2 {
+            assert_eq!(shown(float, 0.0115), 13 * 32);
+            assert_eq!(shown(float, 0.0135), 0);
+        }
+    });
+}
+
+#[test]
+fn an_offset_that_changes_with_every_draw_needs_one_pipeline() {
+    let Ok(card) = Card::open() else {
+        eprintln!("skipped: no graphics card");
+        return;
+    };
+    let mut s = Scene::new(64, 32, Some(card.clone()));
+    s.regs[0x2205] = 1 << 11 | 1 << 12;
+    s.regs[0x2200] = 7 << 4 | 6;
+    let built: Vec<u64> = (1..10)
+        .map(|n| {
+            for face in [0, 2] {
+                s.regs[0x2380 + face] = (n as f32 / 7.0).to_bits();
+            }
+            s.draw(6, &quad(64.0, 32.0));
+            s.resolve(64, 32);
+            card.timings.pipelines.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .collect();
+    assert_eq!(built, [1; 9]);
 }
 
 #[test]
@@ -532,6 +671,24 @@ fn user_clip_planes_cut_triangles() {
 }
 
 #[test]
+fn a_rectangle_with_w_zero_covers_everything() {
+    both(|new| {
+        let mut s = new(32, 32);
+        clip_space(&mut s);
+        s.vertices(&[[-1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, 1.0, 1.0]]);
+        // Position is x, y, 0, 0.
+        let vs = [cf(exec_end(1, 4, 0b0101), 0), vfetch2(1, 4, 0, 0b100_100_001_000), vfetch2(2, 4, 2, 0b101_100_001_000)];
+        let vs = [&vs[..], &[mov(62, 1), mov(0, 2)]].concat().concat();
+        s.regs[0x2208] = 4;
+        s.r.draw(&s.regs, &[vs, s.ps.clone()], 8, Indices::Auto(3), &mut s.ram);
+        s.regs[0x2204] = 0x9_0000;
+        s.regs[0x2206] = 0x300;
+        let bare = s.resolve(32, 32).iter().filter(|&&v| v == 0).count();
+        assert_eq!(bare, 0, "software {}", s.software);
+    });
+}
+
+#[test]
 fn point_sprites_have_coordinates_across_the_square() {
     both(|new| {
         let mut s = new(32, 32);
@@ -576,6 +733,29 @@ fn small_texels_are_swapped_in_whole_dwords() {
         for (n, v) in s.resolve(32, 32).into_iter().enumerate() {
             assert_eq!(v & 255, (n * 7) as u32 & 255, "texel {n}");
         }
+    });
+}
+
+#[test]
+fn texels_are_picked_by_their_number() {
+    both(|new| {
+        // The pixel position, a whole number, as an unnormalized coordinate:
+        // it lies on the edge between two texels.
+        let mut s = new(160, 120);
+        let texels = s.texture(160, 120);
+        s.regs.copy_within(0x4800..0x4806, 0x4806);
+        s.regs[0x4800] = VERTS | 3;
+        s.regs[0x4801] = SIZE;
+        s.regs[0x2180] |= 1 << 18;
+        let mut fetch = tfetch(0, 0, 1);
+        fetch[0] |= 1 << 25;
+        // Its sign says which way the triangle faces.
+        let positive = alu(2, 0, 15, false, TEMP, [0x80, 0x80, 0]);
+        s.ps = [cf(exec_end(1, 3, 0b0100), 0), positive, fetch, mov(0, 0)].concat();
+        s.draw(6, &quad(160.0, 120.0));
+        let out = s.resolve(160, 120);
+        let wrong = out.iter().zip(&texels).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "of {} pixels, software {}", out.len(), s.software);
     });
 }
 

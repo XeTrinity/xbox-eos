@@ -255,6 +255,7 @@ fn start(cfg: &Config) -> Result<Session, String> {
     let mut p = xe_boot::prepare(&cfg.boot)?;
     p.machine.soc.plug_pad(true);
     p.machine.parallel = cfg.parallel;
+    p.machine.real_time = true;
     if let Some(c) = &cfg.card {
         p.machine.soc.gpu.renderer.use_card(c.clone());
         p.machine.soc.gpu.renderer.remember(cfg.boot.cache.as_deref());
@@ -376,7 +377,6 @@ fn run(
     let mut running = autorun;
     let mut frames = (Instant::now(), s.m.soc.gpu.swaps, s.m.cpus[0].tb);
     let mut mips = 0.0;
-    let mut pace = Pace::new(s.m.ticks);
     let mut window = (Instant::now(), 0u64);
     let mut swapped = Instant::now();
     let mut last_publish = Instant::now() - Duration::from_secs(1);
@@ -385,7 +385,7 @@ fn run(
     loop {
         // Commands: block while idle, poll while running.
         let now = s.m.cpus[0].tb;
-        let ahead = if running && s.stop.is_none() { pace.ahead(Instant::now(), s.m.ticks) } else { Duration::ZERO };
+        let ahead = if running && s.stop.is_none() { s.m.pace.ahead(Instant::now(), s.m.ticks) } else { Duration::ZERO };
         let cmd = if ahead > Duration::from_micros(200) {
             let t = Instant::now();
             std::thread::sleep(ahead.min(Duration::from_millis(4)));
@@ -464,7 +464,7 @@ fn run(
             }
         }
 
-        if running && s.stop.is_none() && pace.ahead(Instant::now(), s.m.ticks) <= Duration::from_micros(200) {
+        if running && s.stop.is_none() && s.m.pace.ahead(Instant::now(), s.m.ticks) <= Duration::from_micros(200) {
             while let Some((_, name, to)) = script.next_if(|e| now.saturating_sub(began) as f64 / 50e6 >= e.0) {
                 s.m.soc.usb.pad.hold(&name, to);
             }
@@ -554,31 +554,6 @@ fn run(
 const STEP: u64 = 50_000;
 /// Instructions to run at most, if the console's time stands still.
 const MOST: u64 = 5_000_000;
-
-/// Keeps the console's time in step with real time.
-struct Pace {
-    at: Instant,
-    ticks: u64,
-}
-
-impl Pace {
-    /// How far behind the console may be and still catch up. The rest is
-    /// lost, or it would play too fast after every hold-up.
-    const BEHIND: Duration = Duration::from_millis(50);
-
-    fn new(ticks: u64) -> Pace {
-        Pace { at: Instant::now(), ticks }
-    }
-
-    /// How far the console, whose time is `ticks`, is ahead of real time.
-    fn ahead(&mut self, now: Instant, ticks: u64) -> Duration {
-        let due = self.at + Duration::from_nanos(ticks.saturating_sub(self.ticks) * 20);
-        if now.saturating_duration_since(due) > Pace::BEHIND {
-            *self = Pace { at: now - Pace::BEHIND, ticks };
-        }
-        due.saturating_duration_since(now)
-    }
-}
 
 fn note_stop(s: &mut Session, stop: Stop) {
     let t = s.m.cur;
@@ -673,21 +648,5 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             hdd: m.soc.hdd.unit.image.is_some().then_some([m.soc.hdd.read_bytes, m.soc.hdd.written_bytes]),
             trouble: m.soc.hdd.unit.trouble.iter().chain(&m.soc.dvd.unit.trouble).cloned().collect(),
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_short_hold_up_is_made_up_and_a_long_one_forgotten() {
-        let mut p = Pace::new(0);
-        let (t, ms) = (p.at, Duration::from_millis);
-        assert_eq!(p.ahead(t, 500_000), ms(10));
-        assert_eq!(p.ahead(t + ms(30), 500_000), Duration::ZERO);
-        assert_eq!(p.ahead(t + ms(30), 2_000_000), ms(10), "still by the first clock");
-        assert_eq!(p.ahead(t + ms(1000), 2_000_000), Duration::ZERO);
-        assert_eq!(p.ahead(t + ms(1000), 5_000_000), ms(10), "50 ms made up of 960");
     }
 }

@@ -17,6 +17,10 @@ use crate::shader::wgsl::Code;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Shape {
     Polygon,
+    /// A polygon with an offset that goes with its slope. The host's own
+    /// depth bias would be part of the pipeline, and games change it with
+    /// every draw.
+    Sloped,
     Rectangle,
     Point,
     Line,
@@ -61,8 +65,6 @@ pub struct Depth {
     pub back: StencilFaceState,
     pub read_mask: u32,
     pub write_mask: u32,
-    /// The part of the polygon offset that goes with the slope, as bits.
-    pub slope: u32,
 }
 
 pub struct Pipeline {
@@ -225,6 +227,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     s += include_str!("draw.wgsl").split("//#").next().unwrap();
     s += section(match key.shape {
         Shape::Polygon => "polygon",
+        Shape::Sloped => "sloped",
         Shape::Rectangle => "rectangle",
         Shape::Point => "point",
         Shape::Line => "line",
@@ -251,7 +254,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     if let Some(n) = p.param_gen.filter(|&n| n < 16) {
         // Position with the facing and point flags in the signs.
         let sprite = key.shape == Shape::Point;
-        let x = if key.shape == Shape::Polygon { "select(-at.x, at.x, in.front)" } else { "at.x" };
+        let x = if matches!(key.shape, Shape::Polygon | Shape::Sloped) { "select(-at.x, at.x, in.front)" } else { "at.x" };
         let _ = write!(
             s,
             "let at = floor(in.pos.xy); pi{n} = vec4f({x}, {}at.y, {});",
@@ -327,7 +330,7 @@ fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), 
             depth_write_enabled: Some(k.write),
             depth_compare: Some(k.compare),
             stencil: StencilState { front: k.front, back: k.back, read_mask: k.read_mask, write_mask: k.write_mask },
-            bias: DepthBiasState { slope_scale: f32::from_bits(k.slope), ..Default::default() },
+            bias: Default::default(),
         }),
         multisample: MultisampleState { count: key.samples, ..Default::default() },
         fragment: key.pixels.map(|_| FragmentState {

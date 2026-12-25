@@ -264,6 +264,9 @@ pub fn words(t: &Texture) -> [u32; 12] {
     } else {
         flags |= (0..3).filter(|&n| matches!(t.clamp[n], 3 | 5 | 7)).fold(0, |m, n| m | 4 << n);
     }
+    if t.mag == 0 {
+        flags |= 32;
+    }
     let [a, b, c] = across.map(f32::to_bits);
     let [w, h, d] = size.map(f32::to_bits);
     [a, b, c, flags, w, h, d, t.swizzle, t.scale.to_bits(), t.lod_bias.to_bits(), 0, 0]

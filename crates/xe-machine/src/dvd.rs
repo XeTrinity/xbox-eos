@@ -105,10 +105,14 @@ impl Dvd {
         self.playing &= !open;
     }
 
-    /// Get the questions about a new game disc, once the console is running.
+    /// Get what the drive has to know about a game disc out of the console's
+    /// memory.
     pub fn find_questions(&mut self, ram: &[u8]) {
-        if !self.trusted() {
-            return;
+        let Some(session) = self.session else { return };
+        if let Some((game_disc::ANGLE_PAGE, page)) = &mut self.answer
+            && let Some(answer) = game_disc::angle(&session, page, ram)
+        {
+            *page = answer;
         }
         let Some(game) = self.disc.as_mut().and_then(|d| d.game.as_mut()).filter(|g| g.questions.is_none()) else { return };
         let found = game.find_questions(ram);
@@ -210,6 +214,12 @@ impl Dvd {
                 let (answer, passed) = game.answer(&session.ok_or(BAD_FIELD)?, page).ok_or(BAD_FIELD)?;
                 self.answer = Some((game_disc::PAGE, answer));
                 self.playing |= passed;
+                return Ok(MEASURING);
+            }
+            // The answer is made from this before the console can ask for it.
+            game_disc::ANGLE_PAGE if self.session.is_some() => {
+                self.ready()?.game.as_ref().ok_or(NOT_A_GAME)?;
+                self.answer = Some((game_disc::ANGLE_PAGE, page.to_vec()));
                 return Ok(MEASURING);
             }
             _ => return Err(BAD_FIELD),

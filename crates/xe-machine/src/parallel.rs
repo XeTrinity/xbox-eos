@@ -17,6 +17,12 @@
 //! commands up to the first whose effects a CPU thread could notice, such as
 //! a fence; those wait for the end of the round as well.
 //!
+//! With [`Machine::real_time`] a round has no fixed length. Time passes in it as
+//! it does for the host, each thread moves its own clock along and looks at its
+//! interrupt line, and nobody waits because others have more to do. It ends
+//! where something has to be done that needs all of them to stop, or when a
+//! device is due. Each thread needs a host thread of its own for that.
+//!
 //! What the host happens to do decides who gets to memory first, so unlike
 //! the scheduler in `Machine::run_slice` this does not repeat exactly.
 //!
@@ -30,6 +36,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use xe_cpu::{Bus, BusFault, Counts, Event, Halt, Thread, irq};
 use xe_gpu::host::{Pages, Slots};
@@ -52,7 +59,16 @@ const PATIENCE: u32 = 20_000;
 /// before leaving that to the end of the round. A few microseconds, which is
 /// what another round costs.
 const FLUSH_PATIENCE: u32 = 200;
+/// The same in real time, where the other one looks soon.
+const FREE_FLUSH_PATIENCE: u32 = 20_000;
 const MARKS: usize = 1 << 12;
+/// Instructions a thread runs in real time before it looks at the clock and at
+/// what the others want of it. All wait this long when one needs them to stop.
+const CHUNK: u64 = 8192;
+/// The same if they already have to stop when it starts.
+const STEP: u64 = 256;
+/// Longest round in real time, in ticks: 1 ms.
+const LONGEST: u64 = 50_000;
 
 /// What only running in parallel needs.
 pub(crate) struct Parallel {
@@ -158,6 +174,51 @@ impl Parallel {
     }
 }
 
+struct Free {
+    /// When it began, for the console.
+    from: Instant,
+    length: u64,
+    stop: AtomicBool,
+    lines: [AtomicBool; THREADS],
+    running: [bool; THREADS],
+    /// Threads that do not just wait for something.
+    awake: AtomicUsize,
+    /// The graphics processor works beside them.
+    drawing: AtomicBool,
+    /// When a drive was given something to do that is done before this ends.
+    asked: AtomicU64,
+}
+
+impl Free {
+    fn stop(&self) {
+        self.stop.store(true, Release);
+    }
+
+    fn now(&self) -> u64 {
+        (Instant::now().saturating_duration_since(self.from).as_nanos() as u64 / 20).min(self.length)
+    }
+
+    /// Someone has used a device. Let everyone know what came of it.
+    fn used(&self, d: &Soc) {
+        for t in 0..THREADS {
+            let line = d.iic.line(t);
+            let before = self.lines[t].swap(line, Relaxed);
+            // Only the machine can wake a suspended thread.
+            if line && !before && !self.running[t] {
+                self.stop();
+            }
+        }
+        if d.sata_next_event().is_some_and(|n| n < self.length) {
+            let _ = self.asked.compare_exchange(0, self.now(), Relaxed, Relaxed);
+            self.stop();
+        }
+        // While it draws, that is the first thing to happen afterwards.
+        if d.gpu.kicked() && !self.drawing.load(Relaxed) {
+            self.stop();
+        }
+    }
+}
+
 struct Round<'a> {
     devices: Mutex<&'a mut Soc>,
     ram: usize,
@@ -177,6 +238,7 @@ struct Round<'a> {
     left: AtomicUsize,
     /// Threads that want the devices while the graphics processor has them.
     waiting: AtomicUsize,
+    free: Option<Free>,
 }
 
 /// A thread's way to memory and devices during a round.
@@ -190,6 +252,8 @@ struct Port<'r, 'a> {
     /// The thread has interrupted several others at once.
     called: bool,
     attention: bool,
+    /// Ticks of this round the thread's clock has been moved along.
+    ticked: u64,
 }
 
 impl<'a> Round<'a> {
@@ -210,8 +274,17 @@ impl<'a> Round<'a> {
         d
     }
 
-    /// Carry out graphics commands until the threads are done.
+    /// Carry out graphics commands while the threads run. In real time, have
+    /// them stop when none are left that can be carried out beside them.
     fn graphics(&self) {
+        self.graphics_beside();
+        if let Some(f) = &self.free {
+            f.drawing.store(false, Relaxed);
+            f.stop();
+        }
+    }
+
+    fn graphics_beside(&self) {
         loop {
             {
                 let mut d = self.devices();
@@ -282,6 +355,7 @@ impl Bus for Port<'_, '_> {
         let Some(at) = self.ram(addr, buf.len()) else {
             let mut d = self.devices();
             let r = d.read(addr, buf);
+            self.round.free.iter().for_each(|f| f.used(&d));
             let (line, stale) = (d.iic.line(self.id), !d.code.stale.is_empty());
             drop(d);
             self.note(line, stale);
@@ -314,6 +388,7 @@ impl Bus for Port<'_, '_> {
             let mut d = self.devices();
             let before = d.iic.raised_count;
             let r = d.write(addr, data);
+            self.round.free.iter().for_each(|f| f.used(&d));
             let (line, stale) = (d.iic.line(self.id), !d.code.stale.is_empty());
             let called = d.iic.raised_count > before + 1;
             drop(d);
@@ -412,19 +487,30 @@ impl Bus for Port<'_, '_> {
     fn attention(&self) -> bool {
         self.attention
     }
+
+    fn passed(&mut self) -> u64 {
+        self.round.free.as_ref().map_or(0, |f| {
+            let now = f.now();
+            now - std::mem::replace(&mut self.ticked, now)
+        })
+    }
 }
 
 /// What one thread does in a round.
 struct Slice<'a> {
     id: usize,
     t: &'a mut Thread,
+    waits: &'a mut Waits,
     /// Steps so far.
     n: u64,
+    ticked: u64,
     retired: u64,
     /// Times recompiled code was entered.
     runs: u64,
     /// It only waits for something.
     spinning: bool,
+    /// In real time: it has also done something else in this round.
+    worked: bool,
     halt: Option<Halt>,
     /// The next instruction may be one the machine stands in for.
     hooked: bool,
@@ -436,16 +522,24 @@ impl Slice<'_> {
     /// Run up to `limit` steps in all. `alone`: no other thread runs now.
     fn run(&mut self, round: &Round, limit: u64, alone: bool) {
         let line = self.t.irq & irq::EXTERNAL != 0;
-        let mut port = Port { round, id: self.id, line, stale: false, called: false, attention: false };
+        let mut port = Port { round, id: self.id, line, stale: false, called: false, attention: false, ticked: 0 };
         self.spinning = false;
         // Nobody can wait for a thread that runs alone.
         if !alone {
             round.flushes[self.id].set_running(self.t, true);
         }
-        self.go(&mut port, limit, alone);
+        match &round.free {
+            Some(f) => {
+                self.go_free(&mut port, f);
+                // Whatever it stopped for, the others have to stop for too.
+                f.stop();
+            }
+            None => self.go(&mut port, limit, alone),
+        }
         if !alone {
             round.flushes[self.id].set_running(self.t, false);
         }
+        self.ticked = port.ticked;
         self.set_line(port.line);
         if !alone && !self.spinning {
             round.busy.fetch_sub(1, Relaxed);
@@ -459,14 +553,14 @@ impl Slice<'_> {
     /// Have the other thread of the core drop what the tlbiel this one has
     /// just run names. False if it has not done so yet: then this one must
     /// not go on in this round.
-    fn flush_other(&mut self, round: &Round, rb: u64) -> bool {
+    fn flush_other(&mut self, round: &Round, rb: u64, patience: u32) -> bool {
         // An entry the other one loads from now on came after the tlbiel, on
         // the console as well.
         let other = &round.flushes[self.id ^ 1];
         if round.tlbs[self.id ^ 1].nothing_for(rb) || !other.ask(rb) {
             return true;
         }
-        (0..FLUSH_PATIENCE).any(|_| {
+        (0..patience).any(|_| {
             // It may be waiting for this one in turn.
             round.flushes[self.id].answer(self.t);
             std::hint::spin_loop();
@@ -485,7 +579,7 @@ impl Slice<'_> {
                 None => {}
                 Some(Event::Tlbiel(rb)) => {
                     self.t.event = None;
-                    if !self.flush_other(round, rb) {
+                    if !self.flush_other(round, rb, FLUSH_PATIENCE) {
                         return;
                     }
                 }
@@ -561,6 +655,109 @@ impl Slice<'_> {
         }
     }
 
+    fn wake(&mut self, free: &Free) {
+        self.worked = true;
+        if std::mem::take(&mut self.spinning) {
+            free.awake.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn go_free(&mut self, port: &mut Port, free: &Free) {
+        let round = port.round;
+        let mut inside = false;
+        let mut looked = 0;
+        let mut worked_from = 0;
+        // One that ends each round soon must not keep the others from starting.
+        while self.t.running && (self.n == 0 || !free.stop.load(Acquire)) {
+            round.flushes[self.id].answer(self.t);
+            match self.t.event.take() {
+                None => {}
+                Some(Event::Tlbiel(rb)) if self.flush_other(round, rb, FREE_FLUSH_PATIENCE) => {}
+                Some(e) => {
+                    self.t.event = Some(e);
+                    return;
+                }
+            }
+            if port.stale {
+                return;
+            }
+            if std::mem::take(&mut self.t.yield_hint) {
+                // Its clock still says what it did when the thread read it.
+                let same = self.n - worked_from < SPIN_SLICE && self.waits.again(self.t);
+                worked_from = self.n;
+                looked = if same { looked + 1 } else { 0 };
+                if !same {
+                    self.wake(free);
+                // By then it has seen what the others did before this round.
+                } else if !self.spinning && looked > self.waits.seen.len() as u32 {
+                    self.spinning = true;
+                    if free.awake.fetch_sub(1, Relaxed) == 1 && !free.drawing.load(Relaxed) {
+                        return;
+                    }
+                }
+                (0..if looked > SPINS { 256 } else { 16 }).for_each(|_| std::hint::spin_loop());
+            }
+            // The clock is too slow to read for single instructions.
+            let attention = std::mem::take(&mut port.attention);
+            if !inside || attention {
+                self.t.tick(port.passed());
+                // Get something done in each round, also when there is time to
+                // make up for.
+                if port.ticked == free.length && (self.n >= CHUNK || self.spinning) {
+                    return;
+                }
+                port.line = free.lines[self.id].load(Relaxed);
+                self.set_line(port.line);
+            }
+            // It has got out of its loop, or is about to.
+            if self.n - worked_from >= SPIN_SLICE || self.t.interrupt_due() {
+                self.wake(free);
+                looked = 0;
+            }
+            let mut stuck = false;
+            if !inside
+                && !self.t.interrupt_due()
+                && let Some((key, pa)) = self.place()
+            {
+                match round.jit.find(self.t, key) {
+                    Found::Code(code) => {
+                        let most = if free.stop.load(Relaxed) { STEP } else { CHUNK };
+                        let ran = round.jit.run(code, self.t, port, most);
+                        self.n += ran.insns;
+                        self.retired += ran.insns;
+                        self.runs += 1;
+                        if ran.halt.is_some() {
+                            self.halt = ran.halt;
+                            return;
+                        }
+                        stuck = ran.bail || ran.insns == 0;
+                        if !stuck {
+                            continue;
+                        }
+                    }
+                    Found::None { hot: true } if !round.jit.requested(key) => {
+                        self.wanted.push((key, pa));
+                        return;
+                    }
+                    Found::None { .. } => {}
+                }
+            }
+            let pc = self.t.pc;
+            if round.hooks.iter().any(|h| h.near(pc)) {
+                self.hooked = true;
+                return;
+            }
+            let before = self.t.icount;
+            if let Err(h) = self.t.step(port) {
+                self.halt = Some(h);
+                return;
+            }
+            self.n += 1;
+            self.retired += self.t.icount - before;
+            inside = !stuck && self.t.pc == pc.wrapping_add(4);
+        }
+    }
+
     fn place(&mut self) -> Option<(Key, u64)> {
         let pa = self.t.code_phys()?;
         Some((Key { ea: self.t.pc, at: soc::code_addr(pa)?, mode: Mode::of(self.t) }, pa))
@@ -595,6 +792,17 @@ impl Machine {
         self.tend_jit();
         let limit = limit.min(ROUND);
         self.soc.gpu.defer = true;
+        let running = std::array::from_fn(|t| self.cpus[t].running);
+        let free = (self.real_time && self.in_parallel.as_ref().unwrap().pool.hosts() > THREADS).then(|| Free {
+            from: self.pace.due(Instant::now(), self.ticks),
+            length: self.next_outside_deadline().min(LONGEST),
+            stop: AtomicBool::new(false),
+            lines: std::array::from_fn(|t| AtomicBool::new(self.soc.iic.line(t))),
+            running,
+            awake: AtomicUsize::new(self.running()),
+            drawing: AtomicBool::new(false),
+            asked: AtomicU64::new(0),
+        });
         let state = self.in_parallel.as_mut().unwrap();
         for (known, t) in state.tlbs.iter_mut().zip(&self.cpus) {
             if !Arc::ptr_eq(known, t.tlb.counts()) {
@@ -602,7 +810,7 @@ impl Machine {
             }
         }
         let ram = self.soc.ram.as_mut_ptr() as usize;
-        let round = Round {
+        let mut round = Round {
             card: self.soc.gpu.renderer.pages().map(Pages::shared),
             slots: self.soc.gpu.renderer.pages().map(|p| p.slots().clone()),
             code: self.soc.code.shared(),
@@ -616,13 +824,27 @@ impl Machine {
             busy: AtomicUsize::new(0),
             left: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
+            free,
         };
         let mut slices = Vec::with_capacity(THREADS);
-        for (id, t) in self.cpus.iter_mut().enumerate().filter(|(_, t)| t.running) {
-            let mut s = Slice { id, t, n: 0, retired: 0, runs: 0, spinning: false, halt: None, hooked: false, wanted: Vec::new() };
+        for (id, (t, waits)) in self.cpus.iter_mut().zip(&mut state.waits).enumerate().filter(|(_, (t, _))| t.running) {
+            let mut s = Slice {
+                id,
+                t,
+                waits,
+                n: 0,
+                ticked: 0,
+                retired: 0,
+                runs: 0,
+                spinning: false,
+                worked: false,
+                halt: None,
+                hooked: false,
+                wanted: Vec::new(),
+            };
             // Most threads that spin will go on doing so, which is not worth
             // a host thread. An interrupt gives them something to do.
-            if state.spinning[id] && !s.t.interrupt_due() {
+            if round.free.is_none() && state.spinning[id] && !s.t.interrupt_due() {
                 s.run(&round, SPIN_SLICE.min(limit), true);
             }
             slices.push(Mutex::new(s));
@@ -637,6 +859,10 @@ impl Machine {
             }
             g.behind()
         };
+        if let Some(f) = &round.free {
+            f.drawing.store(beside, Relaxed);
+        }
+        let drew = beside;
         for part in work.chunks(state.pool.hosts()) {
             round.busy.store(part.len(), Relaxed);
             round.left.store(part.len(), Relaxed);
@@ -649,24 +875,40 @@ impl Machine {
             });
         }
         drop(work);
+        let free = round.free.take();
         drop(round);
         self.soc.gpu.renderer.end_beside(&self.soc.ram);
         let (mut longest, mut idle, mut runs) = (0, true, 0);
         let mut outcomes = Vec::with_capacity(THREADS);
+        let ticks = free.as_ref().map(Free::now);
         for s in slices {
             let s = s.into_inner().unwrap();
             state.spinning[s.id] = s.spinning;
-            idle &= s.spinning && s.n < SPIN_SLICE && state.waits[s.id].again(s.t);
+            idle &= match ticks {
+                // Before anything sets the time base.
+                Some(ticks) => {
+                    s.t.tick(ticks - s.ticked);
+                    s.spinning && !s.worked
+                }
+                None => s.spinning && s.n < SPIN_SLICE && s.waits.again(s.t),
+            };
             longest = longest.max(s.n);
             self.icount += s.retired;
             runs += s.runs;
             outcomes.push(Outcome { id: s.id, halt: s.halt, hooked: s.hooked, wanted: s.wanted });
         }
         self.entered += runs;
+        if let Some(ticks) = ticks {
+            self.cpus.iter_mut().zip(running).filter(|(_, r)| !r).for_each(|(c, _)| c.tick(ticks));
+        }
         for (f, t) in state.flushes.iter().zip(&mut self.cpus) {
             f.answer(t);
         }
         self.soc.gpu.defer = false;
+        // In real time the threads get to see what came of the graphics
+        // commands, or of a device that was due, before any time is skipped.
+        let asked = free.as_ref().map_or(0, |f| f.asked.load(Relaxed));
+        let news = free.is_some_and(|f| drew || self.soc.gpu.kicked() || self.soc.gpu.behind() || ticks == Some(f.length));
         // With all threads waiting there is nothing to go beside, and what
         // they wait for may be this.
         let beside = room && !idle && self.soc.gpu.can_go_beside();
@@ -692,11 +934,15 @@ impl Machine {
         if let Some(j) = &mut self.jit {
             j.poll(false);
         }
-        self.time_acc += longest;
-        let ticks = self.time_acc / INSNS_PER_TICK;
-        self.time_acc %= INSNS_PER_TICK;
-        self.elapse(ticks);
-        if idle && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
+        if let Some(ticks) = ticks {
+            self.elapse_outside(ticks, ticks - asked);
+        } else {
+            self.time_acc += longest;
+            let ticks = self.time_acc / INSNS_PER_TICK;
+            self.time_acc %= INSNS_PER_TICK;
+            self.elapse(ticks);
+        }
+        if idle && !news && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
             self.skip_ahead();
         }
         stop

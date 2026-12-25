@@ -137,6 +137,10 @@ pub(crate) struct Core {
     pub card: Card,
     pub mem: Buffer,
     pub edram: Buffer,
+    /// For each word of EDRAM the depth that was last stored there, as exact
+    /// as the host had it. Out of date where it is negative or does not round
+    /// to that word.
+    pub depths: Buffer,
     uniforms: Buffer,
     indices: Buffer,
     uniform_data: Vec<u32>,
@@ -183,6 +187,7 @@ impl Core {
         Core {
             mem: buffer("memory", MEMORY, BufferUsages::STORAGE | copy),
             edram: buffer("edram", EDRAM, BufferUsages::STORAGE | copy),
+            depths: buffer("depths", EDRAM, BufferUsages::STORAGE | copy),
             uniforms: buffer("uniforms", UNIFORMS as u64 + WINDOW, BufferUsages::UNIFORM | BufferUsages::COPY_DST),
             indices: buffer("indices", INDICES as u64 * 4, BufferUsages::INDEX | BufferUsages::STORAGE | BufferUsages::COPY_DST),
             uniform_data: Vec::new(),
@@ -460,7 +465,7 @@ impl Back {
         };
         Back {
             resolve: program(&[storage_entry(0, c, true), uniform, storage_entry(2, c, false)], include_str!("resolve.wgsl"), "resolve"),
-            fill: program(&[storage_entry(0, c, false), uniform], include_str!("fill.wgsl"), "fill"),
+            fill: program(&[storage_entry(0, c, false), uniform, storage_entry(2, c, false)], include_str!("fill.wgsl"), "fill"),
             targets: Targets::new(d),
             textures: Textures::default(),
             pipelines: Vec::new(),
@@ -518,7 +523,8 @@ impl Back {
             Work::Fill { key, rows, words, groups } => {
                 f.room(0);
                 self.targets.replace(f, key, rows);
-                f.dispatch(&self.fill, &b.words[words], None, groups);
+                let depths = f.depths.clone();
+                f.dispatch(&self.fill, &b.words[words], Some(depths.as_entire_binding()), groups);
             }
             Work::Count => f.start_counting(),
             Work::CountFrom(n) => {
@@ -536,6 +542,9 @@ impl Back {
                 f.submit();
                 self.targets.forget();
                 f.card.queue.write_buffer(&f.edram, 0, &data);
+                // So that a run from a saved state repeats.
+                let depths = f.depths.clone();
+                f.main().clear_buffer(&depths, 0, None);
             }
             Work::Show { from, words, groups, picture, done } => {
                 self.show(from, &b.words[words], groups, &picture);
@@ -665,7 +674,7 @@ impl Back {
             pass.set_index_buffer(f.indices.slice(..), IndexFormat::Uint32);
             pass.draw_indexed(first..first + n, 0, 0..1);
         } else {
-            pass.draw(0..2 * n, 0..1);
+            pass.draw(0..if d.shape == Shape::Sloped { n } else { 2 * n }, 0..1);
         }
     }
 

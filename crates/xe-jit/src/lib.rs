@@ -811,6 +811,7 @@ impl Part {
         addrs[Symbol::Reserve as usize] = reserve as *const () as usize;
         addrs[Symbol::StoreReserved as usize] = store_reserved as *const () as usize;
         addrs[Symbol::Interp as usize] = interpret as *const () as usize;
+        addrs[Symbol::Clock as usize] = clock as *const () as usize;
         addrs[Symbol::Links as usize] = links;
         Done {
             id: self.id,
@@ -1001,6 +1002,16 @@ unsafe extern "C" fn store_reserved(ctx: *mut Ctx, ea: u64, size: u64, v: u64) -
     let Some(ok) = t.try_store_conditional(bus, ea, size as usize, v) else { return 1 };
     ctx.value[0] = ok as u64;
     if bus.attention() {
+        ctx.stop();
+    }
+    0
+}
+
+unsafe extern "C" fn clock(ctx: *mut Ctx, _: u64, _: u64, _: u64) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    let (t, bus) = unsafe { (&mut *ctx.thread, &mut *ctx.bus) };
+    t.tick(bus.passed());
+    if t.interrupt_due() {
         ctx.stop();
     }
     0
