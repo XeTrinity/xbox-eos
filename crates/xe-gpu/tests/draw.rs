@@ -216,6 +216,30 @@ fn draws_keep_what_memory_held_when_they_were_made() {
     });
 }
 
+/// Intel's driver on Linux fails once some 8000 passes are recorded and not
+/// finished.
+#[test]
+fn the_card_may_fall_far_behind() {
+    both(|new| {
+        let mut s = new(8, 8);
+        s.verts = VERTS + 0x2000;
+        s.regs[0x4800] = s.verts | 3;
+        s.store(8, 8, 1 << 20 | 6 << 4, 6);
+        s.verts = VERTS;
+        s.regs[0x4800] = VERTS | 3;
+        s.draw(6, &quad(8.0, 8.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        for _ in 0..if s.software { 1 } else { 6000 } {
+            s.draw_again(6, 4);
+            s.regs[0x4800] = (VERTS + 0x2000) | 3;
+            s.regs[0x2208] = 6;
+            s.draw_again(8, 3);
+            s.regs[0x4800] = VERTS | 3;
+            s.regs[0x2208] = 4;
+        }
+        assert!(s.resolve(8, 8).iter().all(|&v| v != 0));
+    });
+}
+
 #[test]
 fn vertices_that_change_while_they_are_copied_are_copied_again() {
     both(|new| {

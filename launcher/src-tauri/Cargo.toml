@@ -13,7 +13,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
+# On Linux its dialog library builds with one backend only: the one xe-view has.
+tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 xe-boot = { path = "../../crates/xe-boot" }

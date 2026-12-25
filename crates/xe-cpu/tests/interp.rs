@@ -353,6 +353,34 @@ fn tlb_slots_evict_and_the_hint_rotates_ways() {
     assert_eq!(mapped, [2, 3, 4, 5], "four ways: the fifth load replaces the first");
 }
 
+/// XeLL's refill takes the whole hint as the index, and adds no address bits
+/// of its own.
+#[test]
+fn the_hint_names_the_class_of_the_page_that_missed() {
+    let ea = 0x8123_5678u64;
+    for large in [true, false] {
+        let size = if large { 0x1_0000 } else { 0x1000 };
+        let mut t = thread();
+        t.slb.push(xe_cpu::SlbEntry { index: 0, esid: 8, vsid: 8, flags: if large { 0x100 } else { 0 } });
+        let mut ram = FlatRam::new(0, 0x10000);
+        ram.load_words(CODE, &[lwz(4, 3, 0)]);
+        ram.load_words(DATA, &[mfspr(5, 946), mtspr(947, 5), mtspr(949, 7), mtspr(948, 8)]);
+        t.gpr[3] = ea;
+        t.gpr[7] = 0x5_0000;
+        t.gpr[8] = ea >> 23 << 7 | if large { 5 } else { 1 };
+        t.pc = CODE;
+        t.msr |= msr::DR;
+        t.step(&mut ram).unwrap();
+        assert_eq!(t.pc, 0x300);
+        t.pc = DATA;
+        t.run(&mut ram, 4).unwrap();
+        let e = t.tlb[0];
+        // A 4 KB page keeps bits 20..23 only in the index.
+        let expect = if large { ea } else { ea & !0x70_0000 };
+        assert_eq!((e.ea, e.size, e.pa), (expect & !(size - 1), size, 0x5_0000), "large: {large}");
+    }
+}
+
 /// EA 0x2000 -> 0x4000 and EA 0x3000 -> 0x9000: neighbours in effective
 /// space, apart in real memory.
 fn split_pages(t: &mut Thread) {

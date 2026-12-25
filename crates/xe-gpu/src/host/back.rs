@@ -3,7 +3,7 @@
 //! It gets everything it needs in [`Batch`]es, in order, and never looks at
 //! guest memory or registers: those have moved on by the time it draws.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -25,6 +25,10 @@ const UNIFORMS: usize = 8 << 20;
 /// Most vertex indices between submissions.
 const INDICES: usize = 4 << 20;
 const QUERIES: u32 = 1024;
+/// Most passes the card may have left to do. wgpu gives each two command
+/// buffers, and Intel's driver on Linux was seen to run out of room for those
+/// at about 8000 passes, however much memory there is.
+const PASSES: usize = 4096;
 /// Which of a draw's uniform words is the place of its first index.
 pub const FIRST: usize = 17;
 
@@ -148,6 +152,10 @@ pub(crate) struct Core {
     pub copies: Copies,
     /// Counts submissions.
     pub batch: u64,
+    /// At most how many passes were recorded since the last submission.
+    passes: usize,
+    /// Submissions the card may still be working on, and their passes.
+    unfinished: VecDeque<(SubmissionIndex, usize)>,
     /// Memory that commands in `main` write.
     pub resolved: Vec<Range<usize>>,
     /// There once a game has asked how many samples passed.
@@ -188,6 +196,8 @@ impl Core {
             pass: None,
             copies: Copies::new(MEMORY as usize),
             batch: 1,
+            passes: 0,
+            unfinished: VecDeque::new(),
             resolved: Vec::new(),
             counter: None,
             reports: Vec::new(),
@@ -300,10 +310,12 @@ impl Core {
 
     pub fn main(&mut self) -> &mut CommandEncoder {
         self.end_pass();
+        self.passes += 1;
         self.main.get_or_insert_with(|| self.card.device.create_command_encoder(&Default::default()))
     }
 
     pub fn early(&mut self) -> &mut CommandEncoder {
+        self.passes += 1;
         self.early.get_or_insert_with(|| self.card.device.create_command_encoder(&Default::default()))
     }
 
@@ -311,7 +323,8 @@ impl Core {
     /// many indices. Uniforms are only good until the next submission, so
     /// this must come before an operation makes any.
     fn room(&mut self, indices: usize) {
-        if self.uniform_data.len() * 4 > UNIFORMS - (1 << 20) || self.index_data.len() + indices > INDICES {
+        let full = self.uniform_data.len() * 4 > UNIFORMS - (1 << 20) || self.index_data.len() + indices > INDICES;
+        if full || self.passes >= PASSES / 4 {
             self.submit();
         }
     }
@@ -353,6 +366,15 @@ impl Core {
         }
         self.batch += 1;
         self.resolved.clear();
+        // A submission takes a little even without passes.
+        self.unfinished.push_back((submission, std::mem::take(&mut self.passes) + 1));
+        let mut left: usize = self.unfinished.iter().map(|u| u.1).sum();
+        while left > PASSES * 3 / 4
+            && let Some((submission, passes)) = self.unfinished.pop_front()
+        {
+            let _ = self.card.device.poll(PollType::Wait { submission_index: Some(submission), timeout: None });
+            left -= passes;
+        }
     }
 
     /// Submit, and read ranges of a buffer once everything is done.

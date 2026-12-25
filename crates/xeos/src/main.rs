@@ -29,7 +29,7 @@ USAGE:
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
                       [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
-                      [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR]
+                      [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
                       make an empty hard drive, by default 20 GB, formatted as
@@ -39,9 +39,12 @@ USAGE:
   xeos disk install FILE PACKAGE
                       copy a signed package (a game, demo or add-on from a
                       console's drive, or an .xcp) to a hard drive
+  xeos disk copy FILE PATH
+                      copy any file or folder to the root of a hard drive
 
 --rtc sets the console's clock (UTC) at power-on, by default to the computer's
 time. Runs from power-on only repeat exactly with the same --rtc.
+--eject turns the console on with the eject button instead of the power button.
 --hdd-scratch leaves the hard drive file as it is: what the console writes lasts
 until the end of the run (and goes into --save states).
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
@@ -82,7 +85,7 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--stray") {
+            if matches!(a.as_str(), "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--stray" | "--eject") {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -124,6 +127,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["disk", "create", file] => disk_create(&o, file),
         ["disk", "list", file] => disk_list(file),
         ["disk", "install", file, game] => disk_install(file, game),
+        ["disk", "copy", file, path] => xe_boot::drives::copy_in(Path::new(file), Path::new(path)),
         [] | ["help"] => {
             println!("{USAGE}");
             Ok(())
@@ -391,6 +395,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         cache: o.get("cache").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
         rtc: o.get("rtc").map(parse_time).transpose()?,
+        eject: o.get("eject").is_some(),
         ..Default::default()
     };
     for (name, v) in &o.flags {

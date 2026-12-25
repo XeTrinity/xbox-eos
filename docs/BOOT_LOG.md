@@ -2,7 +2,7 @@
 
 Findings from running a real console's boot chain, newest last. Each one is
 what the emulator observed on the user's own Corona 16MB dump (CB 13181,
-CD 13181, CF 17502), not copied from elsewhere. Offsets are into the decrypted
+CD 13181, kernel 17511), not copied from elsewhere. Offsets are into the decrypted
 loader.
 
 ## NAND format (verified)
@@ -13,6 +13,13 @@ loader.
   SMC 0x800 (len 0x3800).
 - Keyvault: RC4 over bytes 0x10.., keyed with HMAC-SHA1(CPU key, first 16
   bytes). DVD key at KV+0x100, serial at KV+0xB0.
+
+- **Update slots.** An updated console has two, 0x1_0000 apart, each with a CF and
+  the start of a CG. The older update stays in its slot, and either slot can have
+  the newer one. Byte 0x21F of the decrypted CF is the number of the update; the kernel
+  that runs comes from the slot whose number is that of the update fuses burned (a
+  digit each, from fuse row 7 on). Seen on three dumps: two Coronas and a Trinity.
+- CF: RC4 from 0x30, keyed with HMAC-SHA1(1BL key, bytes 0x20-0x2F).
 
 ## Key chain (verified)
 
@@ -131,7 +138,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   passes control to the hypervisor at its reset vector with
   HRMOR = 0x100_0000_0000 (DRAM 0, protected view).
 
-## Hypervisor (17502)
+## Hypervisor (17511)
 
 - Copies the kernel PE image through physical 0x300_0004_0000. That is
   another DRAM view, for DRAM 0x4_0000 where the kernel's 0x8004_0000 base
@@ -146,7 +153,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
 - Enters the kernel with rfid to 0x8007_8DC0, in 32-bit mode with IR, DR,
   FP and VMX on, at about 305.9 M instructions.
 
-## Kernel (17502)
+## Kernel (17511)
 
 - **Software TLB replacement.** The refill handler takes the way to replace
   from SPR 946. If that register always reads the same way, a code page and
@@ -201,7 +208,7 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   the same format. The emulated clock starts at the host's time or `--rtc`,
   and then runs with the machine, not with the host.
 
-## Flash on an eMMC chip (Corona 4GB, kernel 17489)
+## Flash on an eMMC chip (Corona 4GB, kernel 17511)
 
 Seen on the user's own dump of the chip's first 48 MB. CB, CD and the hypervisor
 only use the mapped window at 0xC800_0000 and do not notice the difference.
@@ -231,7 +238,7 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
 - **Writes** change the machine's copy and saved states, never the file. Console
   settings changed in the dashboard are gone at the next power-on.
 
-## Drives (kernel 17502)
+## Drives (kernel 17511)
 
 - **SATA.** The DVD drive is at 0xEA00_1200 (bridge interrupt 1), the hard
   drive at 0xEA00_1300 (interrupt 2).
@@ -302,3 +309,48 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   a signature that does not decrypt to anything well formed. The system update
   on the same game's disc passes with the same key, so the check itself works.
   A first entry of all ones means anyone may use the package.
+
+## Kernel 17559
+
+The newest version (November 2019). It starts to the dashboard and runs game discs
+like 17511, on the Corona 16 MB, the Corona 4 GB and the Trinity. The stand-ins look for
+their routines by shape and find them. The kernel's addresses above are those of 17511
+and differ in 17559; the routines checked in the hypervisor have not moved, but the mode page
+(0x2_50B8) is made at 0x2_4D58.
+
+The images were not dumped: xeBuild made them as type `retail` from the same consoles'
+17511 dumps and Microsoft's update. The update number has to be the one in the
+fuses, so that no new fuse is needed.
+
+## Images for a glitch chip (RGH)
+
+Seen on the images xeBuild made for the user's three consoles (type `glitch2`, 17559).
+
+- **What stops them.** CB_A (10918 on the Coronas, 9188 on the Trinity) hashes CB_B and
+  compares the result with the hash it carries, between POST 0xDA and 0xDB. CB_B is
+  changed in these images, so CB_A panics with 0xF2. On the console a chip disturbs the
+  CPU at that moment. **Stand-in:** `hle.rs` makes the result of the comparison
+  "equal", and the report says so. CB_A 13181 and 9231 of the stock images
+  do not have this code, so nothing changes for them.
+- **Coronas have a stage more.** CB_A loads a CB of 0x400 bytes (15432), which loads
+  the real CB_B (13121). It does so by a key scheme `xeos nand` does not know, so
+  the tool shows the loaders after CB_A as encrypted.
+- **CD's signature check** is the same as in stock images, but built differently: CD
+  12905 returns 0 for a valid signature and -1 for a bad one, CD 9452 and 13181 return
+  1 and 0. The stand-in goes by what the routine returns for a key of the wrong size.
+- After that nothing else is needed. The kernel, DashLaunch and the dashboard run, and so
+  do game discs. The kernel has no hard drive signature check that `hle.rs` can find, and
+  it takes the drives made here as they are.
+- **XeLL** starts instead of the kernel if the SMC says that the eject button turned the
+  console on: command 0x01 answers 0x12 instead of 0x11 (values from the Free60 wiki,
+  "SMC Command 0x01"). `--eject` does that. Stock images start as usual then.
+- **XeLL's TLB refill** (0x400 and 0x300) writes TLB_INDEX_HINT to TLB_INDEX as it is, with
+  the VA bits at 45 left zero, for 64 KB pages. So the hint has to hold the class of the
+  page that missed, and that class has to hold VA bits 20..24. It does by the hypervisor's
+  own computation, see "Software TLB".
+- XeLL then shows the fuses and keys, all as in the user's files. It looks for a network
+  for about 20 s first. **Known gap:** it calls every console "Xenon/Zephyr", because the
+  emulated CPU has the version number of the first one (PVR 0x0071_0200).
+- **Homebrew.** XeXMenu 1.2 starts from the dashboard's list of games, and Freestyle Dash
+  3.0.775 from XeXMenu or from `launch.ini` on the hard drive, which DashLaunch reads.
+  Both show the drive's files. Call of Duty 4 starts from Freestyle Dash.

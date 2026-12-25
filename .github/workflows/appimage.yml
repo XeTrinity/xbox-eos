@@ -1,0 +1,44 @@
+name: AppImage
+
+# Makes the download for Linux, when started by hand or by another workflow. To try a
+# change to how it is made, push it to a branch such as ci/appimage.
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: ["ci/**"]
+    paths:
+      - scripts/appimage*
+      - scripts/system-libraries.*
+      - .github/workflows/appimage.yml
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # What the AppImage brings comes from here, so this has only what is installed below.
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl file git patchelf pkg-config unzip xdg-utils \
+            libasound2-dev librsvg2-dev libudev-dev libwebkit2gtk-4.1-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: launcher/src-tauri
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun scripts/appimage.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: launcher/src-tauri/target/dist/xbox-eos.AppImage
+          archive: false
+          if-no-files-found: error

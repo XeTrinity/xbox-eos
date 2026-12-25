@@ -55,7 +55,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0036;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0037;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -916,6 +916,9 @@ impl Machine {
         // system calls), so only the first arrival at each stage is kept.
         if !self.stages.iter().any(|s| s.1 == st) {
             self.stages.push((self.icount, st));
+            if st == Stage::Cd {
+                hle::trust_cd_signature_checks(self);
+            }
             if st == Stage::Hypervisor {
                 hle::trust_hv_signature_checks(self);
             }

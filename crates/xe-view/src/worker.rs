@@ -192,20 +192,24 @@ pub struct Worker {
     pub meter: Arc<Mutex<Meter>>,
 }
 
+/// The console's swaps and draws up to a picture. Two with the same are one
+/// frame, looked at twice.
+pub type Drawn = (u64, u64);
+
 /// The newest picture that is complete.
 pub struct Shown {
-    screen: Mutex<Option<Arc<Screen>>>,
+    screen: Mutex<Option<(Arc<Screen>, Drawn)>>,
     /// Have the window drawn again.
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Shown {
-    fn set(&self, s: Option<Arc<Screen>>) {
+    fn set(&self, s: Option<(Arc<Screen>, Drawn)>) {
         *self.screen.lock().unwrap() = s;
         (self.repaint)();
     }
 
-    pub fn get(&self) -> Option<Arc<Screen>> {
+    pub fn get(&self) -> Option<(Arc<Screen>, Drawn)> {
         self.screen.lock().unwrap().clone()
     }
 }
@@ -240,8 +244,8 @@ struct Session {
     mips_history: Vec<f32>,
     /// Pictures on the graphics card. Nobody else has those that are free.
     pictures: Vec<Arc<Screen>>,
-    /// Swaps and draws at the last [`Session::picture`].
-    drawn: (u64, u64),
+    /// At the last [`Session::picture`].
+    drawn: Drawn,
     fps: f32,
     speed: f32,
     message: String,
@@ -273,19 +277,17 @@ fn start(cfg: &Config) -> Result<Session, String> {
 }
 
 impl Session {
-    /// Show the front buffer if it is a new one, without a trip through
-    /// memory if there is a card.
+    /// Show the front buffer, without a trip through memory if there is a
+    /// card. It can change without a swap or a draw: XeLL writes its text
+    /// straight into it.
     fn picture(&mut self, shown: &Arc<Shown>) {
         let soc = &mut self.m.soc;
-        let drawn = (soc.gpu.swaps, soc.gpu.draws);
-        if drawn == self.drawn {
-            return;
-        }
         let Some(f) = &soc.gpu.front() else { return };
+        let drawn = (soc.gpu.swaps, soc.gpu.draws);
         self.drawn = drawn;
         let Some(card) = soc.gpu.renderer.card() else {
             let picture = Picture::Rgba(f.read(&soc.ram));
-            return shown.set(Some(Arc::new(Screen { width: f.width, height: f.height, picture })));
+            return shown.set(Some((Arc::new(Screen { width: f.width, height: f.height, picture }), drawn)));
         };
         self.pictures.retain(|s| (s.width, s.height) == (f.width, f.height));
         let free = self.pictures.iter().find(|s| Arc::strong_count(s) == 1).cloned();
@@ -307,7 +309,7 @@ impl Session {
         });
         let (done, shown) = (next.clone(), shown.clone());
         if let Picture::Card(view) = &next.picture {
-            soc.gpu.renderer.show(f, &soc.ram, view, move || shown.set(Some(done)));
+            soc.gpu.renderer.show(f, &soc.ram, view, move || shown.set(Some((done, drawn))));
         }
     }
 }

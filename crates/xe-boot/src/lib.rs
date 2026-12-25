@@ -43,6 +43,9 @@ pub struct BootConfig {
     /// The clock at power-on in Unix milliseconds; the host's time if not set.
     /// The same time gives the same run.
     pub rtc: Option<u64>,
+    /// Turn the console on with the eject button. Images for a glitch chip
+    /// start XeLL then.
+    pub eject: bool,
 }
 
 impl Default for BootConfig {
@@ -59,6 +62,7 @@ impl Default for BootConfig {
             disc: None,
             cache: None,
             rtc: None,
+            eject: false,
         }
     }
 }
@@ -85,7 +89,7 @@ impl BootConfig {
 pub struct Prepared {
     pub machine: Machine,
     pub notes: Vec<String>,
-    /// e.g. "CB 13181 / CD 13181, kernel update 17502".
+    /// e.g. "CB 13181 / CB 13181 / CD 13181 / CF 17511".
     pub chain: String,
 }
 
@@ -149,7 +153,13 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     }
     let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
     let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
-    let chain = n.chain.loaders.iter().map(|l| format!("{} {}", l.header.name(), l.header.build)).collect::<Vec<_>>().join(" / ");
+    let chain = n
+        .chain
+        .in_use(fuses::updates(&rows))
+        .iter()
+        .map(|l| format!("{} {}", l.header.name(), l.header.build))
+        .collect::<Vec<_>>()
+        .join(" / ");
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;
@@ -159,6 +169,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     soc.smc.set_clock(cfg.rtc.unwrap_or(now));
+    soc.smc.by_eject = cfg.eject;
     if let Some(sp) = &n.image.spare {
         soc.nand_spare = sp.clone();
     }
@@ -195,14 +206,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     let key = cb.key.ok_or("CB has no key")?;
     let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
     xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
-    if keys.rom_pubkey.is_none() {
-        let cd = n.chain.loaders.iter().find(|l| l.header.name() == "CD").and_then(|l| l.decrypted.as_ref());
-        match cd.map(|cd| xe_machine::hle::trust_cd_signature_checks(&mut m, cd)) {
-            Some(Ok(pc)) => notes.push(format!("HLE: no rom_pubkey in keys.toml; CD's ROM-key signature check at {pc:#x} will be trusted")),
-            Some(Err(e)) => notes.push(format!("warning: {e}")),
-            None => {}
-        }
-    }
+    xe_machine::hle::glitch_cb_b_check(&mut m, dec);
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
     Ok(Prepared { machine: m, notes, chain })
