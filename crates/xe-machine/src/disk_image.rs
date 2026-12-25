@@ -88,13 +88,16 @@ pub fn on_disk(path: &Path) -> Result<u64> {
 impl DiskImage {
     /// Make a blank drive. Never replaces a file.
     pub fn create(path: &Path, sectors: u64) -> Result<()> {
-        let sectors = sectors & !(CHUNK / SECTOR as u64 - 1);
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        if let Err(e) = make_sparse(&file) {
-            drop(file);
+        let made = Self::fill(file, sectors & !(CHUNK / SECTOR as u64 - 1));
+        if made.is_err() {
             let _ = std::fs::remove_file(path);
-            return Err(e);
         }
+        made
+    }
+
+    fn fill(file: File, sectors: u64) -> Result<()> {
+        make_sparse(&file)?;
         file.set_len(sectors * SECTOR as u64 + TRAILER)?;
         let id = unique();
         let serial = format!("EOS{id:017x}").into_bytes().try_into().unwrap();

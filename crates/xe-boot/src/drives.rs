@@ -95,14 +95,14 @@ pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
     all
 }
 
+fn images(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flat_map(|d| d.flatten().map(|e| e.path()));
+    files.filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("img")))
+}
+
 /// The drives in the user's folder.
 fn beside(home: &Path) -> Vec<PathBuf> {
-    [home.to_path_buf(), usual_folder(home)]
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flat_map(|d| d.flatten().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("img")))
-        .collect()
+    images(home).chain(images(&usual_folder(home))).collect()
 }
 
 fn known(home: &Path, s: &Settings) -> Vec<PathBuf> {
@@ -191,13 +191,16 @@ pub fn make(folder: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
         ErrorKind::Unsupported => format!("{}: {e}. Choose a folder on a disk with NTFS.", folder.display()),
         _ => format!("{}: {e}", path.display()),
     })?;
-    DiskImage::open(&path, false).and_then(|mut d| fatx::format(&mut d)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = DiskImage::open(&path, false).and_then(|mut d| fatx::format(&mut d)) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{}: {e}", path.display()));
+    }
     Ok(path)
 }
 
 /// Give a new console a hard drive, if there is none around.
 pub fn make_first(home: &Path) -> Result<(), String> {
-    if Settings::load(home).0.drive.is_some() || usual_folder(home).exists() {
+    if Settings::load(home).0.drive.is_some() || images(&usual_folder(home)).next().is_some() {
         return Ok(());
     }
     let drive = make(&usual_folder(home), "Hard drive", USUAL)?;
@@ -455,6 +458,16 @@ mod tests {
         Settings::change(&home, |s| s.attach(&home, None)).unwrap();
         make_first(&home).unwrap();
         assert_eq!(Settings::load(&home).0.drive, None, "taking it out is a choice");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_first_drive_that_failed_is_made_the_next_time() {
+        let home = folder("first-drive-again");
+        // What a try that could not make the drive leaves.
+        std::fs::create_dir_all(usual_folder(&home)).unwrap();
+        make_first(&home).unwrap();
+        assert!(matches!(&look(&home, &Settings::load(&home).0, false)[..], [Drive { attached: true, state: State::Ready { .. }, .. }]));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
