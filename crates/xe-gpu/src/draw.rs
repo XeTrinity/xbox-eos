@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
 
-use crate::edram::{Edram, Surface};
+use crate::edram::{Edram, Surface, TILES};
 use crate::fetch::{Image, Texture, tiled_2d, tiled_3d};
 use crate::format::{self, Endian, target};
-use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, V, export};
+use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, export, lanes};
+use crate::simd::quad::{Edge, Plane, Words};
 use crate::simd::{self, F};
 
 pub(crate) mod reg {
@@ -222,14 +223,15 @@ impl Part {
         }
     }
 
-    /// The triangles in a band, in the order they were drawn.
-    fn band(&self, band: usize) -> impl Iterator<Item = &Triangle> {
-        let n = band.wrapping_sub(self.band);
+    /// The triangles in a band, or all, in the order they were drawn.
+    fn band(&self, band: Option<usize>) -> impl Iterator<Item = &Triangle> {
+        let all = if band.is_none() { &self.triangles[..] } else { &[] };
+        let n = band.map_or(usize::MAX, |b| b.wrapping_sub(self.band));
         let range = match self.starts.get(n..).unwrap_or(&[]) {
             [from, to, ..] => *from as usize..*to as usize,
             _ => 0..0,
         };
-        self.order[range].iter().map(|&n| &self.triangles[n as usize])
+        all.iter().chain(self.order[range].iter().map(|&n| &self.triangles[n as usize]))
     }
 }
 
@@ -237,6 +239,11 @@ impl Part {
 struct Geometry {
     vertices: Vertices,
     parts: Vec<Part>,
+    /// Where samples are, by their number.
+    offsets: [(i64, i64); 4],
+    /// Two of the surfaces share tiles, so the order in which samples are
+    /// tested and written shows.
+    overlap: bool,
 }
 
 /// A texture kept from one draw to the next.
@@ -300,44 +307,51 @@ impl std::fmt::Debug for Renderer {
     }
 }
 
-struct Shape<'a> {
+impl Triangle {
+    /// Barycentric weight of a corner at each pixel centre of a quad.
+    fn weight(&self, corner: usize, x: i32, y: i32) -> Plane {
+        let (a, b, c) = self.edges[corner];
+        Plane::new(x, y, [a as f64 * ONE as f64, b as f64 * ONE as f64, c as f64], self.inv)
+    }
+
+    /// Depth of a sample that is this far from the pixel centre, as a plane.
+    fn depth(&self, (x, y): (i64, i64)) -> [f64; 3] {
+        let mut p = [0.0; 3];
+        for (&z, &(a, b, c)) in self.z.iter().zip(&self.edges) {
+            for (p, k) in p.iter_mut().zip([a as f64 * ONE as f64, b as f64 * ONE as f64, (c + a * x + b * y) as f64]) {
+                *p += z as f64 * k;
+            }
+        }
+        p
+    }
+}
+
+/// Pixels of a triangle waiting to be shaded.
+struct Quad<'a> {
     t: &'a Triangle,
     /// Interpolators of the corners.
     values: [&'a [[f32; 4]]; 3],
-    /// Sample positions relative to the pixel centre.
-    offsets: [(i64, i64); 4],
+    x: i32,
+    y: i32,
+    /// For each sample the pixels where it is covered, a bit each.
+    cover: [u8; 4],
 }
 
-impl Shape<'_> {
-    /// Barycentric weights at each pixel centre.
-    fn weights(&self, x: &[i32; LANES], y: &[i32; LANES]) -> [F; 3] {
-        self.t.edges.map(|(a, b, c)| F::plane(x, y, a as f64 * 256.0, b as f64 * 256.0, c as f64, self.t.inv))
-    }
+/// Quads that are shaded together.
+const QUADS: usize = LANES / QUAD;
 
-    /// Depth at sample `n` of each pixel.
-    fn depth(&self, x: &[i32; LANES], y: &[i32; LANES], n: usize) -> V {
-        let off = self.offsets[n];
-        let mut p = [0.0; 3];
-        for (&vz, e) in self.t.z.iter().zip(&self.t.edges) {
-            let c = e.2 + e.0 * off.0 + e.1 * off.1;
-            for (p, k) in p.iter_mut().zip([e.0 as f64 * 256.0, e.1 as f64 * 256.0, c as f64]) {
-                *p += vz as f64 * k;
-            }
-        }
-        let mut z = [0.0; LANES];
-        F::plane(x, y, p[0], p[1], p[2], self.t.inv).store(&mut z);
-        z
-    }
+/// What each thread draws with.
+struct Worker<'a> {
+    state: Box<State>,
+    quads: Vec<Quad<'a>>,
+    /// Samples that passed the depth and stencil tests.
+    passed: u32,
 }
 
-/// Quads of one triangle waiting to be shaded together.
-#[derive(Default)]
-struct Batch {
-    len: usize,
-    x: [i32; LANES],
-    y: [i32; LANES],
-    /// Samples covered, a bit each.
-    cover: [u8; LANES],
+impl Default for Worker<'_> {
+    fn default() -> Self {
+        Worker { state: Default::default(), quads: Vec::with_capacity(QUADS), passed: 0 }
+    }
 }
 
 /// One draw waiting for its turn, with the rendering state decoded from the
@@ -362,6 +376,42 @@ struct Job {
     colors: [Option<Color>; 4],
     alpha_test: Option<(u32, f32)>,
     alpha_to_mask: bool,
+    /// The shader sets the depth.
+    moves: bool,
+    /// The shader has a say in which samples are drawn or how deep they are.
+    late: bool,
+    /// What is drawn depends on what was there.
+    mixes: bool,
+}
+
+impl Job {
+    /// Sample positions relative to the pixel centre, in 1/256 pixels.
+    fn offsets(&self) -> [(i64, i64); 4] {
+        std::array::from_fn(|n| {
+            let (x, y) = (n as i64 & ((1 << self.msaa.0) - 1), n as i64 >> self.msaa.0);
+            let off = |i: i64, log: u32| if log == 0 { 0 } else { (2 * i - 1) * ONE / 4 };
+            (off(x, self.msaa.0), off(y, self.msaa.1))
+        })
+    }
+
+    fn surfaces(&self) -> impl Iterator<Item = Surface> {
+        self.depth.iter().map(|d| d.surface).chain(self.colors.iter().flatten().map(|c| c.surface))
+    }
+
+    /// Whether any two of `surfaces`, or the ends of one, share tiles in the
+    /// `bands`.
+    fn overlaps(&self, surfaces: impl Iterator<Item = Surface>, bands: &Range<usize>) -> bool {
+        let row = |band: usize| (band as u32 * BAND as u32) << self.msaa.1;
+        let tiles: Vec<(u32, u32)> = surfaces.map(|s| s.tiles(row(bands.start)..row(bands.end))).collect();
+        let apart = |a: (u32, u32), b: (u32, u32)| (b.0 + TILES - a.0) % TILES >= a.1 && (a.0 + TILES - b.0) % TILES >= b.1;
+        (0..tiles.len()).any(|n| tiles[n].1 > TILES || tiles[..n].iter().any(|&t| !apart(t, tiles[n])))
+    }
+}
+
+/// The bands that have triangles.
+fn bands<'a>(parts: impl Iterator<Item = &'a Part>) -> Range<usize> {
+    let used = parts.filter(|p| !p.order.is_empty()).map(|p| p.band..p.band + p.starts.len() - 1);
+    used.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)).unwrap_or(0..0)
 }
 
 #[derive(Clone, Copy)]
@@ -370,10 +420,16 @@ struct Color {
     format: u32,
     /// Mask of stored bits the draw may change.
     keep: u64,
-    write: bool,
     blend: u32,
     constant: [f32; 4],
     scale: f32,
+}
+
+impl Color {
+    /// One, zero, add: a plain write.
+    fn plain(&self) -> bool {
+        self.blend & 0x1FFF_1FFF == 0x0001_0001
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +444,54 @@ struct Depth {
 /// Comparison functions shared by depth, stencil and alpha tests.
 fn compare<T: PartialOrd>(func: u32, a: T, b: T) -> bool {
     func & 1 != 0 && a < b || func & 2 != 0 && a == b || func & 4 != 0 && a > b
+}
+
+/// [`compare`] for each pixel of a quad.
+fn compare_quad(func: u32, a: Words, b: Words) -> Words {
+    let on = |bit: u32| Words::splat(if func & bit != 0 { !0 } else { 0 });
+    let less = Words::and(on(1), Words::gt(b, a));
+    let equal = Words::and(on(2), Words::eq(a, b));
+    Words::or(Words::or(less, equal), Words::and(on(4), Words::gt(a, b)))
+}
+
+impl Depth {
+    /// Test a sample of each pixel of a quad: what to store, and the pixels
+    /// that pass.
+    fn test(&self, old: Words, z: Plane, back: bool) -> (Words, Words) {
+        let c = self.control;
+        let byte = Words::splat(0xFF);
+        let (old_z, old_s) = (Words::down8(old), Words::and(old, byte));
+        let new_z = if self.float { z.float24() } else { z.unorm24() };
+        let z_ok = if c & 2 == 0 { Words::splat(!0) } else { compare_quad(bits(c, 4, 3), new_z, old_z) };
+        let (mut pass, mut stencil) = (z_ok, old_s);
+        if c & 1 != 0 {
+            let (refs, at) = if back && c & 0x80 != 0 { (self.back, 20) } else { (self.front, 8) };
+            let [r, mask, write] = [0, 8, 16].map(|at| Words::splat(refs >> at & 0xFF));
+            let s_ok = compare_quad(bits(c, at, 3), Words::and(r, mask), Words::and(old_s, mask));
+            let one = Words::splat(1);
+            let op = |at: u32| match bits(c, at, 3) {
+                1 => Words::splat(0),
+                2 => r,
+                3 => Words::min(Words::add(old_s, one), byte),
+                4 => Words::max(Words::sub(old_s, one), Words::splat(0)),
+                5 => Words::sub(byte, old_s),
+                6 => Words::and(Words::add(old_s, one), byte),
+                7 => Words::and(Words::sub(old_s, one), byte),
+                _ => old_s,
+            };
+            let new = Words::select(s_ok, Words::select(z_ok, op(at + 6), op(at + 9)), op(at + 3));
+            stencil = Words::or(Words::without(write, old_s), Words::and(new, write));
+            pass = Words::and(z_ok, s_ok);
+        }
+        let depth = if c & 6 == 6 { Words::select(pass, new_z, old_z) } else { old_z };
+        (Words::or(Words::up8(depth), stencil), pass)
+    }
+
+    /// Whether what fails the test now would also fail it after more of the
+    /// same draw. Only then may it be dropped without being shaded.
+    fn settles(&self) -> bool {
+        self.control & 3 == 2 && bits(self.control, 4, 3) != 5
+    }
 }
 
 impl Renderer {
@@ -470,43 +574,47 @@ impl Renderer {
             self.note(format!("primitive type {prim}"));
             return;
         }
-        let ptex = self.textures(regs, &ps, ram);
         let scissor = scissor(regs);
         if scissor[0] >= scissor[2] || scissor[1] >= scissor[3] {
             return;
         }
         let msaa = msaa(regs);
+        let moves = color_only && ps.exports >> export::DEPTH & 1 != 0;
+        let (mut colors, mut alpha_test, mut alpha_to_mask, mut late) = ([None; 4], None, false, moves);
+        if color_only {
+            colors = std::array::from_fn(|n| color_state(regs, n, msaa, ps.exports));
+            let cc = regs[reg::COLORCONTROL];
+            alpha_test = (cc & 8 != 0 && cc & 7 != 7).then_some((cc & 7, f32::from_bits(regs[reg::ALPHA_REF])));
+            alpha_to_mask = cc & 16 != 0;
+            late |= ps.kills || alpha_test.is_some() || alpha_to_mask;
+        }
+        let ps = Some(ps).filter(|_| late || colors.iter().any(Option::is_some));
+        let ptex = ps.as_ref().map_or(Vec::new(), |ps| self.textures(regs, ps, ram));
         let mut kept = self.spare.pop().unwrap_or_else(|| vec![0; reg::SHADER_END]);
         for r in KEPT {
             kept[r.clone()].copy_from_slice(&regs[r]);
         }
-        let mut s = Job {
+        let s = Job {
             regs: kept,
             vs,
             vertex_textures: vtex,
             prim,
             indices,
             textures: ptex,
-            ps: Some(ps.clone()),
-            interps: (bits(regs[reg::PROGRAM_CNTL], 20, 4) as usize + 1).min(INTERPS),
+            interps: if ps.is_some() { (bits(regs[reg::PROGRAM_CNTL], 20, 4) as usize + 1).min(INTERPS) } else { 0 },
+            ps,
             flat: !regs[reg::INTERPOLATOR_CNTL] & 0xFFFF,
             param_gen: (regs[reg::PROGRAM_CNTL] >> 18 & 1 != 0).then_some(bits(regs[reg::CONTEXT_MISC], 8, 8) as usize & 63),
             clip: scissor,
             msaa,
             depth: depth_state(regs, msaa),
-            colors: [None; 4],
-            alpha_test: None,
-            alpha_to_mask: false,
+            colors,
+            alpha_test,
+            alpha_to_mask,
+            moves,
+            late,
+            mixes: colors.iter().flatten().any(|c| !c.plain() || c.keep != 0),
         };
-        if color_only {
-            s.colors = std::array::from_fn(|n| color_state(regs, n, msaa, ps.exports));
-            let cc = regs[reg::COLORCONTROL];
-            s.alpha_test = (cc & 8 != 0 && cc & 7 != 7).then_some((cc & 7, f32::from_bits(regs[reg::ALPHA_REF])));
-            s.alpha_to_mask = cc & 16 != 0;
-        } else {
-            s.ps = None;
-            s.interps = 0;
-        }
         let surfaces = [reg::SURFACE_INFO, reg::DEPTH_INFO, reg::COLOR_INFO[0], reg::COLOR_INFO[1], reg::COLOR_INFO[2], reg::COLOR_INFO[3]];
         let surfaces = surfaces.map(|r| regs[r]);
         if surfaces != self.surfaces || self.queue.len() >= 256 {
@@ -540,209 +648,245 @@ impl Renderer {
             self.pool.install(|| jobs.par_iter().with_max_len(1).map(|s| s.geometry(ram)).collect())
         };
         let parts = || shapes.iter().flat_map(|g| &g.parts);
-        let first = parts().filter(|p| !p.order.is_empty()).map(|p| p.band).min().unwrap_or(0);
-        let end = parts().map(|p| p.band + p.starts.len() - 1).max().unwrap_or(0);
-        let band = |state: &mut Box<State>, n: usize| {
+        let bands = bands(parts());
+        // Tiles that are in one band of one surface and in another band of
+        // another would be drawn to by two threads.
+        let mut surfaces: Vec<Surface> = jobs.iter().flat_map(Job::surfaces).collect();
+        surfaces.sort_unstable_by_key(|s| (s.base, s.words));
+        surfaces.dedup_by_key(|s| (s.base, s.words));
+        let shared = jobs.first().is_some_and(|s| s.overlaps(surfaces.into_iter(), &bands));
+        // Draw one band, or everything.
+        let band = |n: Option<usize>| {
+            let rows = n.map_or(0..i32::MAX, |n| n as i32 * BAND..(n as i32 + 1) * BAND);
+            let mut w = Worker::default();
             for (s, g) in jobs.iter().zip(&shapes) {
                 let mut ready = false;
                 let env = Env { regs: &s.regs, ram, textures: &s.textures };
                 for p in &g.parts {
                     for t in p.band(n) {
                         if let (false, Some(ps)) = (ready, &s.ps) {
-                            state.prepare(ps, &env);
+                            // A shader that reads what it never wrote finds the
+                            // same there in every run.
+                            w.state.r = [Default::default(); 64];
+                            w.state.out = Default::default();
+                            w.state.prepare(ps, &env);
                         }
                         ready = true;
-                        self.triangle(s, &env, g, p, t, n as i32 * BAND, state);
+                        self.triangle(s, &env, g, p, t, &rows, &mut w);
+                        if g.overlap {
+                            self.shade(s, &env, &mut w, true);
+                        }
                     }
                 }
+                self.shade(s, &env, &mut w, s.late);
             }
+            self.passed.fetch_add(w.passed, Relaxed);
         };
         let area = |t: &Triangle| (t.bounds[2] - t.bounds[0]) as i64 * (t.bounds[3] - t.bounds[1]) as i64;
-        if end - first.min(end) < 2 || parts().flat_map(|p| &p.triangles).map(area).sum::<i64>() < 4096 {
-            let mut state = Default::default();
-            (first..end).for_each(|n| band(&mut state, n));
+        if shared {
+            band(None);
+        } else if bands.len() < 2 || parts().flat_map(|p| &p.triangles).map(area).sum::<i64>() < 4096 {
+            bands.for_each(|n| band(Some(n)));
         } else {
-            self.pool.install(|| (first..end).into_par_iter().with_max_len(1).for_each_init(Box::<State>::default, band));
+            self.pool.install(|| bands.into_par_iter().with_max_len(1).for_each(|n| band(Some(n))));
         }
         self.spare.extend(jobs.drain(..).map(|s| s.regs));
         self.queue = jobs;
     }
 
-    /// Rasterize the part of a triangle in the band from row `top`.
+    /// Rasterize the part of a triangle in some rows.
     #[allow(clippy::too_many_arguments)]
-    fn triangle(&self, s: &Job, env: &Env, g: &Geometry, part: &Part, t: &Triangle, top: i32, state: &mut State) {
-        let mut b = t.bounds;
-        b[1] = b[1].max(top);
-        b[3] = b[3].min(top + BAND);
-        let edges = t.edges;
+    fn triangle<'a>(&self, s: &Job, env: &Env, g: &'a Geometry, part: &'a Part, t: &'a Triangle, rows: &Range<i32>, w: &mut Worker<'a>) {
+        let b = [t.bounds[0], t.bounds[1].max(rows.start), t.bounds[2], t.bounds[3].min(rows.end)];
+        let late = s.late || g.overlap;
         // Top edges and left edges own the samples that fall on them.
-        let least = edges.map(|(a, b, _)| if a > 0 || a == 0 && b > 0 { 0 } else { 1 });
+        let edges = t.edges.map(|(a, b, c)| (a * ONE, b * ONE, if a > 0 || a == 0 && b > 0 { c } else { c - 1 }));
         let samples = 1usize << (s.msaa.0 + s.msaa.1);
-        let offsets: [(i64, i64); 4] = std::array::from_fn(|n| {
-            let (x, y) = (n as i64 & ((1 << s.msaa.0) - 1), n as i64 >> s.msaa.0);
-            let off = |i: i64, log: u32| if log == 0 { 0 } else { (2 * i - 1) * ONE / 4 };
-            (off(x, s.msaa.0), off(y, s.msaa.1))
-        });
         // What each sample of a quad adds to the edge values at its first
-        // pixel, and the range those span.
-        let steps: [[[i64; 4]; QUAD]; 3] = edges.map(|(a, b, _)| {
-            std::array::from_fn(|i| {
-                std::array::from_fn(|n| {
-                    let (ox, oy) = offsets[n % samples];
-                    a * ((i as i64 & 1) * ONE + ox) + b * ((i as i64 >> 1) * ONE + oy)
-                })
+        // pixel.
+        let steps: [[Edge; 3]; 4] = std::array::from_fn(|n| {
+            let (ox, oy) = g.offsets[n];
+            std::array::from_fn(|e| {
+                let (a, b, _) = edges[e];
+                let first = t.edges[e].0 * ox + t.edges[e].1 * oy;
+                Edge::new([first, first + a, first + b, first + a + b])
             })
         });
-        let low = steps.map(|e| e.into_iter().flatten().min().unwrap());
-        let high = steps.map(|e| e.into_iter().flatten().max().unwrap());
-        let all = (1u8 << samples) - 1;
-        let shape = Shape { t, values: t.v.map(|n| g.values(part, n)), offsets };
-        let mut batch = Batch::default();
-        for qy in (b[1] & !1..b[3]).step_by(2) {
+        let across = edges.map(|(a, ..)| Edge::new([2 * a; QUAD]));
+        let depths: [[f64; 3]; 4] =
+            std::array::from_fn(|n| if n < samples && s.depth.is_some() { t.depth(g.offsets[n]) } else { [0.0; 3] });
+        let values = t.v.map(|n| g.values(part, n));
+        // For wide triangles, how much the samples of a quad can add at most.
+        let high = (b[2] - b[0] > 16).then(|| {
+            let far = |v: i64, log: u32| v.max(0) + if log == 0 { 0 } else { v.abs() / 4 };
+            edges.map(|(a, b, _)| far(a, s.msaa.0) + far(b, s.msaa.1))
+        });
+        for y in (b[1] & !1..b[3]).step_by(2) {
             // The quads of this row that every edge might let through.
             let (mut from, mut to) = ((b[0] >> 1) as i64, ((b[2] + 1) >> 1) as i64);
-            for n in 0..3 {
-                let (step, room) = (2 * ONE * edges[n].0, edges[n].1 * qy as i64 * ONE + edges[n].2 + high[n] - least[n]);
-                match step.signum() {
-                    1 => from = from.max(-room.div_euclid(step)),
-                    -1 => to = to.min(room.div_euclid(-step) + 1),
+            for (&(a, b, c), high) in edges.iter().zip(high.iter().flatten()) {
+                let room = b * y as i64 + c + high;
+                match a.signum() {
+                    1 => from = from.max(-room.div_euclid(2 * a)),
+                    -1 => to = to.min(room.div_euclid(-2 * a) + 1),
                     _ if room < 0 => to = from,
                     _ => {}
                 }
             }
-            for qx in from..to {
-                let qx = 2 * qx as i32;
-                let at: [i64; 3] =
-                    std::array::from_fn(|n| edges[n].0 * qx as i64 * ONE + edges[n].1 * qy as i64 * ONE + edges[n].2 - least[n]);
-                let mut cover = [all; QUAD];
-                if (0..3).any(|n| at[n] + low[n] < 0) {
-                    for (i, c) in cover.iter_mut().enumerate() {
-                        *c = (0..samples).fold(0, |m, k| m | ((0..3).all(|n| at[n] + steps[n][i][k] >= 0) as u8) << k);
-                    }
+            let mut at = edges.map(|(a, b, c)| Edge::new([2 * a * from + b * y as i64 + c; QUAD]));
+            let rows = if y < b[1] { 0b1100 } else { 15 } & if y + 1 >= b[3] { 0b0011 } else { 15 };
+            for x in from..to {
+                let x = 2 * x as i32;
+                let here = at;
+                at = std::array::from_fn(|e| here[e].add(across[e]));
+                let inside = rows & if x < b[0] { 0b1010 } else { 15 } & if x + 1 >= b[2] { 0b0101 } else { 15 };
+                let mut cover = [0; 4];
+                for n in 0..samples {
+                    cover[n] = Edge::inside(std::array::from_fn(|e| here[e].add(steps[n][e]))) & inside;
                 }
-                for (i, c) in cover.iter_mut().enumerate() {
-                    let (x, y) = (qx + (i as i32 & 1), qy + (i as i32 >> 1));
-                    if x < b[0] || x >= b[2] || y < b[1] || y >= b[3] {
-                        *c = 0;
-                    }
-                }
-                if cover == [0; QUAD] {
+                if cover == [0; 4] {
                     continue;
                 }
-                for (i, &c) in cover.iter().enumerate() {
-                    batch.x[batch.len + i] = qx + (i as i32 & 1);
-                    batch.y[batch.len + i] = qy + (i as i32 >> 1);
-                    batch.cover[batch.len + i] = c;
+                if let Some(d) = s.depth.as_ref().filter(|d| !late || !g.overlap && !s.moves && d.settles()) {
+                    let place = d.surface.quad(x as u32, y as u32, s.msaa);
+                    for n in 0..samples {
+                        if cover[n] != 0 {
+                            let z = Plane::new(x, y, depths[n], t.inv);
+                            cover[n] = self.depth_test(d, place(n), z, t.back, cover[n], !late);
+                        }
+                    }
                 }
-                batch.len += QUAD;
-                if batch.len == LANES {
-                    self.shade(s, env, &shape, &mut batch, state);
+                if !late {
+                    w.passed += u32::from_ne_bytes(cover).count_ones();
+                }
+                if cover == [0; 4] || s.ps.is_none() && !late {
+                    continue;
+                }
+                if s.mixes && w.quads.iter().any(|q| (q.x, q.y) == (x, y)) {
+                    self.shade(s, env, w, late);
+                }
+                w.quads.push(Quad { t, values, x, y, cover });
+                if w.quads.len() == QUADS {
+                    self.shade(s, env, w, late);
                 }
             }
-        }
-        if batch.len > 0 {
-            self.shade(s, env, &shape, &mut batch, state);
         }
     }
 
-    /// Shade the pixels collected in `batch` and merge them into the targets.
-    fn shade(&self, s: &Job, env: &Env, shape: &Shape, batch: &mut Batch, state: &mut State) {
-        let live = ((1u32 << batch.len) - 1) as Mask;
-        let (t, cover) = (shape.t, &mut batch.cover);
-        let mut depth = None;
+    /// Shade the pixels collected and merge them into the targets, after the
+    /// depth test when they are `late` for it.
+    fn shade(&self, s: &Job, env: &Env, w: &mut Worker, late: bool) {
+        let Worker { state, quads, passed } = w;
+        let Some(first) = quads.first() else { return };
+        // The lanes of missing quads run along and are ignored.
+        let quad: [&Quad; QUADS] = std::array::from_fn(|n| quads.get(n).unwrap_or(first));
+        let live = ((1u32 << (QUAD * quads.len())) - 1) as Mask;
+        let mut keep = live;
         if let Some(ps) = &s.ps {
-            let w = shape.weights(&batch.x, &batch.y);
-            let persp: [F; 3] = std::array::from_fn(|n| w[n] * F::splat(t.rhw[n]));
+            let w: [F; 3] = std::array::from_fn(|e| F::quads(quad.map(|q| q.t.weight(e, q.x, q.y))));
+            let persp: [F; 3] = std::array::from_fn(|e| w[e] * F::quads(quad.map(|q| Plane::splat(q.t.rhw[e]))));
             let sum = F::splat(1.0) / (persp[0] + persp[1] + persp[2]);
             for n in 0..s.interps {
-                for c in 0..4 {
-                    let v = shape.values.map(|v| F::splat(v[n][c]));
-                    let mixed = if s.flat >> n & 1 != 0 { v[0] } else { (v[0] * persp[0] + v[1] * persp[1] + v[2] * persp[2]) * sum };
-                    mixed.store(&mut state.r[n][c]);
+                let corner = |e: usize| F::spread(quad.map(|q| &q.values[e][n]));
+                if s.flat >> n & 1 != 0 {
+                    corner(0).iter().zip(&mut state.r[n]).for_each(|(v, r)| v.store(r));
+                    continue;
+                }
+                let v = [corner(0), corner(1), corner(2)];
+                for (c, r) in state.r[n].iter_mut().enumerate() {
+                    ((v[0][c] * persp[0] + v[1][c] * persp[1] + v[2][c] * persp[2]) * sum).store(r);
                 }
             }
             if let Some(n) = s.param_gen {
-                // Position with the facing and point flags in the signs.
-                let place = |v: &[i32; LANES], minus: bool| v.map(|v| if minus { -(v as f32) } else { v as f32 });
-                let st = match t.sprite {
-                    0 => [F::splat(0.0); 2],
-                    1 => [w[1] + w[2], w[2]],
-                    _ => [w[1], w[1] + w[2]],
-                };
-                state.r[n][0] = place(&batch.x, t.back);
-                state.r[n][1] = place(&batch.y, t.sprite != 0);
-                st[0].store(&mut state.r[n][2]);
-                st[1].store(&mut state.r[n][3]);
+                let mut weight = [[0.0; LANES]; 2];
+                w[1].store(&mut weight[0]);
+                w[2].store(&mut weight[1]);
+                for i in 0..LANES {
+                    let (q, near, far) = (quad[i / QUAD], weight[0][i], weight[1][i]);
+                    // Position with the facing and point flags in the signs.
+                    let sign = |v: usize, minus: bool| if minus { -(v as f32) } else { v as f32 };
+                    let st = match q.t.sprite {
+                        0 => [0.0; 2],
+                        1 => [near + far, far],
+                        _ => [near, near + far],
+                    };
+                    let v = [sign(q.x as usize + (i & 1), q.t.back), sign(q.y as usize + (i >> 1 & 1), q.t.sprite != 0), st[0], st[1]];
+                    state.r[n].iter_mut().zip(v).for_each(|(r, v)| r[i] = v);
+                }
             }
             state.run(ps, env, live);
-            for i in 0..batch.len {
-                if state.killed >> i & 1 != 0 {
-                    cover[i] = 0;
-                }
-                if let Some((func, r)) = s.alpha_test
-                    && !compare(func, state.out[0][3][i], r)
-                {
-                    cover[i] = 0;
-                }
-                if s.alpha_to_mask {
-                    let samples = 1u32 << (s.msaa.0 + s.msaa.1);
-                    let n = (state.out[0][3][i].clamp(0.0, 1.0) * samples as f32 + 0.5) as u32;
-                    cover[i] &= (1u32 << n).wrapping_sub(1) as u8;
-                }
+            keep &= !state.killed;
+            if let Some((func, r)) = s.alpha_test {
+                keep &= lanes(|i| compare(func, state.out[0][3][i], r));
             }
-            depth = (ps.exports >> export::DEPTH & 1 != 0).then_some(state.depth);
         }
-        for n in 0..1usize << (s.msaa.0 + s.msaa.1) {
-            let mut mask: Mask = 0;
-            for i in 0..batch.len {
-                mask |= ((cover[i] >> n & 1) as Mask) << i;
+        let samples = 1usize << (s.msaa.0 + s.msaa.1);
+        for n in 0..samples {
+            let mut mask = keep & quads.iter().enumerate().fold(0, |m, (k, q)| m | (q.cover[n] as Mask) << (QUAD * k));
+            if s.alpha_to_mask {
+                mask &= lanes(|i| (state.out[0][3][i].clamp(0.0, 1.0) * samples as f32 + 0.5) as usize > n);
             }
             if mask == 0 {
                 continue;
             }
-            let (mut x, mut y) = ([0u32; LANES], [0u32; LANES]);
-            for i in 0..LANES {
-                x[i] = ((batch.x[i] as u32) << s.msaa.0) + (n as u32 & ((1 << s.msaa.0) - 1));
-                y[i] = ((batch.y[i] as u32) << s.msaa.1) + (n as u32 >> s.msaa.0);
-            }
-            if let Some(d) = &s.depth {
-                let z = depth.unwrap_or_else(|| shape.depth(&batch.x, &batch.y, n));
-                for i in 0..batch.len {
-                    if mask >> i & 1 != 0 && !self.depth_test(d, x[i], y[i], z[i], t.back) {
-                        mask &= !(1 << i);
+            if late {
+                if let Some(d) = &s.depth {
+                    for (k, q) in quads.iter().enumerate() {
+                        let z = if s.moves {
+                            Plane::load(&state.depth.as_chunks().0[k])
+                        } else {
+                            Plane::new(q.x, q.y, q.t.depth(s.offsets()[n]), q.t.inv)
+                        };
+                        let at = d.surface.quad(q.x as u32, q.y as u32, s.msaa)(n);
+                        let pass = self.depth_test(d, at, z, q.t.back, (mask >> (QUAD * k)) as u8 & 15, true);
+                        mask &= !(15 << (QUAD * k)) | (pass as Mask) << (QUAD * k);
                     }
                 }
+                *passed += mask.count_ones();
             }
-            self.passed.fetch_add(mask.count_ones(), Relaxed);
             for (c, out) in s.colors.iter().zip(&state.out) {
                 let Some(c) = c else { continue };
                 if c.format == 0 {
-                    self.blend_8888(c, &x, &y, mask, out);
+                    let mut at = [[0; QUAD]; QUADS];
+                    for (at, q) in at.iter_mut().zip(quads.iter()) {
+                        *at = c.surface.quad(q.x as u32, q.y as u32, s.msaa)(n);
+                    }
+                    self.blend_8888(c, at.as_flattened().try_into().unwrap(), mask, out);
                     continue;
                 }
-                for i in 0..batch.len {
-                    if mask >> i & 1 != 0 {
-                        self.blend(c, x[i], y[i], std::array::from_fn(|k| out[k][i] * c.scale));
-                    }
+                for i in (0..LANES).filter(|i| mask >> i & 1 != 0) {
+                    let q = quad[i / QUAD];
+                    let x = (q.x as u32 + (i as u32 & 1) << s.msaa.0) + (n as u32 & ((1 << s.msaa.0) - 1));
+                    let y = (q.y as u32 + (i as u32 >> 1 & 1) << s.msaa.1) + (n as u32 >> s.msaa.0);
+                    self.blend(c, x, y, std::array::from_fn(|k| out[k][i] * c.scale));
                 }
             }
         }
-        batch.len = 0;
+        quads.clear();
     }
 
-    /// [`Self::blend`] for a batch of pixels in the most common format.
-    fn blend_8888(&self, c: &Color, x: &[u32; LANES], y: &[u32; LANES], mask: Mask, src: &Reg) {
-        if !c.write || mask == 0 {
+    /// Test the pixels of `mask` at the places `at` and say which pass.
+    fn depth_test(&self, d: &Depth, at: [u32; QUAD], z: Plane, back: bool, mask: u8, store: bool) -> u8 {
+        let (new, pass) = d.test(Words::load(self.edram.gather(&at)), z, back);
+        if store {
+            self.edram.scatter(&at, mask as Mask, &new.store());
+        }
+        pass.bits() & mask
+    }
+
+    /// [`Self::blend`] for a batch of pixels in the most common format. The
+    /// places in `at` are distinct if any of what was there matters.
+    fn blend_8888(&self, c: &Color, at: &[u32; LANES], mask: Mask, src: &Reg) {
+        if mask == 0 {
             return;
         }
-        let at = c.surface.indices(x, y);
         let scale = F::splat(c.scale);
         let s = src.each_ref().map(|v| F::clamp(F::load(v) * scale));
         let mut old = [0u32; LANES];
         let mut out = s;
-        let plain = c.blend & 0x1FFF_1FFF == 0x0001_0001;
+        let plain = c.plain();
         if !plain || c.keep != 0 {
-            old = self.edram.gather(&at);
+            old = self.edram.gather(at);
         }
         if !plain {
             let (one, nil) = (F::splat(1.0), F::splat(0.0));
@@ -788,58 +932,14 @@ impl Renderer {
         if c.keep != 0 {
             new = simd::merge(&new, &old, c.keep as u32);
         }
-        self.edram.scatter(&at, mask, &new);
-    }
-
-    fn depth_test(&self, d: &Depth, x: u32, y: u32, z: f32, back: bool) -> bool {
-        let old = self.edram.load(&d.surface, x, y) as u32;
-        let (old_z, old_s) = (old >> 8, old & 0xFF);
-        let new_z = if d.float { format::half::to_20e4(z.max(0.0)) } else { (z.clamp(0.0, 1.0) as f64 * 0xFF_FFFF as f64).round() as u32 };
-        let c = d.control;
-        let z_ok = c & 2 == 0 || compare(bits(c, 4, 3), new_z, old_z);
-        let mut stencil = old_s;
-        let mut s_ok = true;
-        if c & 1 != 0 {
-            let (refs, at) = if back && c & 0x80 != 0 { (d.back, 20) } else { (d.front, 8) };
-            let (r, mask, write) = (refs & 0xFF, refs >> 8 & 0xFF, refs >> 16 & 0xFF);
-            s_ok = compare(bits(c, at, 3), r & mask, old_s & mask);
-            let op = if !s_ok {
-                bits(c, at + 3, 3)
-            } else if z_ok {
-                bits(c, at + 6, 3)
-            } else {
-                bits(c, at + 9, 3)
-            };
-            let new = match op {
-                1 => 0,
-                2 => r,
-                3 => (old_s + 1).min(255),
-                4 => old_s.saturating_sub(1),
-                5 => !old_s & 0xFF,
-                6 => (old_s + 1) & 0xFF,
-                7 => old_s.wrapping_sub(1) & 0xFF,
-                _ => old_s,
-            };
-            stencil = old_s & !write | new & write;
-        }
-        let pass = z_ok && s_ok;
-        let depth = if pass && c & 6 == 6 { new_z } else { old_z };
-        let new = depth << 8 | stencil;
-        if new != old {
-            self.edram.store(&d.surface, x, y, new as u64);
-        }
-        pass
+        self.edram.scatter(at, mask, &new);
     }
 
     fn blend(&self, c: &Color, x: u32, y: u32, src: [f32; 4]) {
-        if !c.write {
-            return;
-        }
         let unit = |v: [f32; 4]| if target::normalized(c.format) { v.map(|x| x.clamp(0.0, 1.0)) } else { v };
         let mut out = unit(src);
         let mut old = 0;
-        // One, zero, add: a plain write.
-        let plain = c.blend & 0x1FFF_1FFF == 0x0001_0001;
+        let plain = c.plain();
         if !plain || c.keep != 0 {
             old = self.edram.load(&c.surface, x, y);
         }
@@ -988,11 +1088,9 @@ impl Renderer {
             }
         }
         let fill = |s: &Surface, v: u64| {
-            for y in (y0 as u32) << msaa.1..(y1 as u32) << msaa.1 {
-                for x in (x0 as u32) << msaa.0..(x1 as u32) << msaa.0 {
-                    self.edram.store(s, x, y, v);
-                }
-            }
+            let (rows, columns) = ((y0 as u32) << msaa.1..(y1 as u32) << msaa.1, (x0 as u32) << msaa.0..(x1 as u32) << msaa.0);
+            let rows = rows.into_par_iter().with_min_len(64);
+            self.pool.install(|| rows.for_each(|y| self.edram.fill_row(s, columns.clone(), y, v)));
         };
         if let (true, Some((s, _))) = (clear_color, &color) {
             let hi = regs[reg::COLOR_CLEAR] as u64;
@@ -1174,11 +1272,10 @@ fn color_state(regs: &[u32], n: usize, msaa: (u32, u32), exports: u64) -> Option
     let comps = target::component_masks(format);
     let write = (0..4).filter(|c| mask >> c & 1 != 0).fold(0, |m, c| m | comps[c]);
     let all = comps.iter().fold(0, |m, c| m | c);
-    Some(Color {
+    (write != 0).then(|| Color {
         surface: Surface::new(info & 0xFFF, pitch(regs) << msaa.0, target::words(format), false),
         format,
         keep: all & !write,
-        write: write != 0,
         blend: regs[reg::BLENDCONTROL[n]],
         constant: std::array::from_fn(|c| f32::from_bits(regs[reg::BLEND_RED + c])),
         scale: (sbits(info, 20, 6) as f32).exp2(),
@@ -1297,8 +1394,9 @@ impl Job {
         let place = |p: &Position| (window.place(&p.pos), if clip { window.outside(&p.pos, &self.regs) } else { 0 });
         let placed: Vec<(Screen, u32)> = vertices.positions.iter().map(place).collect();
         let part = |prims: &[[u32; 3]]| window.triangles(self, prims, &vertices, &placed);
-        let parts = if prims.len() <= BLOCK { vec![part(&prims)] } else { prims.par_chunks(BLOCK).with_max_len(1).map(part).collect() };
-        Geometry { vertices, parts }
+        let parts: Vec<Part> =
+            if prims.len() <= BLOCK { vec![part(&prims)] } else { prims.par_chunks(BLOCK).with_max_len(1).map(part).collect() };
+        Geometry { overlap: self.overlaps(self.surfaces(), &bands(parts.iter())), offsets: self.offsets(), vertices, parts }
     }
 }
 
@@ -1547,8 +1645,7 @@ impl Window {
                     let k = (0..3).max_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap();
                     let c = [v[k], v[(k + 1) % 3], v[(k + 2) % 3]];
                     let (o, a, b) = (c[0].0, c[1].0, c[2].0);
-                    let fourth =
-                        Screen { x: a.x + b.x - o.x, y: a.y + b.y - o.y, z: a.z + b.z - o.z, rhw: a.rhw + b.rhw - o.rhw };
+                    let fourth = Screen { x: a.x + b.x - o.x, y: a.y + b.y - o.y, z: a.z + b.z - o.z, rhw: a.rhw + b.rhw - o.rhw };
                     let n = (verts.positions.len() + out.values.len() / width) as u32;
                     let [o, a, b] = c.map(|c| &verts.values[c.1 as usize * width..][..width]);
                     out.values.extend((0..width).map(|n| -> [f32; 4] { std::array::from_fn(|c| a[n][c] + b[n][c] - o[n][c]) }));
