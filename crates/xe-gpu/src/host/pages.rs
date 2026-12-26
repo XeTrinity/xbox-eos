@@ -134,9 +134,10 @@ impl Pages {
 
     /// Counts are on their way to this range. Nothing in it may be pending.
     pub fn report(&mut self, at: usize, len: usize) {
-        self.claims.reads = true;
-        let r = self.clip(at, len);
-        self.state[r].iter().for_each(|s| s.store(REPORT, Relaxed));
+        for s in &self.state[self.clip(at, len)] {
+            self.claims.reads |= s.load(Relaxed) & REPORT == 0;
+            s.store(REPORT, Relaxed);
+        }
         self.clock += 1;
     }
 
@@ -179,9 +180,11 @@ impl Pages {
 
     /// The host GPU is writing this range, whose copy is current.
     pub fn resolved(&mut self, at: usize, len: usize) {
-        self.claims.reads = true;
         for n in self.clip(at, len) {
-            self.pending += (self.state[n].load(Relaxed) & PENDING == 0) as u32;
+            let new = self.state[n].load(Relaxed) & PENDING == 0;
+            self.pending += new as u32;
+            // Nobody got a pointer to a page while it was pending.
+            self.claims.reads |= new;
             self.state[n].store(CURRENT | PENDING, Relaxed);
         }
     }
@@ -291,6 +294,28 @@ mod tests {
         p.settled(&all);
         assert!(!p.pending(2 * PAGE, PAGE) && p.watched(2 * PAGE, 1));
         assert!(p.all_pending().is_empty());
+    }
+
+    #[test]
+    fn only_pages_that_could_be_read_are_taken_away() {
+        let mut p = Pages::new(16 * PAGE);
+        p.resolved(2 * PAGE, PAGE);
+        assert!(p.claimed().reads);
+        p.resolved(2 * PAGE, PAGE);
+        assert!(!p.claimed().reads);
+        p.resolved(2 * PAGE, 2 * PAGE);
+        assert!(p.claimed().reads);
+        p.settled(&[2 * PAGE..3 * PAGE, 3 * PAGE..4 * PAGE]);
+        p.resolved(3 * PAGE, PAGE);
+        assert!(p.claimed().reads);
+
+        p.report(5 * PAGE, 32);
+        assert!(p.claimed().reads);
+        p.report(5 * PAGE + 32, 32);
+        assert!(!p.claimed().reads);
+        p.written(5 * PAGE, PAGE);
+        p.report(5 * PAGE, 32);
+        assert!(p.claimed().reads);
     }
 
     #[test]
