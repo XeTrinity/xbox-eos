@@ -37,6 +37,8 @@ pub struct BootConfig {
     pub hdd_scratch: bool,
     /// The disc in the drive: a file of 2048 byte blocks, only ever read.
     pub disc: Option<PathBuf>,
+    /// Have the disc and the hard drive answer sooner than real ones do.
+    pub fast_drives: bool,
     /// A folder where recompiled code and shaders are kept for the next run.
     /// They are made from the console's own programs, so they are as private
     /// as those.
@@ -61,6 +63,7 @@ impl Default for BootConfig {
             hdd: None,
             hdd_scratch: false,
             disc: None,
+            fast_drives: false,
             cache: None,
             rtc: None,
             eject: false,
@@ -199,6 +202,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     if let Some(p) = &cfg.disc {
         soc.dvd.unit.disc = Some(Disc::open(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
+    (soc.hdd.unit.fast, soc.dvd.unit.fast) = (cfg.fast_drives, cfg.fast_drives);
     let mut m = Machine::new(soc);
     m.trace_len = cfg.trace_len;
     m.code_cache = cfg.cache.clone();

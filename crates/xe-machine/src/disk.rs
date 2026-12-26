@@ -7,7 +7,7 @@
 //! [`crate::hle::HookKind::TrustOwnDisk`] tells the kernel it is valid. A
 //! sector without the note goes through the kernel's own check.
 
-use crate::ata::{ABORT, MICROSECOND, Reply, Task, Unit};
+use crate::ata::{ABORT, MICROSECOND, Reply, Task, Unit, fast};
 use crate::disk_image::{DiskImage, SECTOR};
 use xe_state::State;
 
@@ -48,6 +48,8 @@ pub fn security_sector(serial: &[u8; 20], sectors: u64) -> [u8; SECTOR] {
 #[derive(Default)]
 pub struct Disk {
     pub image: Option<DiskImage>,
+    /// Move data as quickly as [`fast`] says. Not part of a saved state.
+    pub fast: bool,
     /// Where the data of the write in progress goes.
     target: u64,
     /// Host file errors, for the user.
@@ -125,7 +127,8 @@ impl Unit for Disk {
                 n => n,
             }
         };
-        let ticks = LATENCY + (sectors * SECTOR) as u64 / BYTES_PER_TICK;
+        let bytes = sectors * SECTOR;
+        let ticks = if self.fast { fast(bytes) } else { LATENCY + bytes as u64 / BYTES_PER_TICK };
         let dma = matches!(code, 0x25 | 0x35 | 0xC8 | 0xCA);
         match code {
             // READ, READ EXT, READ DMA EXT, READ DMA; the same for WRITE;

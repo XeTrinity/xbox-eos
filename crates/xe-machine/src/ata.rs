@@ -42,6 +42,13 @@ const LINK_UP: u32 = 0x113;
 /// Time base ticks in a microsecond.
 pub const MICROSECOND: u64 = 50;
 
+/// Ticks to move this many bytes at the speed a user can choose over that of
+/// the drives: 20 µs, then 800 MB/s. A tradeoff: no real drive is that quick,
+/// but the console gets to its own work sooner. Quicker still gained nothing.
+pub fn fast(bytes: usize) -> u64 {
+    20 * MICROSECOND + bytes as u64 / 16
+}
+
 /// The task file. Registers with a pair of values keep the one written
 /// before in `[1]`, which 48-bit commands use.
 #[derive(Debug, Clone, Default)]

@@ -48,6 +48,7 @@ pub struct Change {
     volume: Option<f32>,
     mute: Option<bool>,
     fullscreen: Option<bool>,
+    fast_drives: Option<bool>,
 }
 
 fn set<T>(to: &mut T, from: Option<T>) {
@@ -78,6 +79,7 @@ pub fn change_settings(home: State<'_, Home>, change: Change) -> Result<(), Stri
         set(&mut s.volume, change.volume.map(|v| v.clamp(0.0, 1.0)));
         set(&mut s.mute, change.mute);
         set(&mut s.fullscreen, change.fullscreen);
+        set(&mut s.fast_drives, change.fast_drives);
     };
     Settings::change(&home.0, change).map(drop)
 }
