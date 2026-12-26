@@ -27,7 +27,7 @@ saved.
 ## Games
 
 - Games need the [security value](KEYS.md#security_value) of your console.
-- One marked "Download" was not made from a disc. A normal console does not start it.
+- One marked "Download" was not made from a disc. A normal console refuses it, but it starts here.
 - If your dump has the disc's security sector, put it next to the image under the same name, with
   `.security` or `.ss`. Without one, the emulator makes one up and has it accepted.
 - A game can stutter or miss an object for a few frames the first time it does something.
