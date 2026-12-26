@@ -402,6 +402,47 @@ fn reading_one_picture_leaves_the_others_on_the_card() {
 }
 
 #[test]
+fn what_was_read_before_comes_back_on_its_own() {
+    const PAGE: usize = 0x1000;
+    both(|new| {
+        let mut s = new(64, 32);
+        let at = DEST as usize;
+        let picture = |s: &mut Scene, u: f32| {
+            s.draw(6, &quad(64.0, 32.0).map(|[x, y, ..]| [x, y, u, 0.0]));
+            s.store(64, 32, 1 << 20 | 6 << 4, 6);
+        };
+        let first = |s: &mut Scene| {
+            s.r.before_read(at, 4, &mut s.ram);
+            assert!(s.ram[at..at + PAGE].chunks(4).all(|b| b == &s.ram[at..at + 4]), "software {}", s.software);
+            s.ram[at..at + 4].to_vec()
+        };
+        picture(&mut s, 0.25);
+        let quarter = first(&mut s);
+        picture(&mut s, 1.0);
+        let one = first(&mut s);
+        assert_ne!(quarter, one);
+        if let Some(p) = s.r.pages() {
+            assert!(!p.pending(at, PAGE) && p.pending(at + PAGE, PAGE), "the rest came along");
+        }
+        s.r.before_read(at + PAGE, 4, &mut s.ram);
+        assert_eq!(s.ram[at + PAGE..][..4], one);
+
+        for _ in 0..20 {
+            picture(&mut s, 1.0);
+        }
+        picture(&mut s, 0.25);
+        assert_eq!(first(&mut s), quarter);
+
+        picture(&mut s, 1.0);
+        s.write(DEST, &[0xEE; 4]);
+        s.r.before_read(at, PAGE, &mut s.ram);
+        assert_eq!(s.ram[at..at + 8], [&[0xEE; 4], &one[..]].concat());
+        picture(&mut s, 0.25);
+        assert_eq!(first(&mut s), quarter);
+    });
+}
+
+#[test]
 fn a_surface_drawn_again_has_the_same_depth() {
     both(|new| {
         for float in 0..2 {

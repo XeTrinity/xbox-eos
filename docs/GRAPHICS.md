@@ -25,6 +25,10 @@ The card has a copy of the console's 512 MB, with a state for each 4 KB page. A 
 the card's copy, and the page is read back when a processor or a device looks at it. So devices must
 reach memory through `xe-machine/src/dma.rs`, never through `Soc::ram`.
 
+A read has to wait for everything drawn before it. Skate 3 looks in every frame at a tiny picture it
+drew in the one before, and lost 5 to 10 ms to the draws in between. So a page that was read once is
+copied back right after each later resolve to it, until nobody has read it for some time.
+
 ## Polygon offset
 
 The part that goes with a polygon's slope is worked out in the vertex shader. wgpu makes it part of

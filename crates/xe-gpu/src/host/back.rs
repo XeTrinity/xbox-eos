@@ -6,7 +6,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::thread::JoinHandle;
 
 use rustc_hash::FxHashMap;
 use wgpu::*;
@@ -25,6 +26,10 @@ const UNIFORMS: usize = 8 << 20;
 /// Most vertex indices between submissions.
 const INDICES: usize = 4 << 20;
 const QUERIES: u32 = 1024;
+/// Submissions that may wait for the thread that hands them to the card. That
+/// has another one, and one is being recorded: four with an eighth of
+/// [`PASSES`] each, and the card has the other half.
+const SUBMISSIONS: usize = 2;
 /// Most passes the card may have left to do. wgpu gives each two command
 /// buffers, and Intel's driver on Linux was seen to run out of room for those
 /// at about 8000 passes, however much memory there is.
@@ -71,7 +76,8 @@ pub enum Work {
     Count,
     CountFrom(u32),
     /// Reply how many samples have passed, without waiting for it.
-    Report(Sender<Count>),
+    Report(Sender<Coming>),
+    Copy(Range<usize>, Sender<Coming>),
     LoadEdram(Vec<u32>),
     Show {
         from: (usize, usize),
@@ -89,12 +95,22 @@ pub enum Work {
     Touch(target::Key, (u32, u32)),
 }
 
-/// A number of samples that will be in `buffer` after a submission.
-pub struct Count {
+/// Something that will be in `buffer` after a submission.
+pub struct Coming {
     pub buffer: Buffer,
     pub submission: SubmissionIndex,
     /// Says when it can be read.
     pub mapped: Receiver<()>,
+}
+
+impl Coming {
+    pub fn arrive(card: &Card, coming: Receiver<Coming>) -> Coming {
+        let c = coming.recv().expect("the drawing threads have stopped");
+        let wait = PollType::Wait { submission_index: Some(c.submission.clone()), timeout: None };
+        card.device.poll(wait).expect("waiting for the graphics card");
+        c.mapped.recv().expect("reading back from the graphics card");
+        c
+    }
 }
 
 /// What to read back from the card.
@@ -143,8 +159,10 @@ pub(crate) struct Core {
     pub depths: Buffer,
     uniforms: Buffer,
     indices: Buffer,
-    uniform_data: Vec<u32>,
-    index_data: Vec<u32>,
+    next: Submission,
+    orders: Option<SyncSender<Order>>,
+    spare: Receiver<Submission>,
+    thread: Option<JoinHandle<()>>,
     /// Commands that go before those of `main`.
     early: Option<CommandEncoder>,
     main: Option<CommandEncoder>,
@@ -155,14 +173,10 @@ pub(crate) struct Core {
     pub batch: u64,
     /// At most how many passes were recorded since the last submission.
     passes: usize,
-    /// Submissions the card may still be working on, and their passes.
-    unfinished: VecDeque<(SubmissionIndex, usize)>,
     /// Memory that commands in `main` write.
     pub resolved: Vec<Range<usize>>,
     /// There once a game has asked how many samples passed.
     counter: Option<Counter>,
-    /// Counts asked for since the last submission.
-    reports: Vec<(Buffer, Sender<Count>)>,
     /// What to count from when there is no counter yet.
     count_from: u32,
 }
@@ -184,24 +198,31 @@ impl Core {
             card.device.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
         let copy = BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
+        let uniforms = buffer("uniforms", UNIFORMS as u64 + WINDOW, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let indices = buffer("indices", INDICES as u64 * 4, BufferUsages::INDEX | BufferUsages::STORAGE | BufferUsages::COPY_DST);
+        let (orders, theirs) = sync_channel(SUBMISSIONS);
+        let (done, spare) = channel();
+        let s = Submitter { card: card.clone(), uniforms: uniforms.clone(), indices: indices.clone(), unfinished: VecDeque::new() };
+        let thread =
+            std::thread::Builder::new().name("submitting".into()).spawn(move || s.run(theirs, done)).expect("a thread to submit on");
         Core {
             mem: buffer("memory", MEMORY, BufferUsages::STORAGE | copy),
             edram: buffer("edram", EDRAM, BufferUsages::STORAGE | copy),
             depths: buffer("depths", EDRAM, BufferUsages::STORAGE | copy),
-            uniforms: buffer("uniforms", UNIFORMS as u64 + WINDOW, BufferUsages::UNIFORM | BufferUsages::COPY_DST),
-            indices: buffer("indices", INDICES as u64 * 4, BufferUsages::INDEX | BufferUsages::STORAGE | BufferUsages::COPY_DST),
-            uniform_data: Vec::new(),
-            index_data: Vec::new(),
+            uniforms,
+            indices,
+            next: Submission::default(),
+            orders: Some(orders),
+            spare,
+            thread: Some(thread),
             early: None,
             main: None,
             pass: None,
             copies: Copies::new(MEMORY as usize),
             batch: 1,
             passes: 0,
-            unfinished: VecDeque::new(),
             resolved: Vec::new(),
             counter: None,
-            reports: Vec::new(),
             count_from: 0,
             card,
         }
@@ -214,7 +235,8 @@ impl Core {
         if self.copies.uses(at, data.len(), self.batch) {
             self.submit();
         }
-        self.card.queue.write_buffer(&self.mem, at as u64, data);
+        let mem = self.mem.clone();
+        self.put(&mem, at, data);
         self.copies.change(at, data.len());
     }
 
@@ -276,29 +298,34 @@ impl Core {
         let pipeline = compute(d, &layout, include_str!("tally.wgsl"), "tally");
         let buffer = |label, size, usage| d.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let total = buffer("total", 4, BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST);
-        self.card.queue.write_buffer(&total, 0, &self.count_from.to_le_bytes());
-        self.counter = Some(Counter {
-            queries: d.create_query_set(&QuerySetDescriptor { label: None, ty: QueryType::Occlusion, count: QUERIES }),
-            used: 0,
-            counts: buffer("counts", QUERIES as u64 * 8, BufferUsages::QUERY_RESOLVE | BufferUsages::STORAGE),
-            total,
-            tally: (layout, pipeline),
-        });
+        let queries = d.create_query_set(&QuerySetDescriptor { label: None, ty: QueryType::Occlusion, count: QUERIES });
+        let counts = buffer("counts", QUERIES as u64 * 8, BufferUsages::QUERY_RESOLVE | BufferUsages::STORAGE);
+        self.put(&total, 0, &self.count_from.to_le_bytes());
+        self.counter = Some(Counter { queries, used: 0, counts, total, tally: (layout, pipeline) });
     }
 
     /// Have the card send the number of samples so far with the next
     /// submission.
-    fn report(&mut self, reply: Sender<Count>) {
+    fn report(&mut self, reply: Sender<Coming>) {
         self.tally();
+        let total = self.counter.as_ref().unwrap().total.clone();
+        self.copy(&total, std::slice::from_ref(&(0..4)), reply);
+    }
+
+    fn copy(&mut self, from: &Buffer, parts: &[Range<usize>], reply: Sender<Coming>) {
         let buffer = self.card.device.create_buffer(&BufferDescriptor {
-            label: Some("samples"),
-            size: 4,
+            label: Some("copy"),
+            size: parts.iter().map(|r| r.len() as u64).sum(),
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let total = self.counter.as_ref().unwrap().total.clone();
-        self.main().copy_buffer_to_buffer(&total, 0, &buffer, 0, Some(4));
-        self.reports.push((buffer, reply));
+        let e = self.main();
+        let mut at = 0;
+        for r in parts {
+            e.copy_buffer_to_buffer(from, r.start as u64, &buffer, at, Some(r.len() as u64));
+            at += r.len() as u64;
+        }
+        self.next.copies.push((buffer, reply));
     }
 
     fn passed(&mut self) -> Vec<u8> {
@@ -324,18 +351,19 @@ impl Core {
     /// many indices. Uniforms are only good until the next submission, so
     /// this must come before an operation makes any.
     fn room(&mut self, indices: usize) {
-        let full = self.uniform_data.len() * 4 > UNIFORMS - (1 << 20) || self.index_data.len() + indices > INDICES;
-        if full || self.passes >= PASSES / 4 {
+        let full = self.next.uniforms.len() * 4 > UNIFORMS - (1 << 20) || self.next.indices.len() + indices > INDICES;
+        if full || self.passes >= PASSES / 8 {
             self.submit();
         }
     }
 
     /// Where the words are, as an offset of [`Core::window`].
     pub fn uniform(&mut self, words: &[u32]) -> u32 {
-        let at = self.uniform_data.len().next_multiple_of(64);
-        self.uniform_data.resize(at, 0);
-        self.uniform_data.extend_from_slice(words);
-        assert!(self.uniform_data.len() * 4 <= UNIFORMS);
+        let data = &mut self.next.uniforms;
+        let at = data.len().next_multiple_of(64);
+        data.resize(at, 0);
+        data.extend_from_slice(words);
+        assert!(data.len() * 4 <= UNIFORMS);
         at as u32 * 4
     }
 
@@ -343,60 +371,54 @@ impl Core {
         BindingResource::Buffer(BufferBinding { buffer: &self.uniforms, offset: 0, size: BufferSize::new(WINDOW) })
     }
 
-    fn submit(&mut self) {
-        self.end_pass();
-        let (early, main) = (self.early.take(), self.main.take());
-        if early.is_none() && main.is_none() {
-            return;
-        }
-        for (buffer, data) in [(&self.uniforms, &mut self.uniform_data), (&self.indices, &mut self.index_data)] {
-            if !data.is_empty() {
-                self.card.queue.write_buffer(buffer, 0, bytes(data));
-                data.clear();
-            }
-        }
-        let submission = self.card.queue.submit([early, main].into_iter().flatten().map(CommandEncoder::finish));
-        for (buffer, reply) in self.reports.drain(..) {
-            let (done, mapped) = channel();
-            buffer.map_async(MapMode::Read, .., move |r| {
-                if r.is_ok() {
-                    let _ = done.send(());
-                }
-            });
-            let _ = reply.send(Count { buffer, submission: submission.clone(), mapped });
-        }
-        self.batch += 1;
-        self.resolved.clear();
-        // A submission takes a little even without passes.
-        self.unfinished.push_back((submission, std::mem::take(&mut self.passes) + 1));
-        let mut left: usize = self.unfinished.iter().map(|u| u.1).sum();
-        while left > PASSES * 3 / 4
-            && let Some((submission, passes)) = self.unfinished.pop_front()
-        {
-            let _ = self.card.device.poll(PollType::Wait { submission_index: Some(submission), timeout: None });
-            left -= passes;
-        }
+    /// Have something written before everything not yet submitted.
+    fn put(&mut self, to: &Buffer, at: usize, data: &[u8]) {
+        let next = &mut self.next;
+        let from = next.bytes.len();
+        next.bytes.extend_from_slice(data);
+        next.writes.push((to.clone(), at, from..next.bytes.len()));
     }
 
-    /// Submit, and read ranges of a buffer once everything is done.
-    fn read(&mut self, buffer: &Buffer, ranges: &[Range<usize>]) -> Vec<u8> {
-        let size: usize = ranges.iter().map(|r| r.len()).sum();
-        let staging = self.card.device.create_buffer(&BufferDescriptor {
-            label: Some("readback"),
-            size: size as u64,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let e = self.main();
-        let mut at = 0;
-        for r in ranges {
-            e.copy_buffer_to_buffer(buffer, r.start as u64, &staging, at, Some(r.len() as u64));
-            at += r.len() as u64;
+    fn submit(&mut self) {
+        self.submit_then(None);
+    }
+
+    fn submit_then(&mut self, done: Option<Box<dyn FnOnce() + Send>>) {
+        self.end_pass();
+        if self.early.is_none() && self.main.is_none() {
+            if let Some(done) = done {
+                done();
+            }
+            return;
         }
+        let next = self.spare.try_recv().unwrap_or_default();
+        let mut s = std::mem::replace(&mut self.next, next);
+        s.commands = [self.early.take(), self.main.take()];
+        s.passes = std::mem::take(&mut self.passes);
+        s.done = done;
+        self.order(Order::Submit(s));
+        self.batch += 1;
+        self.resolved.clear();
+    }
+
+    fn order(&self, order: Order) {
+        self.orders.as_ref().unwrap().send(order).expect("the submitting thread has stopped");
+    }
+
+    fn wait(&mut self) {
         self.submit();
-        staging.map_async(MapMode::Read, .., |r| r.expect("reading back from the graphics card"));
-        self.card.wait();
-        staging.get_mapped_range(..).expect("reading back from the graphics card").to_vec()
+        let (reply, answer) = channel();
+        self.order(Order::Wait(reply));
+        answer.recv().expect("the submitting thread has stopped");
+    }
+
+    /// Submit, and read ranges of a buffer once that is done.
+    fn read(&mut self, buffer: &Buffer, ranges: &[Range<usize>]) -> Vec<u8> {
+        let (reply, coming) = channel();
+        self.copy(buffer, ranges, reply);
+        self.submit();
+        let c = Coming::arrive(&self.card, coming);
+        c.buffer.get_mapped_range(..).expect("reading back from the graphics card").to_vec()
     }
 
     fn dispatch(
@@ -532,24 +554,28 @@ impl Back {
                 f.count_from = n;
                 if let Some(c) = &mut f.counter {
                     c.used = 0;
-                    f.card.queue.write_buffer(&c.total, 0, &n.to_le_bytes());
+                    let total = c.total.clone();
+                    f.put(&total, 0, &n.to_le_bytes());
                 }
             }
             Work::Report(reply) => f.report(reply),
+            Work::Copy(part, reply) => {
+                let mem = f.mem.clone();
+                f.using(part.start, part.len());
+                f.copy(&mem, std::slice::from_ref(&part), reply);
+            }
             Work::LoadEdram(words) => {
                 let mut data = vec![0; 4 * words.len()];
                 data.as_chunks_mut().0.iter_mut().zip(&words).for_each(|(b, w)| *b = w.to_le_bytes());
                 f.submit();
                 self.targets.forget();
-                f.card.queue.write_buffer(&f.edram, 0, &data);
+                let edram = f.edram.clone();
+                f.put(&edram, 0, &data);
                 // So that a run from a saved state repeats.
                 let depths = f.depths.clone();
                 f.main().clear_buffer(&depths, 0, None);
             }
-            Work::Show { from, words, groups, picture, done } => {
-                self.show(from, &b.words[words], groups, &picture);
-                done();
-            }
+            Work::Show { from, words, groups, picture, done } => self.show(from, &b.words[words], groups, &picture, done),
             Work::Submit => (),
             Work::Read(what, reply) => {
                 let data = match what {
@@ -568,8 +594,7 @@ impl Back {
                 let _ = reply.send(data);
             }
             Work::Wait(reply) => {
-                f.submit();
-                f.card.wait();
+                f.wait();
                 let _ = reply.send(Vec::new());
             }
             #[cfg(test)]
@@ -642,8 +667,8 @@ impl Back {
         }
         let binds = &self.groups[&self.wanted];
 
-        let first = f.index_data.len() as u32;
-        f.index_data.extend_from_slice(&b.words[d.indices.clone()]);
+        let first = f.next.indices.len() as u32;
+        f.next.indices.extend_from_slice(&b.words[d.indices.clone()]);
         let uniforms = &mut b.words[d.uniforms.clone()];
         uniforms[FIRST] = first;
         let at = f.uniform(uniforms);
@@ -678,7 +703,7 @@ impl Back {
         }
     }
 
-    fn show(&mut self, from: (usize, usize), words: &[u32], groups: (u32, u32), picture: &TextureView) {
+    fn show(&mut self, from: (usize, usize), words: &[u32], groups: (u32, u32), picture: &TextureView, done: Box<dyn FnOnce() + Send>) {
         let f = &mut self.core;
         f.room(0);
         f.using(from.0, from.1);
@@ -712,7 +737,98 @@ impl Back {
         pass.set_bind_group(0, &bind, &[offset]);
         pass.dispatch_workgroups(groups.0, groups.1, 1);
         drop(pass);
-        f.submit();
+        f.submit_then(Some(done));
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.orders = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What goes to the card together: first the writes, then the commands.
+#[derive(Default)]
+struct Submission {
+    writes: Vec<(Buffer, usize, Range<usize>)>,
+    bytes: Vec<u8>,
+    uniforms: Vec<u32>,
+    indices: Vec<u32>,
+    commands: [Option<CommandEncoder>; 2],
+    passes: usize,
+    copies: Vec<(Buffer, Sender<Coming>)>,
+    done: Option<Box<dyn FnOnce() + Send>>,
+}
+
+enum Order {
+    Submit(Submission),
+    Wait(Sender<()>),
+}
+
+/// The thread that submits. wgpu translates a pass for the driver only when
+/// its commands are finished, which takes about as long as recording it.
+struct Submitter {
+    card: Card,
+    uniforms: Buffer,
+    indices: Buffer,
+    /// Submissions the card may still be working on, and their passes.
+    unfinished: VecDeque<(SubmissionIndex, usize)>,
+}
+
+impl Submitter {
+    fn run(mut self, orders: Receiver<Order>, spare: Sender<Submission>) {
+        for order in orders {
+            match order {
+                Order::Submit(mut s) => {
+                    self.submit(&mut s);
+                    let _ = spare.send(s);
+                }
+                Order::Wait(reply) => {
+                    self.card.wait();
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }
+
+    fn submit(&mut self, s: &mut Submission) {
+        for (to, at, data) in s.writes.drain(..) {
+            self.card.queue.write_buffer(&to, at as u64, &s.bytes[data]);
+        }
+        s.bytes.clear();
+        s.bytes.shrink_to(16 << 20);
+        for (buffer, data) in [(&self.uniforms, &mut s.uniforms), (&self.indices, &mut s.indices)] {
+            if !data.is_empty() {
+                self.card.queue.write_buffer(buffer, 0, bytes(data));
+                data.clear();
+            }
+        }
+        let commands = std::mem::take(&mut s.commands);
+        let submission = self.card.queue.submit(commands.into_iter().flatten().map(CommandEncoder::finish));
+        for (buffer, reply) in s.copies.drain(..) {
+            let (done, mapped) = channel();
+            buffer.map_async(MapMode::Read, .., move |r| {
+                if r.is_ok() {
+                    let _ = done.send(());
+                }
+            });
+            let _ = reply.send(Coming { buffer, submission: submission.clone(), mapped });
+        }
+        if let Some(done) = s.done.take() {
+            done();
+        }
+        // A submission takes a little even without passes.
+        self.unfinished.push_back((submission, s.passes + 1));
+        let mut left: usize = self.unfinished.iter().map(|u| u.1).sum();
+        while left > PASSES / 2
+            && let Some((submission, passes)) = self.unfinished.pop_front()
+        {
+            let _ = self.card.device.poll(PollType::Wait { submission_index: Some(submission), timeout: None });
+            left -= passes;
+        }
     }
 }
 
