@@ -345,7 +345,7 @@ impl Thread {
         if relocate {
             let ea32 = if self.sf() { ea } else { ea & 0xFFFF_FFFF };
             let va = self.virt(ea32);
-            if let Some(e) = self.tlb.iter().find(|e| va >= e.ea && va - e.ea < e.size) {
+            if let Some(e) = self.tlb.find(va) {
                 return Ok(e.pa + (va - e.ea));
             }
             // TLB miss. Xenon reloads its TLB in software: the miss
@@ -366,7 +366,7 @@ impl Thread {
         let pa = if self.msr & msr::HV != 0 {
             if ea >> 63 != 0 {
                 ea
-            } else if let Some(e) = self.tlb.iter().find(|e| ea >= e.ea && ea - e.ea < e.size) {
+            } else if let Some(e) = self.tlb.find(ea) {
                 // Xenon's hypervisor real mode still honors TLB entries:
                 // CB_B loads one for CD's page and branches to it with
                 // translation off, and CD's first act is to invalidate
@@ -575,24 +575,8 @@ impl Thread {
     /// this or another thread): one page, or with both IS bits (0xC00) a
     /// whole congruence class. The hypervisor empties the TLB class by class.
     pub fn tlb_invalidate(&mut self, rb: u64) {
-        let ea = rb & !0xFFF;
-        let class = (rb & 0xC00 == 0xC00).then_some((rb >> 12 & 0xFF) as u16);
-        if self.tlb.counts().nothing_for(rb) {
-            return;
-        }
-        let mut out = Vec::new();
-        self.tlb.retain(|e| {
-            let gone = match class {
-                Some(class) => e.slot.is_some_and(|s| s >> 4 == class),
-                None => ea >= e.ea && ea - e.ea < e.size,
-            };
-            if gone {
-                out.push((e.ea, e.size));
-            }
-            !gone
-        });
-        for (va, size) in out {
-            self.erat_flush_range(va, size);
+        for e in self.tlb.invalidate(rb) {
+            self.erat_flush_range(e.ea, e.size);
         }
     }
 
@@ -643,20 +627,11 @@ impl Thread {
         let ea = (hi | low) & !(size - 1);
         let pa = rpn & !(size - 1) & 0x0FFF_FFFF_FFFF_FFFF;
         let slot = Some((index & 0xFFF) as u16);
-        let mut out = Vec::new();
-        self.tlb.retain(|e| {
-            let gone = e.slot == slot || (ea < e.ea + e.size && e.ea < ea + size);
-            if gone {
-                out.push((e.ea, e.size));
-            }
-            !gone
-        });
-        self.tlb.push(crate::TlbEntry { ea, size, pa, slot });
-        // The new range too: it shadows real-mode translations.
-        out.push((ea, size));
-        for (va, size) in out {
-            self.erat_flush_range(va, size);
+        for e in self.tlb.replace(crate::TlbEntry { ea, size, pa, slot }) {
+            self.erat_flush_range(e.ea, e.size);
         }
+        // The new range too: it shadows real-mode translations.
+        self.erat_flush_range(ea, size);
     }
 
     /// The congruence class of the page `ea` is in. Large pages count as 64 KB.
