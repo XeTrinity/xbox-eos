@@ -318,6 +318,12 @@ pub mod quad {
     }
 }
 
+/// `a & !m | b & m` for sixteen words.
+#[inline(always)]
+pub fn merge(a: &[u32; LANES], b: &[u32; LANES], m: u32) -> [u32; LANES] {
+    std::array::from_fn(|i| a[i] & !m | b[i] & m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::quad::Plane;
@@ -343,10 +349,4 @@ mod tests {
             assert_eq!(Plane::load(v).unorm24().store(), fixed, "{v:?}");
         }
     }
-}
-
-/// `a & !m | b & m` for sixteen words.
-#[inline(always)]
-pub fn merge(a: &[u32; LANES], b: &[u32; LANES], m: u32) -> [u32; LANES] {
-    std::array::from_fn(|i| a[i] & !m | b[i] & m)
 }

@@ -219,7 +219,7 @@ impl Part {
             down.flat_map(move |y| across.clone().map(move |x| (y - rows.start) as usize * width + (x - first) as usize))
         };
         self.starts = vec![0; columns.len() * rows.len() + 1];
-        for n in self.triangles.iter().flat_map(within.clone()) {
+        for n in self.triangles.iter().flat_map(within) {
             self.starts[n + 1] += 1;
         }
         for n in 1..self.starts.len() {
@@ -596,7 +596,7 @@ impl Renderer {
             alpha_to_mask = cc & 16 != 0;
             late |= ps.kills || alpha_test.is_some() || alpha_to_mask;
         }
-        let ps = Some(ps).filter(|_| late || colors.iter().any(Option::is_some));
+        let ps = (late || colors.iter().any(Option::is_some)).then_some(ps);
         let ptex = ps.as_ref().map_or(Vec::new(), |ps| self.textures(regs, ps, ram));
         let mut kept = self.spare.pop().unwrap_or_else(|| vec![0; reg::SHADER_END]);
         for r in KEPT {
@@ -867,8 +867,8 @@ impl Renderer {
                 }
                 for i in (0..LANES).filter(|i| mask >> i & 1 != 0) {
                     let q = quad[i / QUAD];
-                    let x = (q.x as u32 + (i as u32 & 1) << s.msaa.0) + (n as u32 & ((1 << s.msaa.0) - 1));
-                    let y = (q.y as u32 + (i as u32 >> 1 & 1) << s.msaa.1) + (n as u32 >> s.msaa.0);
+                    let x = ((q.x as u32 + (i as u32 & 1)) << s.msaa.0) + (n as u32 & ((1 << s.msaa.0) - 1));
+                    let y = ((q.y as u32 + (i as u32 >> 1 & 1)) << s.msaa.1) + (n as u32 >> s.msaa.0);
                     self.blend(c, x, y, std::array::from_fn(|k| out[k][i] * c.scale));
                 }
             }
@@ -1340,13 +1340,15 @@ impl Vertices {
     fn new(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>, width: usize) -> Vertices {
         /// Vertices one thread shades at a time.
         const BLOCK: usize = 32 * LANES;
+        /// Vertex numbers, and where their positions and values go.
+        type Block<'a> = ((&'a [u32], &'a mut [Position]), &'a mut [[f32; 4]]);
         let offset = env.regs[reg::INDX_OFFSET];
         let (numbers, places) = distinct(list, reset);
         let mut positions = vec![Position::default(); numbers.len()];
         // Never empty blocks, so that they pair up with the positions.
         let each = width.max(1);
         let mut values = vec![[0.0; 4]; numbers.len() * each];
-        let shade = |((numbers, positions), values): ((&[u32], &mut [Position]), &mut [[f32; 4]])| {
+        let shade = |((numbers, positions), values): Block| {
             let mut s = Box::new(State::default());
             s.prepare(vs, env);
             let groups = numbers.chunks(LANES).zip(positions.chunks_mut(LANES)).zip(values.chunks_mut(LANES * each));
@@ -1568,7 +1570,8 @@ impl Window {
     /// The planes a position is not inside of, a bit each.
     fn outside(&self, p: &[f32; 4], regs: &[u32]) -> u32 {
         let planes = if regs[reg::CLIP_CNTL] & 63 == 0 { 7 } else { PLANES };
-        (0..planes).filter(|&n| !(self.inside(n, p, regs) >= 0.0)).fold(0, |m, n| m | 1 << n)
+        let out = |v: f32| v < 0.0 || v.is_nan();
+        (0..planes).filter(|&n| out(self.inside(n, p, regs))).fold(0, |m, n| m | 1 << n)
     }
 
     /// Clip a polygon against every plane.
