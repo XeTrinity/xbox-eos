@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, A
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use xe_cpu::{Bus, BusFault, Counts, Event, Halt, Thread, irq};
+use xe_cpu::{Bus, BusFault, Event, Halt, Thread, TlbIndex, irq};
 use xe_gpu::host::{Pages, Slots};
 use xe_jit::{Found, Jit, Key, Mode};
 
@@ -81,7 +81,7 @@ pub(crate) struct Parallel {
     waits: [Waits; THREADS],
     flushes: [Flushes; THREADS],
     /// What each thread has in its TLB.
-    tlbs: [Arc<Counts>; THREADS],
+    tlbs: [Arc<TlbIndex>; THREADS],
 }
 
 /// TLB entries that a thread has to drop for the other one of its core.
@@ -224,7 +224,7 @@ struct Round<'a> {
     ram: usize,
     marks: &'a [AtomicU64],
     flushes: &'a [Flushes; THREADS],
-    tlbs: &'a [Arc<Counts>; THREADS],
+    tlbs: &'a [Arc<TlbIndex>; THREADS],
     /// What the graphics card has, by page.
     card: Option<Arc<[AtomicU8]>>,
     slots: Option<Arc<Slots>>,
@@ -805,8 +805,8 @@ impl Machine {
         });
         let state = self.in_parallel.as_mut().unwrap();
         for (known, t) in state.tlbs.iter_mut().zip(&self.cpus) {
-            if !Arc::ptr_eq(known, t.tlb.counts()) {
-                *known = t.tlb.counts().clone();
+            if !Arc::ptr_eq(known, t.tlb.index()) {
+                *known = t.tlb.index().clone();
             }
         }
         let ram = self.soc.ram.as_mut_ptr() as usize;

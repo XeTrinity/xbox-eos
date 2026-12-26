@@ -349,7 +349,7 @@ fn tlb_slots_evict_and_the_hint_rotates_ways() {
         t.gpr[8] = n << 7 | 5; // valid, large (64 KB)
         run_prog(&mut t, &refill);
     }
-    let mapped: Vec<u64> = t.tlb.iter().map(|e| e.pa >> 16).collect();
+    let mapped: Vec<u64> = t.tlb.entries().iter().map(|e| e.pa >> 16).collect();
     assert_eq!(mapped, [2, 3, 4, 5], "four ways: the fifth load replaces the first");
 }
 
@@ -374,7 +374,7 @@ fn the_hint_names_the_class_of_the_page_that_missed() {
         assert_eq!(t.pc, 0x300);
         t.pc = DATA;
         t.run(&mut ram, 4).unwrap();
-        let e = t.tlb[0];
+        let e = t.tlb.entries()[0];
         // A 4 KB page keeps bits 20..23 only in the index.
         let expect = if large { ea } else { ea & !0x70_0000 };
         assert_eq!((e.ea, e.size, e.pa), (expect & !(size - 1), size, 0x5_0000), "large: {large}");
@@ -411,7 +411,7 @@ fn store_faulting_on_its_second_page_writes_nothing() {
     let mut ram = FlatRam::new(0, 0x10000);
     let mut t = thread();
     split_pages(&mut t);
-    t.tlb.retain(|e| e.ea != 0x3000);
+    t.tlb_invalidate(0x3000);
     t.gpr[4] = 0x2FFE;
     t.gpr[5] = 0xAABB_CCDD;
     ram.load_words(CODE, &[stw(5, 4, 0)]);
@@ -716,7 +716,7 @@ fn software_tlb_load_and_slb_translate() {
     t.pc = CODE;
     t.run(&mut ram, 2).unwrap();
     assert_eq!(t.slb.len(), 1);
-    assert_eq!(t.tlb[..], [xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000, slot: t.tlb[0].slot }]);
+    assert_eq!(t.tlb.entries(), [xe_cpu::TlbEntry { ea: 0x2_3007_0000, size: 0x1_0000, pa: 0x1_0000, slot: Some(7 << 4) }]);
     t.msr |= msr::DR;
     t.step(&mut ram).unwrap();
     assert_eq!(t.gpr[6], 0x1234_5678);
@@ -769,7 +769,7 @@ fn hrmor_write_reaches_fetch_only_after_sync() {
 }
 
 #[test]
-fn tlb_counts_know_entries_of_every_size() {
+fn the_tlb_index_knows_entries_of_every_size() {
     let entry = |ea, size| xe_cpu::TlbEntry::window(ea, size, 0);
     let all = [
         entry(0x7000, 0x1000),
@@ -779,18 +779,102 @@ fn tlb_counts_know_entries_of_every_size() {
     ];
     let at = [0x7000, 0x9_8000, 0x3FF_F000, 0x2_1000];
     let mut t = thread();
-    let counts = t.tlb.counts().clone();
+    let index = t.tlb.index().clone();
     for (e, rb) in all.into_iter().zip(at) {
-        assert!(counts.nothing_for(rb));
-        assert!(!counts.nothing_for(rb | 0xC00), "a whole class can be anywhere");
+        assert!(index.nothing_for(rb));
         t.tlb.push(e);
-        assert!(!counts.nothing_for(rb));
-        // Another page that counts in the same place.
+        assert!(!index.nothing_for(rb));
+        // Another page in the same list.
         t.tlb.push(entry(0x40_7000, 0x1000));
         t.tlb_invalidate(0x40_7000);
-        assert!(!counts.nothing_for(rb));
+        assert!(!index.nothing_for(rb));
         t.tlb_invalidate(rb);
-        assert!(counts.nothing_for(rb) && t.tlb.is_empty());
+        assert!(index.nothing_for(rb) && t.tlb.is_empty());
+    }
+    // What the other thread of the core looks at stays right after a tlbia.
+    t.tlb.push(all[0]);
+    run_prog(&mut t, &[x(31, 0, 0, 0, 370, false)]);
+    assert!(index.nothing_for(at[0]) && t.tlb.is_empty());
+    t.tlb.push(all[1]);
+    assert!(!index.nothing_for(at[1]));
+}
+
+#[test]
+fn the_tlb_does_what_a_walk_over_a_list_does() {
+    use xe_cpu::{Tlb, TlbEntry};
+    use xe_state::State;
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) % n
+    };
+    let covers = |e: &TlbEntry, ea: u64| ea >= e.ea && ea - e.ea < e.size;
+    // Drops from the list what is `gone` and checks that the TLB dropped it too.
+    let same = |list: &mut Vec<TlbEntry>, mut dropped: Vec<TlbEntry>, gone: &dyn Fn(&TlbEntry) -> bool| {
+        let mut expect: Vec<_> = list.extract_if(.., |e| gone(e)).collect();
+        expect.sort_by_key(|e| e.pa);
+        dropped.sort_by_key(|e| e.pa);
+        assert_eq!(dropped, expect);
+    };
+    let (mut tlb, mut list) = (Tlb::default(), Vec::<TlbEntry>::new());
+    for n in 0..20_000u64 {
+        // Few places, some of which share a list, so that pages meet.
+        let mut ea = below(3) << 34 | below(2) << 28 | below(3) << 24 | below(3) << 22 | below(4) << 16 | below(16) << 12;
+        let slot = Some((below(16) << 4 | 1 << below(4)) as u16);
+        let size = [0x1000, 0x1000, 0x1000, 0x1_0000, 0x1_0000, 0x100_0000][below(if n % 512 < 32 { 6 } else { 5 }) as usize];
+        // Tells the entries apart.
+        let pa = n << 24;
+        match below(40) {
+            0..24 => {
+                let new = TlbEntry { ea: ea & !(size - 1), size, pa, slot };
+                same(&mut list, tlb.replace(new), &|e| e.slot == slot || (new.ea < e.ea + e.size && e.ea < new.ea + size));
+                list.push(new);
+            }
+            // From outside, over one that is there: the lookups below then
+            // have two to choose from.
+            24..28 => {
+                if !list.is_empty() {
+                    ea = list[below(list.len() as u64) as usize].ea;
+                }
+                let e = match below(3) {
+                    0 => TlbEntry::window(ea.saturating_sub(0x800), 0x2000, pa),
+                    1 => TlbEntry::window(ea & !(size - 1), size, pa),
+                    _ => TlbEntry { ea: ea & !(size - 1), size, pa, slot },
+                };
+                tlb.push(e);
+                list.push(e);
+            }
+            28..36 => {
+                assert!(!tlb.index().nothing_for(ea) || !list.iter().any(|e| covers(e, ea)));
+                same(&mut list, tlb.invalidate(ea), &|e| covers(e, ea));
+            }
+            36..39 => {
+                let class = below(16);
+                let rb = class << 12 | 0xC00;
+                let held = |e: &TlbEntry| e.slot.is_some_and(|s| s as u64 >> 4 == class);
+                assert_eq!(tlb.index().nothing_for(rb), !list.iter().any(held));
+                same(&mut list, tlb.invalidate(rb), &held);
+                assert!(tlb.index().nothing_for(rb));
+            }
+            _ if n % 2 == 0 => tlb = tlb.clone(),
+            _ => {
+                let (mut saved, mut plain) = (Vec::new(), Vec::new());
+                tlb.save(&mut saved).unwrap();
+                list.save(&mut plain).unwrap();
+                assert_eq!(saved, plain);
+                tlb.load(&mut &saved[..]).unwrap();
+            }
+        }
+        for ea in [ea, ea + below(0x3000), ea ^ 1 << 22, ea ^ 1 << 34] {
+            assert_eq!(tlb.find(ea), list.iter().find(|e| covers(e, ea)));
+        }
+        assert_eq!(tlb.len(), list.len());
+        if n % 64 == 0 {
+            assert_eq!(tlb.entries(), list);
+        }
     }
 }
 
