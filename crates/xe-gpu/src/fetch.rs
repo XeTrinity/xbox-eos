@@ -514,6 +514,9 @@ impl Texture {
 
     /// Apply a sampler clamp mode to an integer texel coordinate.
     fn wrap(mode: u8, v: i32, n: i32) -> Option<u32> {
+        if (0..n).contains(&v) {
+            return Some(v as u32);
+        }
         let v = match mode {
             0 => v.rem_euclid(n),
             1 => {
@@ -644,14 +647,14 @@ impl Image {
         h.iter().fold(0, |a, &b| (a ^ b).wrapping_mul(K).rotate_left(31))
     }
 
-    fn texel(&self, ram: &[u8], l: &Level, x: u32, y: u32, z: u32) -> [f32; 4] {
+    /// The tile a texel is in.
+    fn tile<'a>(&self, ram: &[u8], l: &'a Level, x: u32, y: u32, z: u32) -> &'a Tile {
         let tile = &l.tiles[((z * l.down + y / TILE) * l.across + x / TILE) as usize];
-        let tile = tile.get_or_init(|| {
+        tile.get_or_init(|| {
             let mut t: Box<Tile> = Box::new([[0.0; 4]; (TILE * TILE) as usize]);
             self.texture.decode(ram, &l.place, (x & !(TILE - 1), y & !(TILE - 1), z), l.size, &mut t);
             t
-        });
-        tile[(y % TILE * TILE + x % TILE) as usize]
+        })
     }
 
     fn sample_level(&self, ram: &[u8], t: &TexFetch, coord: [f32; 3], level: u32, linear: bool) -> [f32; 4] {
@@ -691,6 +694,8 @@ impl Image {
             at[2][0] = Some(z as u32);
         }
         let mut out = [0.0; 4];
+        // Most texels are in the same tile as the one before.
+        let mut near: Option<([u32; 3], &Tile)> = None;
         for n in 0..1usize << planes {
             let far = [n & 1, n >> 1 & 1, n >> 2];
             let w = weight[0][far[0]] * weight[1][far[1]] * weight[2][far[2]];
@@ -698,7 +703,15 @@ impl Image {
                 continue;
             }
             let v = match (at[0][far[0]], at[1][far[1]], at[2][far[2]]) {
-                (Some(x), Some(y), Some(z)) => self.texel(ram, l, x, y, z),
+                (Some(x), Some(y), Some(z)) => {
+                    let place = [x / TILE, y / TILE, z];
+                    let tile = match near {
+                        Some((p, tile)) if p == place => tile,
+                        _ => self.tile(ram, l, x, y, z),
+                    };
+                    near = Some((place, tile));
+                    tile[(y % TILE * TILE + x % TILE) as usize]
+                }
                 _ => tex.border,
             };
             for c in 0..4 {
