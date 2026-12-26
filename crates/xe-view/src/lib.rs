@@ -33,6 +33,7 @@ It starts your console as the launcher has set it up. Options for this once:
   FILE.iso             with this disc in the drive (or: --disc FILE.iso)
   --hdd FILE           with this hard drive; --hdd-scratch leaves its file as it
                        is, and keeps what the console writes in saved states
+  --fast-drives        with drives quicker than real ones, for shorter loads
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
@@ -69,6 +70,7 @@ struct Options {
     pub fuses: Option<PathBuf>,
     pub hdd: Option<PathBuf>,
     pub hdd_scratch: bool,
+    pub fast_drives: bool,
     pub disc: Option<PathBuf>,
     pub resume: Option<PathBuf>,
     pub paused: bool,
@@ -100,6 +102,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--fuses" => o.fuses = Some(value()?.into()),
             "--hdd" => o.hdd = Some(value()?.into()),
             "--hdd-scratch" => o.hdd_scratch = true,
+            "--fast-drives" => o.fast_drives = true,
             "--disc" => o.disc = Some(value()?.into()),
             "--load" => o.resume = Some(value()?.into()),
             "--paused" => o.paused = true,

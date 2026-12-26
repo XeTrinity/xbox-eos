@@ -22,7 +22,7 @@ const accents = [
 ] as const;
 
 export function SettingsPage({ prefs, running, change, tell, attempt }: PageProps) {
-  const flip = (name: string, which: "mute" | "fullscreen") => (
+  const flip = (name: string, which: "mute" | "fullscreen" | "fast_drives") => (
     <Row name={name}>
       <Switch name={name} on={prefs[which]} onChange={(on) => change({ [which]: on })} />
     </Row>
@@ -43,6 +43,9 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
         </Group>
         <Group name="Picture">
           {flip("Start in full screen", "fullscreen")}
+        </Group>
+        <Group name="Loading">
+          {flip("Faster drives", "fast_drives")}
         </Group>
         <Group name="Controller">
           <Controller tell={tell} />

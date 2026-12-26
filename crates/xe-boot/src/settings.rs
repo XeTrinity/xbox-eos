@@ -65,6 +65,8 @@ pub struct Settings {
     pub volume: f32,
     pub mute: bool,
     pub fullscreen: bool,
+    /// Whether the console's drives are quicker than real ones.
+    pub fast_drives: bool,
     /// Folders with disc images, besides the user's own.
     pub folders: Vec<PathBuf>,
     /// The attached hard drive, relative to the user's folder if it is in it.
@@ -87,6 +89,7 @@ impl Default for Settings {
             volume: 0.7,
             mute: false,
             fullscreen: false,
+            fast_drives: false,
             folders: Vec::new(),
             drive: None,
             drives: Vec::new(),
@@ -260,6 +263,7 @@ mod tests {
             accent: Accent([1, 0xA2, 0xFF]),
             view: View::Covers,
             volume: 0.25,
+            fast_drives: true,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),
             keys: [("a".into(), vec!["Space".into()])].into(),

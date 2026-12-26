@@ -123,6 +123,42 @@ fn a_dma_write_survives_and_reads_back_in_pieces() {
     assert_eq!(s.read_u8(sata::HDD + 0x22).unwrap(), 4);
 }
 
+/// Read 64 KB from both drives. Returns the ticks each took, and what arrived.
+fn read_both(fast: bool, hdd: &Path, disc: &Path) -> [(u64, Vec<u8>); 2] {
+    let mut s = drive(hdd);
+    s.change_disc(Some(Disc::open(disc).unwrap()));
+    settle(&mut s);
+    (s.hdd.unit.fast, s.dvd.unit.fast) = (fast, fast);
+    [sata::HDD, sata::DVD].map(|port| {
+        if port == sata::HDD {
+            command(&mut s, port, 0xC8, 0, 128);
+        } else {
+            packet(&mut s, [0x28, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0]);
+        }
+        s.ram[BUFFER as usize..][..1 << 16].fill(0);
+        start_dma(&mut s, port, &[(BUFFER, 0x8000), (BUFFER + 0x8000, 0x8000)], true);
+        let mut ticks = 0;
+        while let Some(n) = s.sata_next_event() {
+            s.sata_tick(n);
+            ticks += n;
+        }
+        (ticks, s.ram[BUFFER as usize..][..1 << 16].to_vec())
+    })
+}
+
+#[test]
+fn fast_drives_bring_the_same_data_sooner() {
+    let (hdd, disc) = (Temp::new("fast-hdd"), Temp::new("fast-disc"));
+    let data: Vec<u8> = (0..1u32 << 16).map(|i| (i / 512 + i) as u8).collect();
+    DiskImage::create(&hdd.0, 1 << 11).unwrap();
+    DiskImage::open(&hdd.0, false).unwrap().write(0, &data).unwrap();
+    std::fs::write(&disc.0, &data).unwrap();
+    for ((slow, a), (fast, b)) in read_both(false, &hdd.0, &disc.0).into_iter().zip(read_both(true, &hdd.0, &disc.0)) {
+        assert!(a == data && b == data);
+        assert!(fast * 4 < slow, "{fast} and {slow} ticks");
+    }
+}
+
 #[test]
 fn a_read_shorter_than_its_table_leaves_the_bus_master_active() {
     let t = Temp::new("short");
