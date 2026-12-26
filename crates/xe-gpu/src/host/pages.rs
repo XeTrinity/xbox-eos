@@ -305,7 +305,7 @@ mod tests {
         assert!(!p.claimed().reads);
         p.resolved(2 * PAGE, 2 * PAGE);
         assert!(p.claimed().reads);
-        p.settled(&[2 * PAGE..4 * PAGE]);
+        p.settled(&[2 * PAGE..3 * PAGE, 3 * PAGE..4 * PAGE]);
         p.resolved(3 * PAGE, PAGE);
         assert!(p.claimed().reads);
 
