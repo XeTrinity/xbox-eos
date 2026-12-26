@@ -94,9 +94,13 @@ impl Pages {
         &self.claims
     }
 
-    /// The claims since the last call.
+    /// The claims since the last call, without pages that were written in the
+    /// meantime: pointers to those stay, and so must what [`Slots`] knows of
+    /// them.
     pub fn claimed(&mut self) -> Claims {
-        std::mem::take(&mut self.claims)
+        let mut claims = std::mem::take(&mut self.claims);
+        claims.pages.retain(|&n| self.state[n as usize].load(Relaxed) != 0);
+        claims
     }
 
     pub fn shared(&self) -> Arc<[AtomicU8]> {
@@ -316,6 +320,19 @@ mod tests {
         p.written(5 * PAGE, PAGE);
         p.report(5 * PAGE, 32);
         assert!(p.claimed().reads);
+    }
+
+    #[test]
+    fn a_pointer_that_stays_is_found_the_next_time() {
+        let mut p = Pages::new(16 * PAGE);
+        p.slots().hold(2, 7);
+        p.stale(2 * PAGE, PAGE, |_| ());
+        // Written through the pointer while it was copied.
+        p.outdated(2 * PAGE);
+        let held = |p: &mut Pages| p.claimed().pages.iter().map(|&n| p.slots().release(n as usize)).collect::<Vec<_>>();
+        assert!(held(&mut p).is_empty());
+        p.stale(2 * PAGE, PAGE, |_| ());
+        assert!(matches!(held(&mut p)[..], [Held::In(7)]));
     }
 
     #[test]
