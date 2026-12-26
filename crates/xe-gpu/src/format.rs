@@ -51,16 +51,21 @@ impl Endian {
 /// The Xenos half float: exponent 31 is an ordinary exponent, there is no
 /// infinity or NaN.
 pub mod half {
+    /// 2 to the power of `e`. Windows has no quick `powi`.
+    fn power(e: i32) -> f32 {
+        f32::from_bits(((e + 127) as u32) << 23)
+    }
+
     pub fn to_f32(v: u16) -> f32 {
         let (s, e, m) = (v >> 15, (v >> 10 & 31) as i32, (v & 0x3FF) as f32 / 1024.0);
-        let mag = if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) };
+        let mag = if e == 0 { m * power(-14) } else { (1.0 + m) * power(e - 15) };
         if s != 0 { -mag } else { mag }
     }
 
     pub fn from_f32(v: f32) -> u16 {
         let s = if v.is_sign_negative() { 0x8000 } else { 0 };
         let a = v.abs();
-        if a.is_nan() || a < 2f32.powi(-25) {
+        if a.is_nan() || a < power(-25) {
             return s;
         }
         s | small(a, 10, 5, 15) as u16
@@ -73,7 +78,7 @@ pub mod half {
             return 0;
         }
         let exp = ((a.to_bits() >> 23) as i32 - 127).max(1 - bias);
-        let unit = 2f64.powi(exp - m as i32);
+        let unit = f64::from_bits(((exp - m as i32 + 1023) as u64) << 52);
         let scaled = (a as f64 / unit).round_ties_even();
         let steps = ((exp + bias - 1).max(0) as u64) << m;
         (steps + scaled as u64).min(max as u64) as u32
@@ -82,13 +87,13 @@ pub mod half {
     /// The 7e3 colour format: 7 mantissa bits, 3 exponent bits.
     pub fn from_7e3(v: u32) -> f32 {
         let (e, m) = ((v >> 7 & 7) as i32, (v & 0x7F) as f32 / 128.0);
-        if e == 0 { m * 0.25 } else { (1.0 + m) * 2f32.powi(e - 3) }
+        if e == 0 { m * 0.25 } else { (1.0 + m) * power(e - 3) }
     }
 
     /// The 20e4 depth format: 20 mantissa bits, 4 exponent bits, below 2.
     pub fn from_20e4(v: u32) -> f32 {
         let (e, m) = ((v >> 20 & 15) as i32, (v & 0xF_FFFF) as f32 / 1048576.0);
-        if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) }
+        if e == 0 { m * power(-14) } else { (1.0 + m) * power(e - 15) }
     }
 
     pub fn to_20e4(v: f32) -> u32 {

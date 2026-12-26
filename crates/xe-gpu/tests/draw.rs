@@ -244,6 +244,11 @@ fn the_card_may_fall_far_behind() {
 fn vertices_that_change_while_they_are_copied_are_copied_again() {
     both(|new| {
         let mut s = new(16, 8);
+        if s.software {
+            // It reads memory when it gets to it, and never while CPU threads
+            // run.
+            return;
+        }
         s.r.begin_beside();
         s.draw(6, &quad(8.0, 8.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
         // A CPU thread that still has the page, and says nothing.
@@ -795,6 +800,60 @@ impl Noise {
     }
     fn unit(&mut self) -> f32 {
         self.below(1 << 20) as f32 / (1 << 20) as f32
+    }
+}
+
+#[test]
+fn triangles_of_one_draw_are_drawn_in_order() {
+    let mut noise = Noise(5);
+    for n in 0..240 {
+        // Small and large ones, many over each other.
+        let corners: Vec<[f32; 4]> = (0..20)
+            .flat_map(|k| {
+                let size = [3.0, 9.0, 40.0][k % 3];
+                let (x, y) = (noise.unit() * 32.0 - size / 2.0, noise.unit() * 32.0 - size / 2.0);
+                [(); 3].map(|_| [x + noise.unit() * size, y + noise.unit() * size, noise.unit(), noise.unit()])
+            })
+            .collect();
+        let (target, dest) = [(0, 6), (7, 32), (3, 7)][n % 3];
+        let blend = [0x0001_0001, 0x0706_0706, 0x0101_0101][n / 3 % 3];
+        let depth = [0, 2 | 4 | noise.below(8) << 4, noise.next() & 0xFFF_FF7F & !(1 << 3)][n / 9 % 3];
+        let test = [0, 8 | 4, 16][n / 27 % 3];
+        let mask = if n % 5 == 0 { noise.below(15) + 1 } else { 15 };
+        let (msaa, stencil) = (noise.below(3), noise.next() & 0xFF_FFFF);
+        // Depth in tiles of its own, in those of the colour, or in some of them.
+        let place = [100, 0, 1][n / 5 % 3];
+        let [together, apart] = [true, false].map(|together| {
+            let mut s = Scene::new(32, 32, None);
+            s.z = true;
+            // All four channels from z and w: z, w, w, z.
+            let mut out = mov(0, 0);
+            out[1] = (3 << 4 | 1 << 6) << 16 | (3 << 4 | 1 << 6) << 8;
+            s.ps = [cf(exec_end(1, 1, 0), 0), out].concat();
+            let set = [
+                (0x2000, 80 | msaa << 16),
+                (0x2001, target << 16),
+                (0x2002, place),
+                (0x2104, mask),
+                (0x210C, stencil),
+                (0x210D, stencil),
+                (0x210E, 0.5f32.to_bits()),
+                (0x2200, depth),
+                (0x2201, blend),
+                (0x2202, test),
+            ];
+            set.into_iter().for_each(|(r, v)| s.regs[r] = v);
+            if together {
+                s.draw(4, &corners);
+            } else {
+                corners.as_chunks::<3>().0.iter().for_each(|t| s.draw(4, t));
+            }
+            s.regs[0x2200] = 0;
+            let count = passed(&mut s);
+            s.z = false;
+            [s.copy(32, 32, 1 << 20, dest), s.copy(32, 32, 1 << 20 | 4, 22), vec![count]]
+        });
+        assert!(together == apart, "{n}: target {target} blend {blend:x} depth {depth:x} at {place} test {test} mask {mask} msaa {msaa}");
     }
 }
 
