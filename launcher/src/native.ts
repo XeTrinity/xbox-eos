@@ -76,8 +76,10 @@ export type Controls = {
   keys: Record<string, string>;
   /** The names of a gamepad's buttons in the order of `Gamepad.buttons`. */
   buttons: string[];
+  game_bar: boolean;
 };
 
+export const openGameBarSettings = () => invoke<void>("open_game_bar_settings");
 export const controls = () => invoke<Controls>("controls");
 export const bindKey = (id: string, key: string) => invoke<Controls>("bind_key", { id, key });
 export const bindButton = (id: string, button: string) => invoke<Controls>("bind_button", { id, button });

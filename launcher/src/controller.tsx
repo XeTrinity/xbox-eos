@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Gamepad2, RotateCcw } from "lucide-react";
+import { ExternalLink, Gamepad2, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { PageProps } from "./app";
 import * as native from "./native";
@@ -89,6 +89,15 @@ export function Controller({ tell }: Pick<PageProps, "tell">) {
           </Button>
         )}
       </div>
+      {controls?.game_bar && (
+        <div className="flex min-h-13 items-center gap-3 px-4 py-2.5 text-[13px]">
+          <p className="mr-auto">If the guide button opens Game Bar, turn that off in Windows settings.</p>
+          <Button aria-label="Open Windows settings" onClick={() => native.openGameBarSettings()}>
+            <ExternalLink />
+            Open
+          </Button>
+        </div>
+      )}
     </>
   );
 }

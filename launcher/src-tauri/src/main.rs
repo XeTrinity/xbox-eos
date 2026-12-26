@@ -64,6 +64,7 @@ fn main() {
             settings::change_settings,
             settings::clear_cache,
             settings::controls,
+            settings::open_game_bar_settings,
             settings::open_home,
             settings::open_licenses,
             settings::preferences,

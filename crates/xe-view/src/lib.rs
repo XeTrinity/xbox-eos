@@ -5,6 +5,7 @@ mod app;
 mod bar;
 mod bench;
 mod console;
+mod guide;
 mod input;
 mod job;
 mod machine;

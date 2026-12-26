@@ -11,6 +11,10 @@ settings before you start the console:
 | X, Y | X, Y | | Right stick | I J K L, H to click |
 | Start, Back | Tab, ` | | Bumpers | Q, O |
 | D-pad | Arrow keys | | Triggers | E, U |
+| Guide | Home | | | |
+
+On Windows the guide button of a gamepad opens Game Bar as well. To stop that, turn it off in the
+Windows settings, under Gaming > Game Bar. The controller part of the launcher's settings opens them.
 
 | Key | |
 |---|---|
