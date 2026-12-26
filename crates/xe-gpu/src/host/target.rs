@@ -7,6 +7,7 @@
 //! depth surface, say), and going through the bits gets all cases right.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use wgpu::*;
@@ -114,6 +115,9 @@ pub struct Targets {
     list: Vec<Target>,
     /// The target that has the only copy of a tile. None: the buffer has it.
     owner: Box<[Option<usize>; N]>,
+    /// Targets that own every tile of these tile rows, so that most draws need
+    /// not look at any.
+    held: Vec<(usize, Range<u32>)>,
     layout: BindGroupLayout,
     /// By whether it is depth, and the samples.
     stores: HashMap<(bool, u32), (BindGroupLayout, Soon<ComputePipeline>)>,
@@ -190,7 +194,7 @@ impl Targets {
             // Without the thread they are built when they are used.
             let _ = std::thread::Builder::new().name("shaders".into()).spawn(work);
         }
-        Targets { list: Vec::new(), owner: Box::new([None; N]), layout, stores, loads }
+        Targets { list: Vec::new(), owner: Box::new([None; N]), held: Vec::new(), layout, stores, loads }
     }
 
     pub fn view(&self, n: usize) -> &TextureView {
@@ -200,14 +204,19 @@ impl Targets {
     /// Everything the targets hold is out of date.
     pub fn forget(&mut self) {
         self.owner.fill(None);
+        self.held.clear();
         self.list.iter_mut().for_each(|t| t.valid.fill(false));
     }
 
     /// Get the target of a surface ready to draw to pixel rows `y`, which it
     /// then has the only copy of.
     pub fn acquire(&mut self, f: &mut Core, key: Key, y: (u32, u32)) -> usize {
-        let me = self.list.iter().position(|t| t.key == key).unwrap_or_else(|| self.create(f, key));
         let rows = key.rows(y);
+        let holds = |h: &&(usize, Range<u32>)| self.list[h.0].key == key && h.1.start <= rows.start && rows.end <= h.1.end;
+        if let Some(h) = self.held.iter().find(holds) {
+            return h.0;
+        }
+        let me = self.list.iter().position(|t| t.key == key).unwrap_or_else(|| self.create(f, key));
         let mut missing = Box::new([false; N]);
         let mut any = false;
         for t in key.tiles(rows.clone()) {
@@ -218,13 +227,16 @@ impl Targets {
             self.store(f, |t| missing[t]);
             self.load(f, me, &rows, &missing);
         }
-        for t in key.tiles(rows) {
+        for t in key.tiles(rows.clone()) {
             if self.owner[t] != Some(me) {
                 self.owner[t] = Some(me);
                 self.list.iter_mut().for_each(|o| o.valid[t] = false);
+                self.held.clear();
             }
             self.list[me].valid[t] = true;
         }
+        self.held.retain(|h| h.0 != me);
+        self.held.push((me, rows));
         me
     }
 
@@ -293,6 +305,7 @@ impl Targets {
                 if self.owner[t] == Some(n) && want(t) {
                     tiles[t] = true;
                     self.owner[t] = None;
+                    self.held.clear();
                     let row = (t as u32 + TILES - s.base) % TILES / s.pitch;
                     (lo, hi) = (lo.min(row), hi.max(row + 1));
                 }
