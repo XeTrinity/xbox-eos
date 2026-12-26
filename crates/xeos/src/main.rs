@@ -666,7 +666,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         for s in &c.slb {
             println!("  slb[{:2}] esid {:#x} -> vsid {:#x} flags {:#05x}", s.index, s.esid, s.vsid, s.flags);
         }
-        for t in c.tlb.iter() {
+        for t in c.tlb.entries() {
             println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
         }
     }
