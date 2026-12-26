@@ -1,9 +1,11 @@
 //! The connection to the host's graphics card.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use wgpu::{Backends, Features, Limits};
+
+use super::clock::Clock;
 
 /// What drawing has cost so far, for whoever looks for hold-ups.
 #[derive(Default, Debug)]
@@ -13,6 +15,11 @@ pub struct Timings {
     pub pipeline_nanos: AtomicU64,
     /// Time the console has waited for the drawing thread.
     pub blocked_nanos: AtomicU64,
+    /// Time the drawing thread has worked, without its waits for the card.
+    pub drawing_nanos: AtomicU64,
+    /// Time the card has worked for the console, while `measure` is set.
+    pub card_nanos: AtomicU64,
+    pub measure: AtomicBool,
 }
 
 /// What the renderer draws with. xe-view shares its own with it, so that
@@ -66,7 +73,7 @@ pub fn descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     let has = adapter.limits();
     wgpu::DeviceDescriptor {
         label: Some("xbox-eos"),
-        required_features: NEEDED,
+        required_features: NEEDED | adapter.features() & Clock::NEEDED,
         required_limits: Limits {
             max_storage_buffer_binding_size: super::MEMORY,
             max_buffer_size: super::MEMORY,

@@ -8,10 +8,12 @@ use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 use wgpu::*;
 
+use super::clock::Clock;
 use super::pages::Copies;
 use super::pipeline::{self, Pipeline, Shape};
 use super::target::{self, Targets};
@@ -179,6 +181,8 @@ pub(crate) struct Core {
     counter: Option<Counter>,
     /// What to count from when there is no counter yet.
     count_from: u32,
+    /// Time spent waiting for the card since [`Core::worked`].
+    waited: Duration,
 }
 
 /// Counts the samples that pass, one query for each render pass.
@@ -202,7 +206,13 @@ impl Core {
         let indices = buffer("indices", INDICES as u64 * 4, BufferUsages::INDEX | BufferUsages::STORAGE | BufferUsages::COPY_DST);
         let (orders, theirs) = sync_channel(SUBMISSIONS);
         let (done, spare) = channel();
-        let s = Submitter { card: card.clone(), uniforms: uniforms.clone(), indices: indices.clone(), unfinished: VecDeque::new() };
+        let s = Submitter {
+            clock: Clock::new(&card),
+            card: card.clone(),
+            uniforms: uniforms.clone(),
+            indices: indices.clone(),
+            unfinished: VecDeque::new(),
+        };
         let thread =
             std::thread::Builder::new().name("submitting".into()).spawn(move || s.run(theirs, done)).expect("a thread to submit on");
         Core {
@@ -224,6 +234,7 @@ impl Core {
             resolved: Vec::new(),
             counter: None,
             count_from: 0,
+            waited: Duration::ZERO,
             card,
         }
     }
@@ -371,6 +382,12 @@ impl Core {
         BindingResource::Buffer(BufferBinding { buffer: &self.uniforms, offset: 0, size: BufferSize::new(WINDOW) })
     }
 
+    /// Count the time since then as work, except for the waits.
+    fn worked(&mut self, since: Instant) {
+        let worked = since.elapsed().saturating_sub(std::mem::take(&mut self.waited));
+        self.card.timings.drawing_nanos.fetch_add(worked.as_nanos() as u64, Relaxed);
+    }
+
     /// Have something written before everything not yet submitted.
     fn put(&mut self, to: &Buffer, at: usize, data: &[u8]) {
         let next = &mut self.next;
@@ -401,15 +418,20 @@ impl Core {
         self.resolved.clear();
     }
 
-    fn order(&self, order: Order) {
+    /// This waits when the submitting thread is far behind.
+    fn order(&mut self, order: Order) {
+        let t = Instant::now();
         self.orders.as_ref().unwrap().send(order).expect("the submitting thread has stopped");
+        self.waited += t.elapsed();
     }
 
     fn wait(&mut self) {
         self.submit();
         let (reply, answer) = channel();
         self.order(Order::Wait(reply));
+        let t = Instant::now();
         answer.recv().expect("the submitting thread has stopped");
+        self.waited += t.elapsed();
     }
 
     /// Submit, and read ranges of a buffer once that is done.
@@ -417,7 +439,9 @@ impl Core {
         let (reply, coming) = channel();
         self.copy(buffer, ranges, reply);
         self.submit();
+        let t = Instant::now();
         let c = Coming::arrive(&self.card, coming);
+        self.waited += t.elapsed();
         c.buffer.get_mapped_range(..).expect("reading back from the graphics card").to_vec()
     }
 
@@ -508,13 +532,16 @@ impl Back {
                 Err(TryRecvError::Empty) => {
                     // Many small submissions take far longer than a big one.
                     if std::mem::take(&mut waiting) {
+                        let began = Instant::now();
                         self.core.submit();
+                        self.core.worked(began);
                     }
                     batches.recv().ok()
                 }
                 r => r.ok(),
             };
             let Some(mut b) = next else { return };
+            let began = Instant::now();
             let mut work = std::mem::take(&mut b.work);
             for w in work.drain(..) {
                 waiting |= matches!(w, Work::Submit);
@@ -525,6 +552,7 @@ impl Back {
             b.bytes.clear();
             b.spans.clear();
             b.slots.clear();
+            self.core.worked(began);
             let _ = spare.send(b);
         }
     }
@@ -608,7 +636,7 @@ impl Back {
         let f = &mut self.core;
         let pipe = &mut self.pipelines[d.pipeline];
         if let Err(coming) = pipe {
-            let t = std::time::Instant::now();
+            let t = Instant::now();
             let built = match coming.try_recv() {
                 Err(TryRecvError::Empty) if d.optional => return,
                 Err(TryRecvError::Empty) => coming.recv().ok(),
@@ -776,6 +804,7 @@ struct Submitter {
     indices: Buffer,
     /// Submissions the card may still be working on, and their passes.
     unfinished: VecDeque<(SubmissionIndex, usize)>,
+    clock: Option<Clock>,
 }
 
 impl Submitter {
@@ -806,8 +835,14 @@ impl Submitter {
                 data.clear();
             }
         }
-        let commands = std::mem::take(&mut s.commands);
-        let submission = self.card.queue.submit(commands.into_iter().flatten().map(CommandEncoder::finish));
+        let clock = self.clock.as_mut().filter(|_| self.card.timings.measure.load(Relaxed));
+        let (before, after, times) =
+            clock.map(|c| c.around(&self.card.device)).map_or((None, None, None), |(b, a, t)| (Some(b), Some(a), Some(t)));
+        let commands = std::mem::take(&mut s.commands).into_iter().flatten().map(CommandEncoder::finish);
+        let submission = self.card.queue.submit(before.into_iter().chain(commands).chain(after));
+        if let (Some(clock), Some(times)) = (&self.clock, times) {
+            clock.collect(&self.card, times);
+        }
         for (buffer, reply) in s.copies.drain(..) {
             let (done, mapped) = channel();
             buffer.map_async(MapMode::Read, .., move |r| {
@@ -894,5 +929,29 @@ mod tests {
         back.core.report(reply);
         back.core.submit();
         drop(count.recv().unwrap());
+    }
+
+    #[test]
+    fn the_card_tells_how_long_it_worked() {
+        let Ok(card) = Card::open() else {
+            eprintln!("skipped: no graphics card");
+            return;
+        };
+        if !card.device.features().contains(Clock::NEEDED) {
+            eprintln!("skipped: the card cannot tell the time");
+            return;
+        }
+        let timings = card.timings.clone();
+        let mut back = Back::new(card);
+        let mem = back.core.mem.clone();
+        let mut clear = || {
+            back.core.main().clear_buffer(&mem, 0, None);
+            back.core.wait();
+            timings.card_nanos.load(Relaxed)
+        };
+        assert_eq!(clear(), 0);
+        timings.measure.store(true, Relaxed);
+        let first = clear();
+        assert!(first > 0 && clear() > first);
     }
 }

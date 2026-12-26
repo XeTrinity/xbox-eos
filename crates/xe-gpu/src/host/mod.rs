@@ -17,6 +17,7 @@
 //! results do not depend on how far that thread is.
 
 mod back;
+mod clock;
 mod device;
 mod history;
 mod pages;

@@ -64,7 +64,9 @@ What is easy to get wrong:
 - A saved state holds the console's memory, **keys included**, and fits only the drive contents it
   was saved with. `--hdd-scratch` leaves the drive's file as it is.
 - `xe-view --bench SECONDS --warm SECONDS --out FILE` measures frame times. Add `--load` and `--pad`
-  to play the same scene each time.
+  to play the same scene each time. It also tells how long the console, the drawing thread and the
+  graphics card worked for a frame: they work side by side, so the longest is the limit. Games that
+  wait for the display show 60, 30 or 20 pictures a second, so compare these times, not only the rate.
 
 ## Known gaps
 
