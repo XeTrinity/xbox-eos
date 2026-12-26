@@ -48,17 +48,24 @@ impl Surface {
 }
 
 impl Surface {
-    /// [`Surface::index`] for a batch of one-word samples.
-    pub fn indices<const N: usize>(&self, x: &[u32; N], y: &[u32; N]) -> [u32; N] {
-        let mut out = [0; N];
-        let half = if self.depth { TILE_W / 2 } else { 0 };
-        for i in 0..N {
-            // Division by 80, exact below 43690 (x is under 16384).
-            let col = x[i] * 52429 >> 22;
-            let tile = (self.base + y[i] / TILE_H * self.pitch + col) % TILES;
-            out[i] = tile * TILE_W * TILE_H + y[i] % TILE_H * TILE_W + (x[i] - col * TILE_W + half) % TILE_W;
+    /// Where a sample is for each pixel of the quad at `x`, `y` (both even),
+    /// by the number of the sample. The samples of a quad are always in one
+    /// half of a tile. `msaa` is log2 of the samples per pixel in x and y.
+    pub fn quad(&self, x: u32, y: u32, msaa: (u32, u32)) -> impl Fn(usize) -> [u32; 4] + use<> {
+        let first = self.index(x << msaa.0, y << msaa.1) as u32;
+        let words = self.words;
+        let (right, down) = (words << msaa.0, TILE_W << msaa.1);
+        move |n| {
+            let at = first + (n as u32 & ((1 << msaa.0) - 1)) * words + (n as u32 >> msaa.0) * TILE_W;
+            [at, at + right, at + down, at + right + down]
         }
-        out
+    }
+
+    /// The tiles the rows of samples in `rows` are in: the first, and how
+    /// many follow from there.
+    pub fn tiles(&self, rows: std::ops::Range<u32>) -> (u32, u32) {
+        let (top, end) = (rows.start / TILE_H, rows.end.div_ceil(TILE_H));
+        ((self.base + top * self.pitch) % TILES, (end - top) * self.pitch)
     }
 }
 
@@ -91,6 +98,21 @@ impl Edram {
 }
 
 impl Edram {
+    /// Store the same in every sample of a part of a row.
+    pub fn fill_row(&self, s: &Surface, columns: std::ops::Range<u32>, y: u32, v: u64) {
+        let half = TILE_W / 2 / s.words;
+        let mut x = columns.start;
+        while x < columns.end {
+            // Half a tile lies in one piece.
+            let end = (x / half * half + half).min(columns.end);
+            let from = s.index(x, y);
+            for (n, w) in self.words[from..from + ((end - x) * s.words) as usize].iter().enumerate() {
+                w.store(if s.words == 2 && n & 1 != 0 { (v >> 32) as u32 } else { v as u32 }, Relaxed);
+            }
+            x = end;
+        }
+    }
+
     /// Replace everything with the bytes of little-endian words.
     pub fn fill(&self, bytes: &[u8]) {
         for (w, b) in self.words.iter().zip(bytes.as_chunks().0) {

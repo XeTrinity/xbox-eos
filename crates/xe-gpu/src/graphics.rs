@@ -119,6 +119,8 @@ impl Graphics {
             }
             self.enter_software(ram);
             self.soft.draw(regs, code, prim, indices, ram);
+            // CPU threads may be about to run, as they do beside the card.
+            self.soft.flush(ram);
         }
     }
 
