@@ -23,7 +23,7 @@ mod tlb;
 pub use bus::{Bus, BusFault, FlatRam};
 pub use insn::Insn;
 pub use state::{Event, Fast, SlbEntry, Thread, TlbEntry, ctrl, irq, msr, spr, tscr};
-pub use tlb::{Counts, Tlb};
+pub use tlb::{Tlb, TlbIndex};
 
 /// Why execution stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]

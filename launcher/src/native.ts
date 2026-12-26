@@ -43,6 +43,8 @@ export type Settings = {
   volume: number;
   mute: boolean;
   fullscreen: boolean;
+  /** Whether the console's drives are quicker than real ones. */
+  fast_drives: boolean;
 };
 export type Preferences = Settings & {
   on_accent: string;

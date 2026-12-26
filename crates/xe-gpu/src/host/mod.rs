@@ -47,7 +47,7 @@ use crate::format::{Endian, target as rt};
 use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
-use back::{Back, Batch, Count, Slot, What, Work};
+use back::{Back, Batch, Coming, Slot, What, Work};
 use history::{History, Line};
 use pipeline::{Builders, Pixels, Queue, Shape};
 
@@ -56,6 +56,9 @@ pub const MEMORY: u64 = 512 << 20;
 const REPORT: usize = 32;
 /// Batches that may wait for the drawing thread.
 const WAITING: usize = 16;
+/// How often a page is copied back in vain before that stops. Games may write
+/// one several times a frame, and take turns between a few.
+const PATIENCE: u8 = 16;
 
 struct Program {
     shader: Arc<Shader>,
@@ -185,7 +188,13 @@ pub struct Host {
     /// Whether the card counts samples.
     counting: bool,
     /// Counts on their way to places in memory, oldest first.
-    reports: Vec<(usize, Receiver<Count>)>,
+    reports: Vec<(usize, Receiver<Coming>)>,
+    /// Pages the console has read after a resolve, and how many more copies
+    /// may be in vain. It will likely read them again, and should not have to
+    /// wait for whatever is being drawn then.
+    wanted: FxHashMap<usize, u8>,
+    /// Copies of such pages on their way, each of the last resolve there.
+    copies: Vec<(Range<usize>, Receiver<Coming>)>,
     /// What was copied since [`Host::begin_beside`], and as what.
     beside: Option<(Vec<Range<usize>>, Vec<u8>)>,
     batch: Batch,
@@ -236,6 +245,8 @@ impl Host {
             hasty: false,
             counting: false,
             reports: Vec::new(),
+            wanted: Default::default(),
+            copies: Vec::new(),
             beside: None,
             batch: Batch::default(),
             submitted: true,
@@ -368,11 +379,76 @@ impl Host {
         self.fetch(self.pages.all_pending(), ram);
     }
 
-    /// Get what resolves wrote to this range and right beside it.
+    /// Get what resolves wrote to this range, and right beside it unless
+    /// copies of the range are on their way.
     pub fn settle_range(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        for page in at / pages::PAGE..(at + len).div_ceil(pages::PAGE) {
+            if self.pages.pending(page * pages::PAGE, 1) {
+                self.wanted.insert(page, PATIENCE);
+            }
+        }
+        let (now, later) = std::mem::take(&mut self.copies).into_iter().partition(|c| c.0.start < at + len && at < c.0.end);
+        self.copies = later;
+        self.take(now, ram);
+        if !self.pages.pending(at, len) {
+            return;
+        }
         let mut ranges = self.pages.all_pending();
         ranges.retain(|r| r.start < at + len && at < r.end);
         self.fetch(ranges, ram);
+    }
+
+    fn take(&mut self, copies: Vec<(Range<usize>, Receiver<Coming>)>, ram: &mut [u8]) {
+        if copies.is_empty() {
+            return;
+        }
+        self.submit();
+        for (range, copy) in copies {
+            let c = self.arrive(copy);
+            let data = c.buffer.get_mapped_range(..).expect("reading back from the graphics card");
+            for (at, page) in range.step_by(pages::PAGE).zip(data.chunks(pages::PAGE)) {
+                if self.pages.pending(at, 1) {
+                    let to = at..at + pages::PAGE;
+                    ram[to.clone()].copy_from_slice(page);
+                    self.pages.settled(std::slice::from_ref(&to));
+                }
+            }
+        }
+    }
+
+    fn arrive(&self, coming: Receiver<Coming>) -> Coming {
+        let _blocked = Stopwatch::new(&self.card.timings, |t| &t.blocked_nanos);
+        Coming::arrive(&self.card, coming)
+    }
+
+    fn copy_wanted(&mut self, r: Range<usize>) {
+        let wanted = &mut self.wanted;
+        self.copies.retain(|(old, _)| {
+            let replaced = old.start < r.end && r.start < old.end;
+            for page in old.clone().step_by(pages::PAGE).map(|at| at / pages::PAGE).filter(|_| replaced) {
+                match wanted.get_mut(&page) {
+                    Some(1) => _ = wanted.remove(&page),
+                    Some(left) => *left -= 1,
+                    None => (),
+                }
+            }
+            !replaced
+        });
+        if wanted.is_empty() {
+            return;
+        }
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for at in r.step_by(pages::PAGE).filter(|at| wanted.contains_key(&(at / pages::PAGE))) {
+            match runs.last_mut() {
+                Some(run) if run.end == at => run.end += pages::PAGE,
+                _ => runs.push(at..at + pages::PAGE),
+            }
+        }
+        for run in runs {
+            let (reply, copy) = channel();
+            self.copies.push((run.clone(), copy));
+            self.push(Work::Copy(run, reply));
+        }
     }
 
     fn fetch(&mut self, ranges: Vec<Range<usize>>, ram: &mut [u8]) {
@@ -432,10 +508,7 @@ impl Host {
         self.reports = later;
         self.submit();
         for (at, count) in now {
-            let _blocked = Stopwatch::new(&self.card.timings, |t| &t.blocked_nanos);
-            let c = count.recv().expect("the drawing thread has stopped");
-            let _ = self.card.device.poll(PollType::Wait { submission_index: Some(c.submission), timeout: None });
-            c.mapped.recv().expect("reading a count back from the graphics card");
+            let c = self.arrive(count);
             let report = &mut ram[at..at + REPORT];
             report.fill(0);
             report[16..20].copy_from_slice(&c.buffer.get_mapped_range(..).expect("reading a count back from the graphics card"));
@@ -462,6 +535,7 @@ impl Host {
     /// Memory is no longer what it was, all of it.
     pub fn forget_memory(&mut self) {
         self.reports.clear();
+        self.copies.clear();
         self.pages.reset();
     }
 
@@ -599,7 +673,7 @@ impl Host {
         let solid = matches!(d.shape, Shape::Polygon | Shape::Sloped) && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
         let b = &mut self.batch;
         let from = b.words.len();
-        b.words.extend(prims.iter().flatten());
+        b.words.extend_from_slice(prims.as_flattened());
         let indices = from..b.words.len();
         d.uniforms(regs, [&vs, &ps], &textures, &mut b.words);
         let work = back::Draw {
@@ -681,6 +755,7 @@ impl Host {
             let words = self.words(&w);
             let groups = ((x1 - (x0 & !7)).div_ceil(8), (y1 - (y0 & !7)).div_ceil(8));
             self.push(Work::Resolve { from: key, rows: (y0, y1), to: at..end, words, groups });
+            self.copy_wanted(at..end);
         }
         let mut fill = |key: target::Key, value: [u32; 2]| {
             let mut w = target::surface_words(&key).to_vec();
@@ -701,7 +776,7 @@ impl Host {
     }
 
     /// Draw the front buffer into a texture, `Rgba8Unorm` and at least its
-    /// size. The drawing thread calls `done` once commands that use the
+    /// size. Another thread calls `done` once commands that use the
     /// picture may be submitted.
     pub fn show(&mut self, front: &Front, ram: &[u8], picture: &TextureView, done: impl FnOnce() + Send + 'static) {
         let size = front.pitch.next_multiple_of(32) as usize * front.height.next_multiple_of(32) as usize * 4;

@@ -31,6 +31,8 @@ saved.
 - If your dump has the disc's security sector, put it next to the image under the same name, with
   `.security` or `.ss`. Without one, the emulator makes one up and has it accepted.
 - A game can stutter or miss an object for a few frames the first time it does something.
+- "Faster drives" in the settings makes loading a little shorter, from the next time the console
+  starts. No real console has such drives, so turn it off if a game misbehaves.
 - Many games show their name and picture only after they have run once. To choose a cover yourself,
   right-click the game.
 

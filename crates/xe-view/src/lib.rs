@@ -33,6 +33,7 @@ It starts your console as the launcher has set it up. Options for this once:
   FILE.iso             with this disc in the drive (or: --disc FILE.iso)
   --hdd FILE           with this hard drive; --hdd-scratch leaves its file as it
                        is, and keeps what the console writes in saved states
+  --fast-drives        with drives quicker than real ones, for shorter loads
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
@@ -69,6 +70,7 @@ struct Options {
     pub fuses: Option<PathBuf>,
     pub hdd: Option<PathBuf>,
     pub hdd_scratch: bool,
+    pub fast_drives: bool,
     pub disc: Option<PathBuf>,
     pub resume: Option<PathBuf>,
     pub paused: bool,
@@ -100,6 +102,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--fuses" => o.fuses = Some(value()?.into()),
             "--hdd" => o.hdd = Some(value()?.into()),
             "--hdd-scratch" => o.hdd_scratch = true,
+            "--fast-drives" => o.fast_drives = true,
             "--disc" => o.disc = Some(value()?.into()),
             "--load" => o.resume = Some(value()?.into()),
             "--paused" => o.paused = true,
@@ -172,6 +175,30 @@ fn terminal() -> bool {
     std::io::stderr().is_terminal()
 }
 
+/// Without this, Windows saves power on a program whose window is not in front, and games
+/// lose half their frames. Allowing its threads only a processor's fast cores loses some
+/// too: they wait for each other and for other programs there.
+#[cfg(windows)]
+fn full_speed() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let never = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the call reads `never`, whose size it is given, and keeps nothing. If it
+    // fails, Windows goes on choosing.
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const never).cast(), size_of_val(&never) as u32);
+    }
+}
+
+#[cfg(not(windows))]
+fn full_speed() {}
+
 /// Keep what a broken-down thread says: the app shows it if it was the
 /// console's, and it is the last thing written if it was the window's.
 fn watch_for_panics(home: PathBuf) {
@@ -197,6 +224,7 @@ pub fn run(args: impl Iterator<Item = String>) {
     }
     let options = parse(args.into_iter()).unwrap_or_else(|e| fail(&e));
     watch_for_panics(options.home.clone());
+    full_speed();
 
     let mut events = match EventLoop::with_user_event().build() {
         Ok(e) => e,

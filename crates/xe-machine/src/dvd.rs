@@ -1,6 +1,6 @@
 //! The DVD drive: a packet (ATAPI) device.
 
-use crate::ata::{MICROSECOND, Reply, Task, Unit};
+use crate::ata::{MICROSECOND, Reply, Task, Unit, fast};
 use crate::disc::{BLOCK, Disc, STRUCTURE_HEADER};
 use crate::dvd_auth;
 use crate::game_disc;
@@ -46,6 +46,9 @@ pub struct Dvd {
     pub key: Option<[u8; 16]>,
     pub tray_open: bool,
     pub disc: Option<Disc>,
+    /// Read the disc as quickly as [`fast`] says. Everything else takes as long
+    /// as before, since the console times some of it. Not part of a saved state.
+    pub fast: bool,
     /// What to have in the tray instead, as soon as it is open.
     pub next: Option<Option<Disc>>,
     sense: Sense,
@@ -76,6 +79,7 @@ impl Default for Dvd {
             key: None,
             tray_open: false,
             disc: None,
+            fast: false,
             next: None,
             sense: NOTHING,
             speed: [&[SPINNING][..], &[0; 9]].concat(),
@@ -308,7 +312,8 @@ impl Unit for Dvd {
         self.note(cdb);
         match result {
             Ok(data) => {
-                let ticks = LATENCY + data.len() as u64 / BYTES_PER_TICK;
+                let read = matches!(cdb[0], 0x28 | 0xA8);
+                let ticks = if self.fast && read { fast(data.len()) } else { LATENCY + data.len() as u64 / BYTES_PER_TICK };
                 (Reply::In { data, dma }, ticks)
             }
             Err([key, ..]) => (Reply::Fail(key << 4), LATENCY),

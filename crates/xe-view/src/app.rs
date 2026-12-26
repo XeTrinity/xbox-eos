@@ -168,6 +168,7 @@ impl App {
         b.disc = self.tray.clone();
         b.hdd = self.drive();
         b.hdd_scratch = o.hdd_scratch;
+        b.fast_drives = o.fast_drives || self.settings.fast_drives;
         b.cache = Some(o.cache.clone().unwrap_or_else(|| self.home.join("cache")));
         b
     }

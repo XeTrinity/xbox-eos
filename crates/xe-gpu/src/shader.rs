@@ -122,6 +122,8 @@ pub struct Shader {
     code: Vec<Instr>,
     /// Interpolators or colour targets written, by export index.
     pub exports: u64,
+    /// Whether it may discard pixels.
+    pub kills: bool,
     /// Features met that the interpreter does not carry out.
     pub unsupported: Vec<String>,
 }
@@ -132,7 +134,7 @@ fn bits(v: u64, at: u32, n: u32) -> u32 {
 
 impl Shader {
     pub fn new(kind: Kind, words: &[u32]) -> Shader {
-        let mut s = Shader { kind, program: None, cf: Vec::new(), code: Vec::new(), exports: 0, unsupported: Vec::new() };
+        let mut s = Shader { kind, program: None, cf: Vec::new(), code: Vec::new(), exports: 0, kills: false, unsupported: Vec::new() };
         s.code = vec![Instr::None; words.len() / 3];
         let mut end = words.len() / 3;
         let mut last_vfetch = None;
@@ -252,6 +254,7 @@ impl Shader {
             sclamp: bits(d, 25, 1) != 0,
             pred: (bits(m, 28, 1) != 0).then_some(bits(m, 27, 1) != 0),
         };
+        self.kills |= matches!(alu.vop, 24..=27) || matches!(alu.sop, 35..=39);
         if export {
             self.exports |= 1 << vdst;
             if self.kind == Kind::Vertex && (export::MEM_ADDR..export::MEM_ADDR + 6).contains(&(vdst as usize)) {
@@ -396,7 +399,7 @@ fn dot(a: &Reg, b: &Reg, n: usize) -> V {
 }
 
 /// The lanes for which `f` holds.
-fn lanes(f: impl Fn(usize) -> bool) -> Mask {
+pub(crate) fn lanes(f: impl Fn(usize) -> bool) -> Mask {
     (0..LANES).fold(0, |m, i| m | (f(i) as Mask) << i)
 }
 

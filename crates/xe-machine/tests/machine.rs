@@ -58,9 +58,9 @@ fn invalidating_a_whole_class_reaches_both_threads_of_the_core() {
         c.tlb.push(other);
     }
     m.run(1, &[]);
-    assert_eq!(m.cpus[0].tlb[..], [other]);
-    assert_eq!(m.cpus[1].tlb[..], [other]);
-    assert_eq!(m.cpus[2].tlb[..], [hit, other], "another core has its own TLB");
+    assert_eq!(m.cpus[0].tlb.entries(), [other]);
+    assert_eq!(m.cpus[1].tlb.entries(), [other]);
+    assert_eq!(m.cpus[2].tlb.entries(), [hit, other], "another core has its own TLB");
 }
 
 #[test]

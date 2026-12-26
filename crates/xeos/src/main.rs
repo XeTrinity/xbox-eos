@@ -28,7 +28,7 @@ USAGE:
                       [--blind FROM-TO] [--pad COUNT:EVENT,...]
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
-                      [--hdd FILE [--hdd-scratch]] [--disc FILE.iso]
+                      [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--fast-drives]
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
@@ -47,6 +47,7 @@ time. Runs from power-on only repeat exactly with the same --rtc.
 --eject turns the console on with the eject button instead of the power button.
 --hdd-scratch leaves the hard drive file as it is: what the console writes lasts
 until the end of the run (and goes into --save states).
+--fast-drives makes the disc and the hard drive quicker than real ones.
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch and --interpret run every instruction in the
@@ -85,7 +86,7 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--stray" | "--eject") {
+            if matches!(a.as_str(), "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--fast-drives" | "--stray" | "--eject") {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -394,6 +395,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         disc: o.get("disc").map(Into::into),
         cache: o.get("cache").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
+        fast_drives: o.get("fast-drives").is_some(),
         rtc: o.get("rtc").map(parse_time).transpose()?,
         eject: o.get("eject").is_some(),
         ..Default::default()
@@ -666,7 +668,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         for s in &c.slb {
             println!("  slb[{:2}] esid {:#x} -> vsid {:#x} flags {:#05x}", s.index, s.esid, s.vsid, s.flags);
         }
-        for t in c.tlb.iter() {
+        for t in c.tlb.entries() {
             println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
         }
     }
