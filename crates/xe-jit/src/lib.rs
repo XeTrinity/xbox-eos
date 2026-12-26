@@ -739,12 +739,13 @@ impl Kept {
     /// Without one things work as well, only slower.
     fn open(&self, isa: &OwnedTargetIsa) -> Option<&Cache> {
         let open = |dir: &PathBuf| {
-            // Any change to the emulator may change what its code looks like.
+            // Together with `name`, everything that decides what code looks like.
             let mut id = Sha1::new();
-            id.update(std::fs::read(std::env::current_exe().ok()?).ok()?);
+            id.update(env!("XE_JIT_BUILD"));
+            id.update([cfg!(debug_assertions) as u8]);
             id.update(isa.flags().to_string());
             isa.isa_flags().iter().for_each(|f| id.update(f.to_string()));
-            Cache::open(dir, &id.finalize().into()).ok()?
+            Cache::open(dir, &id.finalize().into(), cache::LIMIT).ok()?
         };
         self.cache.get_or_init(|| self.dir.as_ref().and_then(open)).as_ref()
     }
