@@ -180,10 +180,21 @@ struct Triangle {
     sprite: u8,
 }
 
-/// Rows of pixels that one thread draws at a time. Rows of 16 samples never
-/// share an EDRAM tile, so bands that are multiples of that can be drawn
-/// beside each other.
-const BAND: i32 = 16;
+/// Pixels across and down that one thread draws at a time. Such a cell is made
+/// of whole EDRAM tiles whatever the format and the samples per pixel, so
+/// cells can be drawn beside each other.
+const CELL: [i32; 2] = [160, 16];
+
+/// The columns and rows of cells that pixels are in.
+fn cells(b: [i32; 4]) -> [Range<i32>; 2] {
+    [0, 1].map(|n| b[n] / CELL[n]..(b[n + 2] - 1) / CELL[n] + 1)
+}
+
+/// The pixels that triangles can touch.
+fn extent<'a>(triangles: impl Iterator<Item = &'a Triangle>) -> [i32; 4] {
+    let join = |a: [i32; 4], b: [i32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+    triangles.map(|t| t.bounds).reduce(join).unwrap_or_default()
+}
 
 /// Some of a draw's triangles.
 #[derive(Default)]
@@ -191,24 +202,25 @@ struct Part {
     triangles: Vec<Triangle>,
     /// Interpolators of corners that are not vertices of the draw.
     values: Vec<[f32; 4]>,
-    /// The first band with a triangle, and where the triangles of each band
-    /// from there on start in `order`.
-    band: usize,
+    /// The cells with triangles, and by row where those of each start in
+    /// `order`.
+    cells: [Range<i32>; 2],
     starts: Vec<u32>,
     order: Vec<u32>,
 }
 
 impl Part {
     fn sort(&mut self) {
-        let bands = |t: &Triangle| (t.bounds[1] / BAND) as usize..((t.bounds[3] - 1) / BAND) as usize + 1;
-        let first = self.triangles.iter().map(|t| bands(t).start).min().unwrap_or(0);
-        let end = self.triangles.iter().map(|t| bands(t).end).max().unwrap_or(0);
-        self.band = first;
-        self.starts = vec![0; end - first + 1];
-        for t in &self.triangles {
-            for b in bands(t) {
-                self.starts[b - first + 1] += 1;
-            }
+        self.cells = cells(extent(self.triangles.iter()));
+        let [columns, rows] = self.cells.clone();
+        let within = |t: &Triangle| {
+            let [across, down] = cells(t.bounds);
+            let (first, width) = (columns.start, columns.len());
+            down.flat_map(move |y| across.clone().map(move |x| (y - rows.start) as usize * width + (x - first) as usize))
+        };
+        self.starts = vec![0; columns.len() * rows.len() + 1];
+        for n in self.triangles.iter().flat_map(within.clone()) {
+            self.starts[n + 1] += 1;
         }
         for n in 1..self.starts.len() {
             self.starts[n] += self.starts[n - 1];
@@ -216,20 +228,23 @@ impl Part {
         let mut next = self.starts.clone();
         self.order = vec![0; *self.starts.last().unwrap() as usize];
         for (n, t) in self.triangles.iter().enumerate() {
-            for b in bands(t) {
-                self.order[next[b - first] as usize] = n as u32;
-                next[b - first] += 1;
+            for c in within(t) {
+                self.order[next[c] as usize] = n as u32;
+                next[c] += 1;
             }
         }
     }
 
-    /// The triangles in a band, or all, in the order they were drawn.
-    fn band(&self, band: Option<usize>) -> impl Iterator<Item = &Triangle> {
-        let all = if band.is_none() { &self.triangles[..] } else { &[] };
-        let n = band.map_or(usize::MAX, |b| b.wrapping_sub(self.band));
-        let range = match self.starts.get(n..).unwrap_or(&[]) {
-            [from, to, ..] => *from as usize..*to as usize,
-            _ => 0..0,
+    /// The triangles in a cell, or all, in the order they were drawn.
+    fn cell(&self, cell: Option<[i32; 2]>) -> impl Iterator<Item = &Triangle> {
+        let [columns, rows] = &self.cells;
+        let (all, range) = match cell {
+            None => (&self.triangles[..], 0..0),
+            Some([x, y]) if columns.contains(&x) && rows.contains(&y) => {
+                let n = (y - rows.start) as usize * columns.len() + (x - columns.start) as usize;
+                (&[][..], self.starts[n] as usize..self.starts[n + 1] as usize)
+            }
+            _ => (&[][..], 0..0),
         };
         all.iter().chain(self.order[range].iter().map(|&n| &self.triangles[n as usize]))
     }
@@ -263,7 +278,7 @@ pub struct Renderer {
     /// Textures by fetch constant.
     images: HashMap<[u32; 6], Cached>,
     /// Draws that are waiting for the render threads. All of them use the
-    /// same surfaces, so each band of rows can work through the list alone.
+    /// same surfaces, so each cell can work through the list alone.
     queue: Vec<Job>,
     /// Register files of draws that are done, to use again.
     spare: Vec<Vec<u32>>,
@@ -399,19 +414,12 @@ impl Job {
     }
 
     /// Whether any two of `surfaces`, or the ends of one, share tiles in the
-    /// `bands`.
-    fn overlaps(&self, surfaces: impl Iterator<Item = Surface>, bands: &Range<usize>) -> bool {
-        let row = |band: usize| (band as u32 * BAND as u32) << self.msaa.1;
-        let tiles: Vec<(u32, u32)> = surfaces.map(|s| s.tiles(row(bands.start)..row(bands.end))).collect();
+    /// rows of these pixels.
+    fn overlaps(&self, surfaces: impl Iterator<Item = Surface>, b: [i32; 4]) -> bool {
+        let tiles: Vec<(u32, u32)> = surfaces.map(|s| s.tiles((b[1] as u32) << self.msaa.1..(b[3] as u32) << self.msaa.1)).collect();
         let apart = |a: (u32, u32), b: (u32, u32)| (b.0 + TILES - a.0) % TILES >= a.1 && (a.0 + TILES - b.0) % TILES >= b.1;
         (0..tiles.len()).any(|n| tiles[n].1 > TILES || tiles[..n].iter().any(|&t| !apart(t, tiles[n])))
     }
-}
-
-/// The bands that have triangles.
-fn bands<'a>(parts: impl Iterator<Item = &'a Part>) -> Range<usize> {
-    let used = parts.filter(|p| !p.order.is_empty()).map(|p| p.band..p.band + p.starts.len() - 1);
-    used.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)).unwrap_or(0..0)
 }
 
 #[derive(Clone, Copy)]
@@ -647,23 +655,24 @@ impl Renderer {
         } else {
             self.pool.install(|| jobs.par_iter().with_max_len(1).map(|s| s.geometry(ram)).collect())
         };
-        let parts = || shapes.iter().flat_map(|g| &g.parts);
-        let bands = bands(parts());
-        // Tiles that are in one band of one surface and in another band of
+        let triangles = || shapes.iter().flat_map(|g| &g.parts).flat_map(|p| &p.triangles);
+        let area = extent(triangles());
+        // Tiles that are in one cell of one surface and in another cell of
         // another would be drawn to by two threads.
         let mut surfaces: Vec<Surface> = jobs.iter().flat_map(Job::surfaces).collect();
         surfaces.sort_unstable_by_key(|s| (s.base, s.words));
         surfaces.dedup_by_key(|s| (s.base, s.words));
-        let shared = jobs.first().is_some_and(|s| s.overlaps(surfaces.into_iter(), &bands));
-        // Draw one band, or everything.
-        let band = |n: Option<usize>| {
-            let rows = n.map_or(0..i32::MAX, |n| n as i32 * BAND..(n as i32 + 1) * BAND);
+        let shared = jobs.first().is_some_and(|s| s.overlaps(surfaces.into_iter(), area));
+        // Draw one cell, or everything.
+        let draw = |cell: Option<[i32; 2]>| {
+            let [x, y] = cell.map_or([0..i32::MAX, 0..i32::MAX], |c| [0, 1].map(|n| c[n] * CELL[n]..(c[n] + 1) * CELL[n]));
+            let clip = [x.start, y.start, x.end, y.end];
             let mut w = Worker::default();
             for (s, g) in jobs.iter().zip(&shapes) {
                 let mut ready = false;
                 let env = Env { regs: &s.regs, ram, textures: &s.textures };
                 for p in &g.parts {
-                    for t in p.band(n) {
+                    for t in p.cell(cell) {
                         if let (false, Some(ps)) = (ready, &s.ps) {
                             // A shader that reads what it never wrote finds the
                             // same there in every run.
@@ -672,7 +681,7 @@ impl Renderer {
                             w.state.prepare(ps, &env);
                         }
                         ready = true;
-                        self.triangle(s, &env, g, p, t, &rows, &mut w);
+                        self.triangle(s, &env, g, p, t, &clip, &mut w);
                         if g.overlap {
                             self.shade(s, &env, &mut w, true);
                         }
@@ -682,22 +691,24 @@ impl Renderer {
             }
             self.passed.fetch_add(w.passed, Relaxed);
         };
-        let area = |t: &Triangle| (t.bounds[2] - t.bounds[0]) as i64 * (t.bounds[3] - t.bounds[1]) as i64;
+        let pixels = |t: &Triangle| (t.bounds[2] - t.bounds[0]) as i64 * (t.bounds[3] - t.bounds[1]) as i64;
+        let [columns, rows] = cells(area);
+        let all: Vec<[i32; 2]> = rows.flat_map(|y| columns.clone().map(move |x| [x, y])).collect();
         if shared {
-            band(None);
-        } else if bands.len() < 2 || parts().flat_map(|p| &p.triangles).map(area).sum::<i64>() < 4096 {
-            bands.for_each(|n| band(Some(n)));
+            draw(None);
+        } else if all.len() < 2 || triangles().map(pixels).sum::<i64>() < 4096 {
+            all.into_iter().for_each(|c| draw(Some(c)));
         } else {
-            self.pool.install(|| bands.into_par_iter().with_max_len(1).for_each(|n| band(Some(n))));
+            self.pool.install(|| all.into_par_iter().with_max_len(1).for_each(|c| draw(Some(c))));
         }
         self.spare.extend(jobs.drain(..).map(|s| s.regs));
         self.queue = jobs;
     }
 
-    /// Rasterize the part of a triangle in some rows.
+    /// Rasterize the part of a triangle in a rectangle.
     #[allow(clippy::too_many_arguments)]
-    fn triangle<'a>(&self, s: &Job, env: &Env, g: &'a Geometry, part: &'a Part, t: &'a Triangle, rows: &Range<i32>, w: &mut Worker<'a>) {
-        let b = [t.bounds[0], t.bounds[1].max(rows.start), t.bounds[2], t.bounds[3].min(rows.end)];
+    fn triangle<'a>(&self, s: &Job, env: &Env, g: &'a Geometry, part: &'a Part, t: &'a Triangle, clip: &[i32; 4], w: &mut Worker<'a>) {
+        let b = [t.bounds[0].max(clip[0]), t.bounds[1].max(clip[1]), t.bounds[2].min(clip[2]), t.bounds[3].min(clip[3])];
         let late = s.late || g.overlap;
         // Top edges and left edges own the samples that fall on them.
         let edges = t.edges.map(|(a, b, c)| (a * ONE, b * ONE, if a > 0 || a == 0 && b > 0 { c } else { c - 1 }));
@@ -1396,7 +1407,8 @@ impl Job {
         let part = |prims: &[[u32; 3]]| window.triangles(self, prims, &vertices, &placed);
         let parts: Vec<Part> =
             if prims.len() <= BLOCK { vec![part(&prims)] } else { prims.par_chunks(BLOCK).with_max_len(1).map(part).collect() };
-        Geometry { overlap: self.overlaps(self.surfaces(), &bands(parts.iter())), offsets: self.offsets(), vertices, parts }
+        let area = extent(parts.iter().flat_map(|p| &p.triangles));
+        Geometry { overlap: self.overlaps(self.surfaces(), area), offsets: self.offsets(), vertices, parts }
     }
 }
 
