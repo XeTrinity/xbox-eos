@@ -709,6 +709,10 @@ impl eframe::App for App {
         self.console.update(ctx, frame, &self.sound.queue);
         self.obey(ctx);
         self.sound.update();
+        if let Some(c) = &self.card {
+            let watched = self.options.bench.is_some() || self.options.stats != crate::perf::Panel::Off;
+            c.timings.measure.store(watched, std::sync::atomic::Ordering::Relaxed);
+        }
         if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
             b.update(ctx, self.t0, &mut m);
         }

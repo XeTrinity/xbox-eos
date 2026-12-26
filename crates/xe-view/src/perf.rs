@@ -31,6 +31,10 @@ pub struct Work {
     pub shader_ms: f32,
     /// Waiting for the drawing thread.
     pub blocked_ms: f32,
+    /// What the drawing thread and the graphics card worked. They do so beside
+    /// everything else, so whichever is nearly as long as a frame holds it up.
+    pub drawing_ms: f32,
+    pub card_ms: f32,
     /// Pieces of program code recompiled.
     pub compiled: u32,
 }
@@ -64,7 +68,7 @@ pub struct Meter {
     pub sound: VecDeque<(Instant, SoundState)>,
     work: Work,
     last: Option<Instant>,
-    seen: [u64; 3],
+    seen: [u64; 5],
     timings: Option<Arc<Timings>>,
 }
 
@@ -150,12 +154,11 @@ impl Meter {
         let now = Instant::now();
         let mut work = std::mem::take(&mut self.work);
         if let Some(t) = &self.timings {
-            let new = [&t.pipelines, &t.pipeline_nanos, &t.blocked_nanos].map(|n| n.load(Relaxed));
-            let d = [0, 1, 2].map(|i| new[i].saturating_sub(self.seen[i]));
+            let new = [&t.pipelines, &t.pipeline_nanos, &t.blocked_nanos, &t.drawing_nanos, &t.card_nanos].map(|n| n.load(Relaxed));
+            let d: [u64; 5] = std::array::from_fn(|i| new[i].saturating_sub(self.seen[i]));
             self.seen = new;
             work.shaders = d[0] as u32;
-            work.shader_ms = d[1] as f32 / 1e6;
-            work.blocked_ms = d[2] as f32 / 1e6;
+            [work.shader_ms, work.blocked_ms, work.drawing_ms, work.card_ms] = [d[1], d[2], d[3], d[4]].map(|n| n as f32 / 1e6);
         }
         if let Some(last) = self.last.replace(now) {
             push(&mut self.shown, Frame { at: now, ms: millis(now - last), work });
@@ -215,6 +218,15 @@ impl Meter {
             delays.p99,
             delays.worst
         );
+        let mean = |f: &dyn Fn(&Work) -> f32| self.shown.iter().map(|x| f(&x.work)).sum::<f32>() / self.shown.len() as f32;
+        let _ = writeln!(
+            s,
+            "a frame: console {:.1} ms, of it {:.1} behind the drawing thread; drawing thread {:.1} ms, graphics card {:.1} ms",
+            mean(&|w| w.ran),
+            mean(&|w| w.blocked_ms),
+            mean(&|w| w.drawing_ms),
+            mean(&|w| w.card_ms)
+        );
         let mut late: Vec<&Frame> = self.shown.iter().filter(|f| hitch(f.ms, all[0].median)).collect();
         late.sort_by(|a, b| b.ms.total_cmp(&a.ms));
         for f in late.iter().take(12) {
@@ -224,13 +236,13 @@ impl Meter {
     }
 
     pub fn csv(&self) -> String {
-        let mut s = String::from("series,seconds,ms,ran,waited,shaders,shader_ms,blocked_ms,compiled\n");
+        let mut s = String::from("series,seconds,ms,ran,waited,shaders,shader_ms,blocked_ms,compiled,drawing_ms,card_ms\n");
         let Some(from) = self.shown.front().map(|f| f.at) else { return s };
         for f in &self.shown {
             let w = &f.work;
             let _ = writeln!(
                 s,
-                "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{}",
+                "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{},{:.2},{:.2}",
                 (f.at - from).as_secs_f32(),
                 f.ms,
                 w.ran,
@@ -238,20 +250,22 @@ impl Meter {
                 w.shaders,
                 w.shader_ms,
                 w.blocked_ms,
-                w.compiled
+                w.compiled,
+                w.drawing_ms,
+                w.card_ms
             );
         }
         for (a, b) in self.made.iter().zip(self.made.iter().skip(1)) {
-            let _ = writeln!(s, "made,{:.4},{:.2},,,,,,", b.at.saturating_duration_since(from).as_secs_f32(), millis(b.at - a.at));
+            let _ = writeln!(s, "made,{:.4},{:.2},,,,,,,,", b.at.saturating_duration_since(from).as_secs_f32(), millis(b.at - a.at));
             let _ = writeln!(
                 s,
-                "console,{:.4},{:.2},,,,,,",
+                "console,{:.4},{:.2},,,,,,,,",
                 b.at.saturating_duration_since(from).as_secs_f32(),
                 (b.console - a.console) as f32 / TICKS
             );
         }
         for (at, x) in &self.sound {
-            let _ = writeln!(s, "sound,{:.4},{:.1},,,,,,", at.saturating_duration_since(from).as_secs_f32(), x.delay);
+            let _ = writeln!(s, "sound,{:.4},{:.1},,,,,,,,", at.saturating_duration_since(from).as_secs_f32(), x.delay);
         }
         s
     }
@@ -378,7 +392,12 @@ pub fn draw(p: &egui::Painter, area: egui::Rect, panel: Panel, meter: &Meter) {
             sum(&|w| w.shader_ms),
             sum(&|w| w.compiled as f32)
         ),
-        format!("Behind the graphics card {:.1} ms a frame", sum(&|w| w.blocked_ms) / n),
+        format!(
+            "Drawing {:.1} ms, card {:.1} ms, behind it {:.1} ms",
+            sum(&|w| w.drawing_ms) / n,
+            sum(&|w| w.card_ms) / n,
+            sum(&|w| w.blocked_ms) / n
+        ),
         format!("Sound ran out {} times", sound.gaps),
     ];
     let mut y = graph.bottom() + 8.0;
