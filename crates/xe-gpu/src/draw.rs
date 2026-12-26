@@ -1,7 +1,9 @@
 //! Draw calls: vertex assembly, clipping, rasterization, the output merger
 //! and resolves from embedded DRAM to memory.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -73,14 +75,38 @@ pub enum Indices {
     List(Vec<u32>),
 }
 
+impl Indices {
+    fn len(&self) -> usize {
+        match self {
+            Indices::Auto(n) => *n as usize,
+            Indices::List(l) => l.len(),
+        }
+    }
+
+    fn list(&self) -> Cow<'_, [u32]> {
+        match self {
+            Indices::Auto(n) => (0..*n).collect::<Vec<u32>>().into(),
+            Indices::List(l) => l.into(),
+        }
+    }
+}
+
+/// The registers a draw may look at: the rendering state, and what shaders
+/// read.
+const KEPT: [Range<usize>; 2] = [0x2000..0x2400, 0x4000..reg::SHADER_END];
+
+/// The index that starts a new strip or fan.
+fn reset(regs: &[u32]) -> Option<u32> {
+    (regs[reg::SC_MODE_CNTL] >> 21 & 1 != 0).then_some(regs[reg::RESET_INDX])
+}
+
 const INTERPS: usize = 16;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Vertex {
-    /// Clip space, or window space with 1 in w when there is no transform.
+/// A corner of a polygon that is being clipped.
+#[derive(Clone, Copy)]
+struct Vertex {
     pos: [f32; 4],
     v: [[f32; 4]; INTERPS],
-    size: f32,
 }
 
 impl Vertex {
@@ -89,8 +115,40 @@ impl Vertex {
         Vertex {
             pos: std::array::from_fn(|c| m(self.pos[c], o.pos[c])),
             v: std::array::from_fn(|n| std::array::from_fn(|c| m(self.v[n][c], o.v[n][c]))),
-            size: m(self.size, o.size),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Position {
+    /// Clip space, or window space with 1 in w when there is no transform.
+    pos: [f32; 4],
+    size: f32,
+}
+
+/// The vertices a draw uses, each shaded once.
+pub(crate) struct Vertices {
+    /// Their indices, in order.
+    numbers: Vec<u32>,
+    /// The place in `numbers` of each index from the first to the last, unless
+    /// they are too far apart for that.
+    places: Vec<u32>,
+    positions: Vec<Position>,
+    /// `width` interpolators for each vertex.
+    values: Vec<[f32; 4]>,
+    width: usize,
+}
+
+impl Vertices {
+    fn place(&self, index: u32) -> usize {
+        match self.places.is_empty() {
+            true => self.numbers.binary_search(&index).unwrap(),
+            false => self.places[(index - self.numbers[0]) as usize] as usize,
+        }
+    }
+
+    fn get(&self, index: u32) -> Option<&Position> {
+        self.numbers.binary_search(&index).ok().map(|n| &self.positions[n])
     }
 }
 
@@ -101,14 +159,84 @@ struct Screen {
     y: f64,
     z: f32,
     rhw: f32,
-    v: [[f32; 4]; INTERPS],
 }
 
+/// A triangle that touches the clip rectangle.
 struct Triangle {
-    v: [Screen; 3],
+    /// Edge functions in 1/256 pixels. Edge n is opposite corner n: the value
+    /// is a*x + b*y + c, positive inside.
+    edges: [(i64, i64, i64); 3],
+    inv: f64,
+    z: [f32; 3],
+    rhw: [f32; 3],
+    /// Where the interpolators of each corner are: in [`Vertices::values`],
+    /// and after those in [`Part::values`].
+    v: [u32; 3],
+    /// Pixels it can touch.
+    bounds: [i32; 4],
     back: bool,
     /// The first or second half of a point sprite, or 0.
     sprite: u8,
+}
+
+/// Rows of pixels that one thread draws at a time. Rows of 16 samples never
+/// share an EDRAM tile, so bands that are multiples of that can be drawn
+/// beside each other.
+const BAND: i32 = 16;
+
+/// Some of a draw's triangles.
+#[derive(Default)]
+struct Part {
+    triangles: Vec<Triangle>,
+    /// Interpolators of corners that are not vertices of the draw.
+    values: Vec<[f32; 4]>,
+    /// The first band with a triangle, and where the triangles of each band
+    /// from there on start in `order`.
+    band: usize,
+    starts: Vec<u32>,
+    order: Vec<u32>,
+}
+
+impl Part {
+    fn sort(&mut self) {
+        let bands = |t: &Triangle| (t.bounds[1] / BAND) as usize..((t.bounds[3] - 1) / BAND) as usize + 1;
+        let first = self.triangles.iter().map(|t| bands(t).start).min().unwrap_or(0);
+        let end = self.triangles.iter().map(|t| bands(t).end).max().unwrap_or(0);
+        self.band = first;
+        self.starts = vec![0; end - first + 1];
+        for t in &self.triangles {
+            for b in bands(t) {
+                self.starts[b - first + 1] += 1;
+            }
+        }
+        for n in 1..self.starts.len() {
+            self.starts[n] += self.starts[n - 1];
+        }
+        let mut next = self.starts.clone();
+        self.order = vec![0; *self.starts.last().unwrap() as usize];
+        for (n, t) in self.triangles.iter().enumerate() {
+            for b in bands(t) {
+                self.order[next[b - first] as usize] = n as u32;
+                next[b - first] += 1;
+            }
+        }
+    }
+
+    /// The triangles in a band, in the order they were drawn.
+    fn band(&self, band: usize) -> impl Iterator<Item = &Triangle> {
+        let n = band.wrapping_sub(self.band);
+        let range = match self.starts.get(n..).unwrap_or(&[]) {
+            [from, to, ..] => *from as usize..*to as usize,
+            _ => 0..0,
+        };
+        self.order[range].iter().map(|&n| &self.triangles[n as usize])
+    }
+}
+
+/// The shaded and clipped triangles of a draw.
+struct Geometry {
+    vertices: Vertices,
+    parts: Vec<Part>,
 }
 
 /// A texture kept from one draw to the next.
@@ -130,9 +258,10 @@ pub struct Renderer {
     /// Draws that are waiting for the render threads. All of them use the
     /// same surfaces, so each band of rows can work through the list alone.
     queue: Vec<Job>,
-    /// The surface registers of the queued draws, and their size in pixels.
+    /// Register files of draws that are done, to use again.
+    spare: Vec<Vec<u32>>,
+    /// The surface registers of the queued draws.
     surfaces: [u32; 6],
-    queued: i64,
     /// Counts the times memory may have changed under the textures.
     epoch: u64,
     pool: rayon::ThreadPool,
@@ -154,8 +283,8 @@ impl Default for Renderer {
             shaders: HashMap::new(),
             images: HashMap::new(),
             queue: Vec::new(),
+            spare: Vec::new(),
             surfaces: [0; 6],
-            queued: 0,
             epoch: 0,
             passed: AtomicU32::new(0),
             pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("render threads"),
@@ -171,11 +300,10 @@ impl std::fmt::Debug for Renderer {
     }
 }
 
-/// A triangle's edge functions, in 1/256 pixels.
 struct Shape<'a> {
     t: &'a Triangle,
-    edges: [(i64, i64, i64); 3],
-    inv: f64,
+    /// Interpolators of the corners.
+    values: [&'a [[f32; 4]]; 3],
     /// Sample positions relative to the pixel centre.
     offsets: [(i64, i64); 4],
 }
@@ -183,21 +311,21 @@ struct Shape<'a> {
 impl Shape<'_> {
     /// Barycentric weights at each pixel centre.
     fn weights(&self, x: &[i32; LANES], y: &[i32; LANES]) -> [F; 3] {
-        self.edges.map(|(a, b, c)| F::plane(x, y, a as f64 * 256.0, b as f64 * 256.0, c as f64, self.inv))
+        self.t.edges.map(|(a, b, c)| F::plane(x, y, a as f64 * 256.0, b as f64 * 256.0, c as f64, self.t.inv))
     }
 
     /// Depth at sample `n` of each pixel.
     fn depth(&self, x: &[i32; LANES], y: &[i32; LANES], n: usize) -> V {
         let off = self.offsets[n];
         let mut p = [0.0; 3];
-        for (v, e) in self.t.v.iter().zip(&self.edges) {
+        for (&vz, e) in self.t.z.iter().zip(&self.t.edges) {
             let c = e.2 + e.0 * off.0 + e.1 * off.1;
             for (p, k) in p.iter_mut().zip([e.0 as f64 * 256.0, e.1 as f64 * 256.0, c as f64]) {
-                *p += v.z as f64 * k;
+                *p += vz as f64 * k;
             }
         }
         let mut z = [0.0; LANES];
-        F::plane(x, y, p[0], p[1], p[2], self.inv).store(&mut z);
+        F::plane(x, y, p[0], p[1], p[2], self.t.inv).store(&mut z);
         z
     }
 }
@@ -212,15 +340,16 @@ struct Batch {
     cover: [u8; LANES],
 }
 
-/// One draw ready to rasterize, with the rendering state decoded from the
+/// One draw waiting for its turn, with the rendering state decoded from the
 /// register file.
 struct Job {
-    /// The registers, as far up as shaders read them.
+    /// The registers in [`KEPT`].
     regs: Vec<u32>,
+    vs: Arc<Shader>,
+    vertex_textures: Vec<Option<Arc<Image>>>,
+    prim: u32,
+    indices: Indices,
     textures: Vec<Option<Arc<Image>>>,
-    tris: Vec<Triangle>,
-    /// First and last (exclusive) row the triangles touch.
-    rows: (i32, i32),
     ps: Option<Arc<Shader>>,
     interps: usize,
     flat: u32,
@@ -330,46 +459,36 @@ impl Renderer {
             return;
         }
         let vtex = self.textures(regs, &vs, ram);
-        let list = match indices {
-            Indices::Auto(n) => (0..n).collect(),
-            Indices::List(l) => l,
-        };
-        let reset = (regs[reg::SC_MODE_CNTL] >> 21 & 1 != 0).then_some(regs[reg::RESET_INDX]);
-        let interps = bits(regs[reg::PROGRAM_CNTL], 20, 4) as usize + 1;
-        let verts = {
-            let env = Env { regs, ram, textures: &vtex };
-            shade_vertices(&vs, &env, &list, reset)
-        };
-        let window = Window::new(regs);
         if mode == 6 {
+            let env = Env { regs, ram, textures: &vtex };
+            let verts = shade_vertices(&vs, &env, &indices.list(), reset(regs));
             self.flush(ram);
-            self.resolve(regs, &window, &verts, ram);
+            self.resolve(regs, &Window::new(regs), &verts, ram);
             return;
         }
-        let Some(prims) = assemble(prim, &list, reset) else {
+        if assemble(prim, &[], None).is_none() {
             self.note(format!("primitive type {prim}"));
             return;
-        };
+        }
         let ptex = self.textures(regs, &ps, ram);
         let scissor = scissor(regs);
-        let msaa = msaa(regs);
-        let tris = window.triangles(regs, prim, &prims, &verts);
-        let (mut top, mut bottom, mut area) = (i32::MAX, i32::MIN, 0i64);
-        for b in tris.iter().filter_map(|t| bounds(&t.v, &scissor)) {
-            top = top.min(b[1]);
-            bottom = bottom.max(b[3]);
-            area += (b[2] - b[0]) as i64 * (b[3] - b[1]) as i64;
-        }
-        if top >= bottom {
+        if scissor[0] >= scissor[2] || scissor[1] >= scissor[3] {
             return;
         }
+        let msaa = msaa(regs);
+        let mut kept = self.spare.pop().unwrap_or_else(|| vec![0; reg::SHADER_END]);
+        for r in KEPT {
+            kept[r.clone()].copy_from_slice(&regs[r]);
+        }
         let mut s = Job {
-            regs: regs[..reg::SHADER_END].to_vec(),
+            regs: kept,
+            vs,
+            vertex_textures: vtex,
+            prim,
+            indices,
             textures: ptex,
-            tris,
-            rows: (top, bottom),
             ps: Some(ps.clone()),
-            interps,
+            interps: (bits(regs[reg::PROGRAM_CNTL], 20, 4) as usize + 1).min(INTERPS),
             flat: !regs[reg::INTERPOLATOR_CNTL] & 0xFFFF,
             param_gen: (regs[reg::PROGRAM_CNTL] >> 18 & 1 != 0).then_some(bits(regs[reg::CONTEXT_MISC], 8, 8) as usize & 63),
             clip: scissor,
@@ -386,6 +505,7 @@ impl Renderer {
             s.alpha_to_mask = cc & 16 != 0;
         } else {
             s.ps = None;
+            s.interps = 0;
         }
         let surfaces = [reg::SURFACE_INFO, reg::DEPTH_INFO, reg::COLOR_INFO[0], reg::COLOR_INFO[1], reg::COLOR_INFO[2], reg::COLOR_INFO[3]];
         let surfaces = surfaces.map(|r| regs[r]);
@@ -394,7 +514,6 @@ impl Renderer {
             self.surfaces = surfaces;
         }
         self.queue.push(s);
-        self.queued += area;
     }
 
     fn textures(&mut self, regs: &[u32], shader: &Shader, ram: &[u8]) -> Vec<Option<Arc<Image>>> {
@@ -413,64 +532,49 @@ impl Renderer {
 
     /// Rasterize the queued draws.
     pub fn flush(&mut self, ram: &[u8]) {
-        let jobs = std::mem::take(&mut self.queue);
-        let area = std::mem::take(&mut self.queued);
-        if jobs.is_empty() {
-            return;
-        }
-        let band = |state: &mut Box<State>, lo: i32, hi: i32| {
-            for s in &jobs {
-                let (lo, hi) = (lo.max(s.rows.0), hi.min(s.rows.1));
-                if lo >= hi {
-                    continue;
-                }
+        let mut jobs = std::mem::take(&mut self.queue);
+        let work: usize = jobs.iter().map(|s| s.indices.len()).sum();
+        let shapes: Vec<Geometry> = if work < 64 {
+            jobs.iter().map(|s| s.geometry(ram)).collect()
+        } else {
+            self.pool.install(|| jobs.par_iter().with_max_len(1).map(|s| s.geometry(ram)).collect())
+        };
+        let parts = || shapes.iter().flat_map(|g| &g.parts);
+        let first = parts().filter(|p| !p.order.is_empty()).map(|p| p.band).min().unwrap_or(0);
+        let end = parts().map(|p| p.band + p.starts.len() - 1).max().unwrap_or(0);
+        let band = |state: &mut Box<State>, n: usize| {
+            for (s, g) in jobs.iter().zip(&shapes) {
+                let mut ready = false;
                 let env = Env { regs: &s.regs, ram, textures: &s.textures };
-                if let Some(ps) = &s.ps {
-                    state.prepare(ps, &env);
-                }
-                for t in &s.tris {
-                    self.triangle(s, &env, t, lo, hi, state);
+                for p in &g.parts {
+                    for t in p.band(n) {
+                        if let (false, Some(ps)) = (ready, &s.ps) {
+                            state.prepare(ps, &env);
+                        }
+                        ready = true;
+                        self.triangle(s, &env, g, p, t, n as i32 * BAND, state);
+                    }
                 }
             }
         };
-        let top = jobs.iter().map(|s| s.rows.0).min().unwrap() & !15;
-        let bottom = jobs.iter().map(|s| s.rows.1).max().unwrap();
-        // Rows of 16 samples never share an EDRAM tile, so bands that are
-        // multiples of that can run at the same time.
-        let bands = (bottom - top + 15) / 16;
-        if area < 4096 || bands == 1 {
-            band(&mut Default::default(), top, bottom);
-            return;
+        let area = |t: &Triangle| (t.bounds[2] - t.bounds[0]) as i64 * (t.bounds[3] - t.bounds[1]) as i64;
+        if end - first.min(end) < 2 || parts().flat_map(|p| &p.triangles).map(area).sum::<i64>() < 4096 {
+            let mut state = Default::default();
+            (first..end).for_each(|n| band(&mut state, n));
+        } else {
+            self.pool.install(|| (first..end).into_par_iter().with_max_len(1).for_each_init(Box::<State>::default, band));
         }
-        self.pool.install(|| {
-            (0..bands).into_par_iter().with_max_len(1).for_each_init(Box::<State>::default, |state, n| {
-                band(state, top + 16 * n, top + 16 * n + 16);
-            });
-        });
+        self.spare.extend(jobs.drain(..).map(|s| s.regs));
+        self.queue = jobs;
     }
 
-    /// Rasterize one triangle within rows `lo..hi`.
-    fn triangle(&self, s: &Job, env: &Env, t: &Triangle, lo: i32, hi: i32, state: &mut State) {
-        let Some(mut b) = bounds(&t.v, &s.clip) else { return };
-        b[1] = b[1].max(lo);
-        b[3] = b[3].min(hi);
-        if b[1] >= b[3] {
-            return;
-        }
-        // Positions snap to 1/256 pixel; the arithmetic after that is exact.
-        const ONE: i64 = 256;
-        let p = t.v.map(|v| ((v.x * ONE as f64).round() as i64, (v.y * ONE as f64).round() as i64));
-        let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
-        if area == 0 {
-            return;
-        }
-        let sign = area.signum();
-        // Edge n is opposite vertex n: value = a*x + b*y + c, positive inside.
-        let edges: [(i64, i64, i64); 3] = std::array::from_fn(|n| {
-            let (q, r) = (p[(n + 1) % 3], p[(n + 2) % 3]);
-            let (dx, dy) = ((r.0 - q.0) * sign, (r.1 - q.1) * sign);
-            (-dy, dx, dy * q.0 - dx * q.1)
-        });
+    /// Rasterize the part of a triangle in the band from row `top`.
+    #[allow(clippy::too_many_arguments)]
+    fn triangle(&self, s: &Job, env: &Env, g: &Geometry, part: &Part, t: &Triangle, top: i32, state: &mut State) {
+        let mut b = t.bounds;
+        b[1] = b[1].max(top);
+        b[3] = b[3].min(top + BAND);
+        let edges = t.edges;
         // Top edges and left edges own the samples that fall on them.
         let least = edges.map(|(a, b, _)| if a > 0 || a == 0 && b > 0 { 0 } else { 1 });
         let samples = 1usize << (s.msaa.0 + s.msaa.1);
@@ -492,7 +596,7 @@ impl Renderer {
         let low = steps.map(|e| e.into_iter().flatten().min().unwrap());
         let high = steps.map(|e| e.into_iter().flatten().max().unwrap());
         let all = (1u8 << samples) - 1;
-        let shape = Shape { t, edges, inv: 1.0 / area.abs() as f64, offsets };
+        let shape = Shape { t, values: t.v.map(|n| g.values(part, n)), offsets };
         let mut batch = Batch::default();
         for qy in (b[1] & !1..b[3]).step_by(2) {
             // The quads of this row that every edge might let through.
@@ -548,11 +652,11 @@ impl Renderer {
         let mut depth = None;
         if let Some(ps) = &s.ps {
             let w = shape.weights(&batch.x, &batch.y);
-            let persp: [F; 3] = std::array::from_fn(|n| w[n] * F::splat(t.v[n].rhw));
+            let persp: [F; 3] = std::array::from_fn(|n| w[n] * F::splat(t.rhw[n]));
             let sum = F::splat(1.0) / (persp[0] + persp[1] + persp[2]);
-            for n in 0..s.interps.min(INTERPS) {
+            for n in 0..s.interps {
                 for c in 0..4 {
-                    let v = t.v.each_ref().map(|v| F::splat(v.v[n][c]));
+                    let v = shape.values.map(|v| F::splat(v[n][c]));
                     let mixed = if s.flat >> n & 1 != 0 { v[0] } else { (v[0] * persp[0] + v[1] * persp[1] + v[2] * persp[2]) * sum };
                     mixed.store(&mut state.r[n][c]);
                 }
@@ -797,7 +901,7 @@ impl Renderer {
     }
 
     /// Copy a rectangle of embedded DRAM to memory and/or clear it.
-    fn resolve(&mut self, regs: &[u32], window: &Window, verts: &HashMap<u32, Vertex>, ram: &mut [u8]) {
+    fn resolve(&mut self, regs: &[u32], window: &Window, verts: &Vertices, ram: &mut [u8]) {
         let Some(Resolve {
             area: [x0, y0, x1, y1],
             msaa,
@@ -923,8 +1027,8 @@ pub(crate) struct Resolve {
 
 impl Resolve {
     /// None when it covers nothing.
-    pub fn new(regs: &[u32], window: &Window, verts: &HashMap<u32, Vertex>) -> Option<Resolve> {
-        let points: Vec<Screen> = (0..3).filter_map(|n| verts.get(&n)).map(|v| window.place(v)).collect();
+    pub fn new(regs: &[u32], window: &Window, verts: &Vertices) -> Option<Resolve> {
+        let points: Vec<Screen> = (0..3).filter_map(|n| verts.get(n)).map(|v| window.place(&v.pos)).collect();
         if points.len() < 3 {
             return None;
         }
@@ -1096,36 +1200,106 @@ fn depth_state(regs: &[u32], msaa: (u32, u32)) -> Option<Depth> {
     })
 }
 
-/// Run the vertex shader once per distinct index.
-pub(crate) fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> HashMap<u32, Vertex> {
-    let offset = env.regs[reg::INDX_OFFSET];
-    let mut unique: Vec<u32> = list.iter().copied().filter(|&i| Some(i) != reset).collect();
-    unique.sort_unstable();
-    unique.dedup();
-    let mut out = HashMap::with_capacity(unique.len());
-    let mut s = Box::new(State::default());
-    s.prepare(vs, env);
-    for group in unique.chunks(LANES) {
-        s.r = [Default::default(); 64];
-        s.out = Default::default();
-        s.position = [[0.0; LANES], [0.0; LANES], [0.0; LANES], [1.0; LANES]];
-        s.misc = Default::default();
-        for (i, &n) in group.iter().enumerate() {
-            s.r[0][0][i] = (n.wrapping_add(offset) & 0xFF_FFFF) as f32;
-        }
-        s.run(vs, env, ((1u32 << group.len()) - 1) as Mask);
-        for (i, &n) in group.iter().enumerate() {
-            out.insert(
-                n,
-                Vertex {
-                    pos: std::array::from_fn(|c| s.position[c][i]),
-                    v: std::array::from_fn(|k| std::array::from_fn(|c| s.out[k][c][i])),
-                    size: if vs.exports >> export::POINT_SIZE & 1 != 0 { s.misc[0][i] } else { -1.0 },
-                },
-            );
+/// Run the vertex shader once per distinct index, for positions only.
+pub(crate) fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> Vertices {
+    Vertices::new(vs, env, list, reset, 0)
+}
+
+/// The distinct indices of a draw in order, and [`Vertices::places`].
+fn distinct(list: &[u32], reset: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+    let used = || list.iter().copied().filter(|&i| Some(i) != reset);
+    let (Some(first), Some(last)) = (used().min(), used().max()) else { return Default::default() };
+    let span = (last - first) as usize;
+    if span > 4 * list.len() + 1024 {
+        let mut numbers: Vec<u32> = used().collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        return (numbers, Vec::new());
+    }
+    let mut places = vec![0; span + 1];
+    used().for_each(|i| places[(i - first) as usize] = 1);
+    let mut numbers = Vec::with_capacity(list.len().min(span + 1));
+    for (i, p) in (first..=last).zip(&mut places) {
+        if *p != 0 {
+            *p = numbers.len() as u32;
+            numbers.push(i);
         }
     }
-    out
+    (numbers, places)
+}
+
+impl Vertices {
+    fn new(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>, width: usize) -> Vertices {
+        /// Vertices one thread shades at a time.
+        const BLOCK: usize = 32 * LANES;
+        let offset = env.regs[reg::INDX_OFFSET];
+        let (numbers, places) = distinct(list, reset);
+        let mut positions = vec![Position::default(); numbers.len()];
+        // Never empty blocks, so that they pair up with the positions.
+        let each = width.max(1);
+        let mut values = vec![[0.0; 4]; numbers.len() * each];
+        let shade = |((numbers, positions), values): ((&[u32], &mut [Position]), &mut [[f32; 4]])| {
+            let mut s = Box::new(State::default());
+            s.prepare(vs, env);
+            let groups = numbers.chunks(LANES).zip(positions.chunks_mut(LANES)).zip(values.chunks_mut(LANES * each));
+            for ((group, positions), values) in groups {
+                s.r = [Default::default(); 64];
+                s.out = Default::default();
+                s.position = [[0.0; LANES], [0.0; LANES], [0.0; LANES], [1.0; LANES]];
+                s.misc = Default::default();
+                for (i, &n) in group.iter().enumerate() {
+                    s.r[0][0][i] = (n.wrapping_add(offset) & 0xFF_FFFF) as f32;
+                }
+                s.run(vs, env, ((1u32 << group.len()) - 1) as Mask);
+                for (i, p) in positions.iter_mut().enumerate() {
+                    p.pos = std::array::from_fn(|c| s.position[c][i]);
+                    p.size = if vs.exports >> export::POINT_SIZE & 1 != 0 { s.misc[0][i] } else { -1.0 };
+                    for (v, out) in values[i * each..][..width].iter_mut().zip(&s.out) {
+                        *v = std::array::from_fn(|c| out[c][i]);
+                    }
+                }
+            }
+        };
+        if numbers.len() <= BLOCK {
+            shade(((&numbers, &mut positions), &mut values));
+        } else {
+            let blocks = numbers.par_chunks(BLOCK).zip(positions.par_chunks_mut(BLOCK)).zip(values.par_chunks_mut(BLOCK * each));
+            blocks.with_max_len(1).for_each(shade);
+        }
+        Vertices { numbers, places, positions, values, width: each }
+    }
+}
+
+impl Geometry {
+    /// The interpolators of a corner.
+    fn values<'a>(&'a self, part: &'a Part, corner: u32) -> &'a [[f32; 4]] {
+        let (v, n) = (&self.vertices, corner as usize);
+        match n.checked_sub(v.positions.len()) {
+            None => &v.values[n * v.width..][..v.width],
+            Some(n) => &part.values[n * v.width..][..v.width],
+        }
+    }
+}
+
+impl Job {
+    /// Shade the vertices and set up the triangles that can be seen.
+    fn geometry(&self, ram: &[u8]) -> Geometry {
+        /// Primitives one thread works on at a time.
+        const BLOCK: usize = 1024;
+        let reset = reset(&self.regs);
+        let list = self.indices.list();
+        let env = Env { regs: &self.regs, ram, textures: &self.vertex_textures };
+        let vertices = Vertices::new(&self.vs, &env, &list, reset, self.interps);
+        let prims = assemble(self.prim, &list, reset).unwrap_or_default();
+        let window = Window::new(&self.regs);
+        // Clipping needs a real w; pre-transformed vertices skip it.
+        let clip = window.clip && window.w_plain && !window.xy_divided;
+        let place = |p: &Position| (window.place(&p.pos), if clip { window.outside(&p.pos, &self.regs) } else { 0 });
+        let placed: Vec<(Screen, u32)> = vertices.positions.iter().map(place).collect();
+        let part = |prims: &[[u32; 3]]| window.triangles(self, prims, &vertices, &placed);
+        let parts = if prims.len() <= BLOCK { vec![part(&prims)] } else { prims.par_chunks(BLOCK).with_max_len(1).map(part).collect() };
+        Geometry { vertices, parts }
+    }
 }
 
 /// Split the index list into primitives of 1, 2 or 3 vertices. None for
@@ -1198,11 +1372,11 @@ impl Offset {
         })
     }
 
-    fn apply(&self, t: &mut Triangle) {
+    fn apply(&self, t: &mut [Screen; 3]) {
         if *self == Offset::default() {
             return;
         }
-        let [a, b, c] = &t.v;
+        let [a, b, c] = &*t;
         let (bx, by, bz) = (b.x - a.x, b.y - a.y, (b.z - a.z) as f64);
         let (cx, cy, cz) = (c.x - a.x, c.y - a.y, (c.z - a.z) as f64);
         let area = bx * cy - cx * by;
@@ -1211,11 +1385,13 @@ impl Offset {
         }
         let slope = (bz * cy - cz * by).abs().max((bx * cz - cx * bz).abs()) / area.abs();
         let add = self.slope * slope as f32 + self.constant;
-        for v in &mut t.v {
+        for v in t {
             v.z += add;
         }
     }
 }
+
+const PLANES: usize = 13;
 
 impl Window {
     pub fn new(regs: &[u32]) -> Window {
@@ -1241,51 +1417,55 @@ impl Window {
     }
 
     /// Window position of a vertex, in pixels with centres on integers.
-    fn place(&self, v: &Vertex) -> Screen {
-        let rhw = self.rhw(v.pos[3]);
+    fn place(&self, pos: &[f32; 4]) -> Screen {
+        let rhw = self.rhw(pos[3]);
         let xy = if self.xy_divided { 1.0 } else { rhw };
         let z = if self.z_divided { 1.0 } else { rhw };
         // Dividing by a w of 0 leaves a 0 and takes everything else as far as
         // it goes: Halo: Reach fills a whole surface with such a rectangle.
-        let at = |n: usize, m: f32| if v.pos[n] == 0.0 { self.offset[n] } else { v.pos[n] * m * self.scale[n] + self.offset[n] };
+        let at = |n: usize, m: f32| if pos[n] == 0.0 { self.offset[n] } else { pos[n] * m * self.scale[n] + self.offset[n] };
         let fix = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(-65536.0, 65536.0) };
         Screen {
             x: (fix(at(0, xy)) - self.half) as f64 + self.shift.0 as f64,
             y: (fix(at(1, xy)) - self.half) as f64 + self.shift.1 as f64,
             z: fix(at(2, z)),
             rhw: if rhw.is_finite() { rhw } else { 1.0 },
-            v: v.v,
         }
     }
 
-    /// Clip a polygon against the view volume (and w > 0) and the planes the
-    /// game has set.
-    fn clip(&self, tri: [Vertex; 3], regs: &[u32]) -> Vec<Vertex> {
-        let gl = regs[reg::CLIP_CNTL] >> 19 & 1 == 0;
-        let mut poly = tri.to_vec();
+    /// How far a position is inside of a plane: the view volume (and w > 0),
+    /// then those the game has set.
+    fn inside(&self, plane: usize, p: &[f32; 4], regs: &[u32]) -> f32 {
         // The guard band keeps window coordinates in the exact range.
         let guard = 16.0;
-        let user = |n: usize, p: &[f32; 4]| {
-            let on = regs[reg::CLIP_CNTL] >> n & 1 != 0;
-            if on { (0..4).map(|c| p[c] * f32::from_bits(regs[reg::USER_CLIP + 4 * n + c])).sum() } else { 1.0 }
-        };
-        type Plane<'a> = &'a dyn Fn(&[f32; 4]) -> f32;
-        let planes: [Plane; 13] = [
-            &|p| p[3] - 1e-6,
-            &|p| if gl { p[2] + p[3] } else { p[2] },
-            &|p| p[3] - p[2],
-            &|p| guard * p[3] - p[0],
-            &|p| guard * p[3] + p[0],
-            &|p| guard * p[3] - p[1],
-            &|p| guard * p[3] + p[1],
-            &|p| user(0, p),
-            &|p| user(1, p),
-            &|p| user(2, p),
-            &|p| user(3, p),
-            &|p| user(4, p),
-            &|p| user(5, p),
-        ];
-        for f in planes {
+        match plane {
+            0 => p[3] - 1e-6,
+            1 if regs[reg::CLIP_CNTL] >> 19 & 1 == 0 => p[2] + p[3],
+            1 => p[2],
+            2 => p[3] - p[2],
+            3 => guard * p[3] - p[0],
+            4 => guard * p[3] + p[0],
+            5 => guard * p[3] - p[1],
+            6 => guard * p[3] + p[1],
+            _ => {
+                let n = plane - 7;
+                let on = regs[reg::CLIP_CNTL] >> n & 1 != 0;
+                if on { (0..4).map(|c| p[c] * f32::from_bits(regs[reg::USER_CLIP + 4 * n + c])).sum() } else { 1.0 }
+            }
+        }
+    }
+
+    /// The planes a position is not inside of, a bit each.
+    fn outside(&self, p: &[f32; 4], regs: &[u32]) -> u32 {
+        let planes = if regs[reg::CLIP_CNTL] & 63 == 0 { 7 } else { PLANES };
+        (0..planes).filter(|&n| !(self.inside(n, p, regs) >= 0.0)).fold(0, |m, n| m | 1 << n)
+    }
+
+    /// Clip a polygon against every plane.
+    fn clip(&self, tri: [Vertex; 3], regs: &[u32]) -> Vec<Vertex> {
+        let mut poly = tri.to_vec();
+        for n in 0..PLANES {
+            let f = |p: &[f32; 4]| self.inside(n, p, regs);
             if poly.iter().all(|v| f(&v.pos) >= 0.0) {
                 continue;
             }
@@ -1305,80 +1485,114 @@ impl Window {
         poly
     }
 
-    fn triangles(&self, regs: &[u32], prim: u32, prims: &[[u32; 3]], verts: &HashMap<u32, Vertex>) -> Vec<Triangle> {
+    fn triangles(&self, job: &Job, prims: &[[u32; 3]], verts: &Vertices, placed: &[(Screen, u32)]) -> Part {
+        let (regs, width) = (&job.regs[..], verts.width);
         let mode = regs[reg::SC_MODE_CNTL];
         let (cull_front, cull_back, cw_front) = (mode & 1 != 0, mode & 2 != 0, mode & 4 != 0);
-        // Clipping needs a real w; pre-transformed vertices skip it.
-        let clip = self.clip && self.w_plain && !self.xy_divided;
-        let mut out = Vec::with_capacity(prims.len());
+        let mut out = Part { triangles: Vec::with_capacity(prims.len()), ..Default::default() };
+        let offsets = Offset::new(regs);
+        let mut add = |c: [(Screen, u32); 3], kind: usize, sprite: u8| {
+            let mut s = c.map(|c| c.0);
+            offsets[kind].apply(&mut s);
+            out.triangles.extend(Triangle::new(&s, c.map(|c| c.1), kind == 1, sprite, &job.clip));
+        };
+        let mut corners: Vec<(Screen, u32)> = Vec::new();
         for p in prims {
-            let v = p.map(|i| verts[&i]);
-            match prim {
+            let at = p.map(|i| verts.place(i));
+            let v = at.map(|n| (placed[n].0, n as u32));
+            corners.clear();
+            // The first plane that cuts something off: nothing is left when
+            // all corners are outside of it.
+            let out_of = at.map(|n| placed[n].1);
+            let cut = out_of[0] | out_of[1] | out_of[2];
+            if matches!(job.prim, 1 | 8) || cut == 0 {
+                corners.extend(v);
+            } else if out_of[0] & out_of[1] & out_of[2] & cut & cut.wrapping_neg() == 0 {
+                let whole = at.map(|n| {
+                    let mut v = Vertex { pos: verts.positions[n].pos, v: [[0.0; 4]; INTERPS] };
+                    v.v[..width].copy_from_slice(&verts.values[n * width..][..width]);
+                    v
+                });
+                for v in self.clip(whole, regs) {
+                    corners.push((self.place(&v.pos), (verts.positions.len() + out.values.len() / width) as u32));
+                    out.values.extend(&v.v[..width]);
+                }
+            }
+            match job.prim {
                 1 => {
-                    let s = self.place(&v[0]);
+                    let (s, n) = v[0];
+                    let size = verts.positions[at[0]].size;
                     let (h, w) = (regs[reg::POINT_SIZE] & 0xFFFF, regs[reg::POINT_SIZE] >> 16);
-                    let (hw, hh) = if v[0].size >= 0.0 { (v[0].size / 2.0, v[0].size / 2.0) } else { (w as f32 / 16.0, h as f32 / 16.0) };
-                    let corner = |x: f32, y: f32| Screen { x: s.x + (x * hw) as f64, y: s.y + (y * hh) as f64, ..s };
+                    let (hw, hh) = if size >= 0.0 { (size / 2.0, size / 2.0) } else { (w as f32 / 16.0, h as f32 / 16.0) };
+                    let corner = |x: f32, y: f32| (Screen { x: s.x + (x * hw) as f64, y: s.y + (y * hh) as f64, ..s }, n);
                     let c = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
-                    out.push(Triangle { v: [c[0], c[1], c[2]], back: false, sprite: 1 });
-                    out.push(Triangle { v: [c[0], c[2], c[3]], back: false, sprite: 2 });
-                    continue;
+                    add([c[0], c[1], c[2]], 2, 1);
+                    add([c[0], c[2], c[3]], 2, 2);
                 }
                 2 | 3 | 12 => {
-                    let ends = if clip { self.clip(v, regs) } else { v.to_vec() };
-                    if ends.len() < 2 {
-                        continue;
-                    }
-                    let (a, b) = (self.place(&ends[0]), self.place(&ends[1]));
+                    let [a, b, ..] = corners[..] else { continue };
                     let half = ((regs[reg::LINE_CNTL] & 0xFFFF).max(8) as f64) / 16.0;
                     // Widen across the minor axis.
-                    let (dx, dy) = if (b.x - a.x).abs() >= (b.y - a.y).abs() { (0.0, half) } else { (half, 0.0) };
-                    let mv = |s: Screen, k: f64| Screen { x: s.x + k * dx, y: s.y + k * dy, ..s };
+                    let (dx, dy) = if (b.0.x - a.0.x).abs() >= (b.0.y - a.0.y).abs() { (0.0, half) } else { (half, 0.0) };
+                    let mv = |(s, n): (Screen, u32), k: f64| (Screen { x: s.x + k * dx, y: s.y + k * dy, ..s }, n);
                     let c = [mv(a, -1.0), mv(b, -1.0), mv(b, 1.0), mv(a, 1.0)];
-                    out.push(Triangle { v: [c[0], c[1], c[2]], back: false, sprite: 0 });
-                    out.push(Triangle { v: [c[0], c[2], c[3]], back: false, sprite: 0 });
-                    continue;
+                    add([c[0], c[1], c[2]], 2, 0);
+                    add([c[0], c[2], c[3]], 2, 0);
                 }
                 8 => {
                     // The fourth corner mirrors the one opposite the
                     // longest side.
-                    let s = v.map(|v| self.place(&v));
-                    let len = |a: &Screen, b: &Screen| (a.x - b.x).powi(2) + (a.y - b.y).powi(2);
-                    let d = [len(&s[1], &s[2]), len(&s[2], &s[0]), len(&s[0], &s[1])];
+                    let len = |(a, _): (Screen, u32), (b, _): (Screen, u32)| (a.x - b.x).powi(2) + (a.y - b.y).powi(2);
+                    let d = [len(v[1], v[2]), len(v[2], v[0]), len(v[0], v[1])];
                     let k = (0..3).max_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap();
-                    let (o, a, b) = (s[k], s[(k + 1) % 3], s[(k + 2) % 3]);
-                    let fourth = Screen {
-                        x: a.x + b.x - o.x,
-                        y: a.y + b.y - o.y,
-                        z: a.z + b.z - o.z,
-                        rhw: a.rhw + b.rhw - o.rhw,
-                        v: std::array::from_fn(|n| std::array::from_fn(|c| a.v[n][c] + b.v[n][c] - o.v[n][c])),
-                    };
-                    out.push(Triangle { v: [o, a, b], back: false, sprite: 0 });
-                    out.push(Triangle { v: [fourth, b, a], back: false, sprite: 0 });
-                    continue;
+                    let c = [v[k], v[(k + 1) % 3], v[(k + 2) % 3]];
+                    let (o, a, b) = (c[0].0, c[1].0, c[2].0);
+                    let fourth =
+                        Screen { x: a.x + b.x - o.x, y: a.y + b.y - o.y, z: a.z + b.z - o.z, rhw: a.rhw + b.rhw - o.rhw };
+                    let n = (verts.positions.len() + out.values.len() / width) as u32;
+                    let [o, a, b] = c.map(|c| &verts.values[c.1 as usize * width..][..width]);
+                    out.values.extend((0..width).map(|n| -> [f32; 4] { std::array::from_fn(|c| a[n][c] + b[n][c] - o[n][c]) }));
+                    add(c, 2, 0);
+                    add([(fourth, n), c[2], c[1]], 2, 0);
                 }
-                _ => {}
-            }
-            let poly = if clip { self.clip(v, regs) } else { v.to_vec() };
-            let s: Vec<Screen> = poly.iter().map(|v| self.place(v)).collect();
-            for i in 2..s.len() {
-                let t = [s[0], s[i - 1], s[i]];
-                // Positive area is clockwise with y pointing down.
-                let area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
-                let back = (area > 0.0) != cw_front;
-                if back && cull_back || !back && cull_front {
-                    continue;
+                _ => {
+                    for i in 2..corners.len() {
+                        let t = [corners[0], corners[i - 1], corners[i]];
+                        let [a, b, c] = t.map(|c| c.0);
+                        // Positive area is clockwise with y pointing down.
+                        let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+                        let back = (area > 0.0) != cw_front;
+                        if !(back && cull_back || !back && cull_front) {
+                            add(t, back as usize, 0);
+                        }
+                    }
                 }
-                out.push(Triangle { v: t, back, sprite: 0 });
             }
         }
-        let offsets = Offset::new(regs);
-        let polygon = !matches!(prim, 1 | 2 | 3 | 8 | 12);
-        for t in &mut out {
-            offsets[if polygon { t.back as usize } else { 2 }].apply(t);
-        }
+        out.sort();
         out
+    }
+}
+
+/// Steps in a pixel that corners snap to. The arithmetic after that is exact.
+const ONE: i64 = 256;
+
+impl Triangle {
+    /// None when it touches no pixel of the clip rectangle.
+    fn new(s: &[Screen; 3], v: [u32; 3], back: bool, sprite: u8, clip: &[i32; 4]) -> Option<Triangle> {
+        let bounds = bounds(s, clip)?;
+        let p = s.map(|v| ((v.x * ONE as f64).round() as i64, (v.y * ONE as f64).round() as i64));
+        let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
+        if area == 0 {
+            return None;
+        }
+        let sign = area.signum();
+        let edges = std::array::from_fn(|n| {
+            let (q, r) = (p[(n + 1) % 3], p[(n + 2) % 3]);
+            let (dx, dy) = ((r.0 - q.0) * sign, (r.1 - q.1) * sign);
+            (-dy, dx, dy * q.0 - dx * q.1)
+        });
+        Some(Triangle { edges, inv: 1.0 / area.abs() as f64, z: s.map(|v| v.z), rhw: s.map(|v| v.rhw), v, bounds, back, sprite })
     }
 }
 
@@ -1396,4 +1610,4 @@ fn bounds(v: &[Screen; 3], clip: &[i32; 4]) -> Option<[i32; 4]> {
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
-xe_state::state!(Renderer { edram, hash, passed } skip { shaders, images, queue, surfaces, queued, epoch, pool, notes });
+xe_state::state!(Renderer { edram, hash, passed } skip { shaders, images, queue, spare, surfaces, epoch, pool, notes });
