@@ -67,7 +67,7 @@ impl Shader {
                         consts |= !s.temp && s.rel != Rel::None;
                     }
                 }
-                Instr::Vertex(v) => temps |= v.src_rel || v.dst_rel,
+                Instr::Vertex(v) => temps |= !v.mini && v.src_rel || v.dst_rel,
                 Instr::Texture(t) => temps |= t.src_rel || t.dst_rel,
                 Instr::None => {}
             }
@@ -100,7 +100,7 @@ impl Shader {
                 (0..16).map(|n| format!("r[{n}] = pi{n};\n")).collect::<String>()
             };
         }
-        text += "var ps = 0.0; var a0 = 0; var p0 = false; var lod = 0.0; var gx = vec3f(); var gy = vec3f();\n";
+        text += "var ps = 0.0; var vertex = 0.0; var a0 = 0; var p0 = false; var lod = 0.0; var gx = vec3f(); var gy = vec3f();\n";
         text += &body;
         text += "}\n";
         w.out.text = text;
@@ -473,9 +473,12 @@ impl Writer<'_> {
 
     fn vertex(&mut self, v: &VertexFetch) -> String {
         let n = slot(&mut self.out.vertex_fetches, v.constant);
-        let src = format!("{}.{}", self.temp(v.src, v.src_rel), COMPS[v.src_comp as usize]);
-        let index = if v.round { format!("floor({src} + 0.5)") } else { format!("floor({src})") };
-        let mut s = format!("let f = u.vf[{n}]; let at = f.x + bitcast<u32>(i32({index}) * {} + {}); ", v.stride, v.offset);
+        let mut s = String::new();
+        if !v.mini {
+            let _ = write!(s, "vertex = {}.{}; ", self.temp(v.src, v.src_rel), COMPS[v.src_comp as usize]);
+        }
+        let index = if v.round { "floor(vertex + 0.5)" } else { "floor(vertex)" };
+        let _ = write!(s, "let f = u.vf[{n}]; let at = f.x + bitcast<u32>(i32({index}) * {} + {}); ", v.stride, v.offset);
         let word = |n: u32| format!("swap(mem[(at + {n}u) & 0x7FFFFFFu], f.y)");
         let words = match v.format {
             26 | 32 | 34 | 37 => 2,

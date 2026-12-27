@@ -867,6 +867,22 @@ fn a_rectangle_with_w_zero_covers_everything() {
 }
 
 #[test]
+fn a_mini_fetch_reads_the_vertex_of_the_full_fetch_before_it() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.vertices(&quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        // The full fetch writes over the register its index came from.
+        let mut position = vfetch2(1, 0, 0, 0b101_100_001_000);
+        position[1] |= 1 << 30;
+        let vs = [cf(exec_end(1, 4, 0b0101), 0), vfetch2(0, 4, 2, 0b101_100_001_000), position, mov(62, 1), mov(0, 0)].concat();
+        s.regs[0x2208] = 4;
+        s.r.draw(&s.regs, &[vs, s.ps.clone()], 6, Indices::Auto(4), &mut s.ram);
+        let bare = s.resolve(32, 32).iter().filter(|&&v| v == 0).count();
+        assert_eq!(bare, 0, "software {}", s.software);
+    });
+}
+
+#[test]
 fn point_sprites_have_coordinates_across_the_square() {
     both(|new| {
         let mut s = new(32, 32);

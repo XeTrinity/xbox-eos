@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 
 use crate::format::{self, Endian, half};
-use crate::shader::{Env, LANES, Mask, QUAD, Reg, State, V};
+use crate::shader::{Env, LANES, Mask, QUAD, Reg, State, V, select};
 
 const FETCH: usize = 0x4800;
 
@@ -44,7 +44,8 @@ pub struct VertexFetch {
 }
 
 impl VertexFetch {
-    /// `last` is the most recent full fetch, which a mini fetch continues.
+    /// `last` is the most recent full fetch, which a mini fetch continues: it
+    /// reads the same vertex, even if the register with the index has changed.
     pub fn decode(w: [u32; 3], last: Option<VertexFetch>) -> VertexFetch {
         let mut v = VertexFetch {
             src: bits(w[0], 5, 6) as u8,
@@ -66,7 +67,6 @@ impl VertexFetch {
             pred: (w[1] >> 31 != 0).then_some(w[2] >> 31 != 0),
         };
         if let (true, Some(l)) = (v.mini, last) {
-            (v.src, v.src_rel, v.src_comp) = (l.src, l.src_rel, l.src_comp);
             (v.constant, v.stride, v.round) = (l.constant, l.stride, l.round);
         }
         v
@@ -134,7 +134,11 @@ impl State {
     pub(crate) fn vertex_fetch(&mut self, v: &VertexFetch, env: &Env, mask: Mask) {
         let k = FETCH + v.constant as usize * 2;
         let (base, endian) = (env.regs[k] & !3, Endian::new(env.regs[k + 1] & 3));
-        let index = self.temp(v.src, v.src_rel)[v.src_comp as usize];
+        if !v.mini {
+            let index = self.temp(v.src, v.src_rel)[v.src_comp as usize];
+            self.vertex = select(mask, index, self.vertex);
+        }
+        let index = self.vertex;
         let scale = (v.exp as f32).exp2();
         let mut out: Reg = Default::default();
         for i in 0..LANES {
