@@ -30,6 +30,7 @@ USAGE:
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
                       [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--fast-drives]
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
+                      [--frames DIR [--every N]]
                       run the NAND boot chain from CB until it stops
   xeos disk create FILE [--gb N]
                       make an empty hard drive, by default 20 GB, formatted as
@@ -56,6 +57,9 @@ interpreter; otherwise code that runs a lot is recompiled. Results are the same.
 faster when many are busy, but does not repeat exactly.
 --cache keeps recompiled code and shaders in a folder for the next run.
 --speed N tells how long every N instructions took.
+--frames writes what is on screen every N instructions, by default 500 million,
+to DIR as 001.png and so on. Runs with another N are not quite the same: where
+one is interrupted moves its timing a little, for --speed too.
 A --pad EVENT is plug, pull, eject, or a control to hold: NAME[=TO][/LENGTH].
 Names are a b x y up down left right start back guide lb rb ls rs, the triggers
 lt rt (TO 0 to 100) and the sticks lx ly rx ry (-100 to 100).
@@ -499,10 +503,16 @@ fn boot(o: &Opts) -> Result<(), String> {
         Stop::Limit
     };
     let every = o.num("speed", 0)?;
-    let laps = (1..).map(|n| resumed_at + n * every).take_while(|&at| every > 0 && at < steps);
+    let each = |every: u64| (1..).map(move |n| resumed_at + n * every).take_while(move |&at| every > 0 && at < steps);
+    let frames = o.get("frames");
+    if let Some(dir) = frames {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    }
+    let pictures = if frames.is_some() { o.num("every", 500_000_000)? } else { 0 };
+    let mut taken = 0;
     let mut lap = (t0, clock);
     let mut stop = Stop::Limit;
-    for (at, event) in timeline(&o, laps)? {
+    for (at, event) in timeline(o, each(every), each(pictures))? {
         stop = advance(&mut m, at.min(steps));
         if !matches!(stop, Stop::Limit) || at > steps {
             break;
@@ -518,6 +528,13 @@ fn boot(o: &Opts) -> Result<(), String> {
                 let now = (std::time::Instant::now(), m.cpus[0].tb);
                 println!("  @{} {:.2?} for {:.2} s of the console", m.icount, now.0 - lap.0, (now.1 - lap.1) as f64 / 50e6);
                 lap = now;
+            }
+            Do::Picture => {
+                taken += 1;
+                m.soc.sync();
+                if let (Some(dir), Some(f)) = (frames, m.soc.gpu.front()) {
+                    write_png(&format!("{dir}/{taken:03}.png"), f.width, f.height, &f.read(&m.soc.ram))?;
+                }
             }
         }
     }
@@ -840,14 +857,15 @@ enum Do {
     Eject,
     Hold(String, i32),
     Lap,
+    Picture,
 }
 
 /// The events of `--blind` and `--pad`, in order. A pad event is
 /// `plug`, `pull`, `eject` (the console's button), or NAME[=TO][/LENGTH] to
 /// hold a control (see [`xe_machine::pad::Pad::hold`]) for that many
 /// instructions, twelve million if it does not say.
-fn timeline(o: &Opts, laps: impl Iterator<Item = u64>) -> Result<Vec<(u64, Do)>, String> {
-    let mut out: Vec<_> = laps.map(|at| (at, Do::Lap)).collect();
+fn timeline(o: &Opts, laps: impl Iterator<Item = u64>, pictures: impl Iterator<Item = u64>) -> Result<Vec<(u64, Do)>, String> {
+    let mut out: Vec<_> = laps.map(|at| (at, Do::Lap)).chain(pictures.map(|at| (at, Do::Picture))).collect();
     if let Some(r) = o.get("blind") {
         let (from, to) = r.split_once('-').ok_or("--blind wants FROM-TO (instruction counts)")?;
         out.push((parse_num(from)?, Do::Blind(true)));
