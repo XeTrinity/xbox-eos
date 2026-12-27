@@ -13,6 +13,7 @@ use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
 use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, tray};
+use xe_probe::Track;
 
 pub enum Cmd {
     Run,
@@ -390,7 +391,9 @@ fn run(
         let cmd = if ahead > Duration::from_micros(200) {
             let t = Instant::now();
             std::thread::sleep(ahead.min(Duration::from_millis(4)));
-            meter.lock().unwrap().waited(t.elapsed());
+            let now = Instant::now();
+            xe_probe::record(Track::Console, "Waits for the clock", t, now);
+            meter.lock().unwrap().waited(now - t);
             rx.try_recv().ok()
         } else if running && s.stop.is_none() {
             match rx.try_recv() {
@@ -492,8 +495,10 @@ fn run(
                 let Soc { hdd, dvd, .. } = &mut s.m.soc;
                 let files = std::mem::take(&mut hdd.host_nanos) + std::mem::take(&mut dvd.host_nanos);
                 let longest = std::mem::take(&mut hdd.host_longest).max(std::mem::take(&mut dvd.host_longest));
+                let ended = Instant::now();
+                xe_probe::record(Track::Console, "Runs", t0, ended);
                 m.ran(Ran {
-                    took: t0.elapsed(),
+                    took: ended - t0,
                     load: std::mem::take(&mut s.m.load),
                     files: Duration::from_nanos(files),
                     longest_file: Duration::from_nanos(longest),

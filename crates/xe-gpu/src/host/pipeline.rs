@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 use wgpu::*;
+use xe_probe::Track;
 
 use super::back::{module, storage_entry};
 use super::target::uniform_entry;
@@ -93,7 +94,7 @@ impl Builders {
     pub fn new(d: &Device) -> Builders {
         let shared = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 8);
-        for _ in 0..threads {
+        for n in 0..threads {
             let (shared, d, common) = (shared.clone(), d.clone(), common_layout(d));
             let work = move || {
                 loop {
@@ -105,6 +106,7 @@ impl Builders {
                         }
                         w.jobs.pop_front().unwrap()
                     };
+                    let _span = xe_probe::span(Track::Builder(n), "Builds a shader");
                     let _ = done.send(build(&d, &common, &key, vs, ps));
                 }
             };

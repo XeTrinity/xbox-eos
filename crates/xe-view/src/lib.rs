@@ -16,6 +16,7 @@ mod remote;
 mod sound;
 mod step;
 mod theme;
+mod timeline;
 mod worker;
 
 use std::path::PathBuf;
@@ -50,10 +51,12 @@ It starts your console as the launcher has set it up. Options for this once:
   --bench SECONDS [--warm SECONDS] [--out FILE]
                        and measure frame times after a while, leave a report at
                        FILE and every frame in FILE.csv, and exit
+  --record SECONDS     and record after so long what every part did in the last
+                       10 seconds, as Shift+F3 does
 
   --renderer software  draw without the graphics card (or: gpu)
   --mute               no sound this time
-  --stats small|full   show frame times over the picture, as F3 does
+  --stats small|full   show over the picture how it runs, as F3 does
   --user DIR           keep settings and console files there
   --cache DIR          keep translated code and shaders there instead of in the user's folder
   --snap FILE.png [--after SECONDS]
@@ -87,6 +90,7 @@ struct Options {
     pub stats: perf::Panel,
     pub script: Vec<(f64, String, i32)>,
     pub bench: Option<bench::Bench>,
+    pub record: Option<f32>,
     pub size: Option<[f32; 2]>,
     pub snap: Option<(String, f32)>,
 }
@@ -118,6 +122,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--dev" => o.developer = true,
             "--bench" => length = Some(seconds(value()?)?),
             "--warm" => warm = seconds(value()?)?,
+            "--record" => o.record = Some(seconds(value()?)?),
             "--out" => out = value()?,
             "--pad" => {
                 let event = |e: &str| {

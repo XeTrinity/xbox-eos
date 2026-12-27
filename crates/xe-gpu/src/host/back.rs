@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 use wgpu::*;
+use xe_probe::Track;
 
 use super::clock::Clock;
 use super::pages::Copies;
@@ -387,8 +388,16 @@ impl Core {
 
     /// Count the time since then as work, except for the waits.
     fn worked(&mut self, since: Instant) {
-        let worked = since.elapsed().saturating_sub(std::mem::take(&mut self.waited));
+        let now = Instant::now();
+        xe_probe::record(Track::Drawing, "Records draws", since, now);
+        let worked = (now - since).saturating_sub(std::mem::take(&mut self.waited));
         self.card.timings.drawing_nanos.fetch_add(worked.as_nanos() as u64, Relaxed);
+    }
+
+    fn waited(&mut self, since: Instant, what: &'static str) {
+        let now = Instant::now();
+        xe_probe::record(Track::Drawing, what, since, now);
+        self.waited += now - since;
     }
 
     /// Have something written before everything not yet submitted.
@@ -430,7 +439,7 @@ impl Core {
     fn order(&mut self, order: Order) {
         let t = Instant::now();
         self.orders.as_ref().unwrap().send(order).expect("the submitting thread has stopped");
-        self.waited += t.elapsed();
+        self.waited(t, "Waits for the submitting thread");
     }
 
     fn wait(&mut self) {
@@ -439,7 +448,7 @@ impl Core {
         self.order(Order::Wait(reply));
         let t = Instant::now();
         answer.recv().expect("the submitting thread has stopped");
-        self.waited += t.elapsed();
+        self.waited(t, "Waits for the card");
     }
 
     /// Submit, and read ranges of a buffer once that is done.
@@ -449,7 +458,7 @@ impl Core {
         self.submit();
         let t = Instant::now();
         let c = Coming::arrive(&self.card, coming);
-        self.waited += t.elapsed();
+        self.waited(t, "Waits for the card");
         c.buffer.get_mapped_range(..).expect("reading back from the graphics card").to_vec()
     }
 
@@ -655,7 +664,9 @@ impl Back {
             };
             *pipe = Ok(built.expect("the shader threads have stopped"));
             f.card.timings.pipelines.fetch_add(1, Relaxed);
-            f.card.timings.pipeline_nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            let now = Instant::now();
+            xe_probe::record(Track::Drawing, "Waits for a shader", t, now);
+            f.card.timings.pipeline_nanos.fetch_add((now - t).as_nanos() as u64, Relaxed);
         }
         if f.counter.as_ref().is_some_and(|c| c.used == QUERIES) {
             f.tally();
@@ -870,13 +881,16 @@ impl Submitter {
             done();
         }
         // From here on it only waits for the card.
-        self.card.timings.submitting_nanos.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        let ended = Instant::now();
+        xe_probe::record(Track::Submitting, "Submits", began, ended);
+        self.card.timings.submitting_nanos.fetch_add((ended - began).as_nanos() as u64, Relaxed);
         // A submission takes a little even without passes.
         self.unfinished.push_back((submission, s.passes + 1));
         let mut left: usize = self.unfinished.iter().map(|u| u.1).sum();
         while left > PASSES / 2
             && let Some((submission, passes)) = self.unfinished.pop_front()
         {
+            let _span = xe_probe::span(Track::Submitting, "Waits for the card");
             let _ = self.card.device.poll(PollType::Wait { submission_index: Some(submission), timeout: None });
             left -= passes;
         }

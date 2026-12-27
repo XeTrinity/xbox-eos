@@ -11,6 +11,7 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wgpu = { version = "30", features = ["serde"] }
+xe-probe = { path = "../xe-probe" }
 xe-state = { path = "../xe-state" }
 
 [lib]

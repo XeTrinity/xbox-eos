@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use xe_gpu::host::Timings;
 use xe_machine::{Load, THREADS};
+use xe_probe::Track;
 
 use crate::memory::Memory;
 
@@ -389,6 +390,7 @@ impl Meter {
             [work.shader_ms, work.blocked_ms, work.drawing_ms, work.submitting_ms, work.card_ms] = nanos.map(|n| n as f32 / 1e6);
         }
         if let Some(last) = self.last.replace(now) {
+            xe_probe::record(Track::Pictures, "Picture", last, now);
             push(&mut self.shown, Frame { at: now, ms: millis(now - last), work });
         }
     }
@@ -487,7 +489,7 @@ impl Meter {
         }
         let damaged: u32 = self.shown.iter().map(|f| f.work.damaged).sum();
         if damaged > 0 {
-            let _ = writeln!(s, "{damaged} pieces of sound were damaged");
+            let _ = writeln!(s, "damaged pieces of sound: {damaged}");
         }
         let (missing, shaders) = self.shown.iter().fold((0, 0), |n, f| (n.0 + f.work.left_out, n.1 + f.work.shaders));
         if shaders > 0 || missing > 0 {

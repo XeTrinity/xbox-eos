@@ -136,6 +136,7 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
         for (enabled, text, key, act) in [
             (f.console.has_picture(), "Use this picture in the library", "", Act::Cover),
             (true, "Restart with the eject button", "", Act::AskRestartByEject),
+            (true, "Record the last 10 seconds", "Shift+F3", Act::Record),
             (true, "Developer view", "F12", Act::Developer),
         ] {
             if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(RichText::new(key).color(MUTED))).clicked() {

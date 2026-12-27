@@ -1,0 +1,9 @@
+[package]
+name = "xe-probe"
+description = "Record what each part of the emulator did in the last seconds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
