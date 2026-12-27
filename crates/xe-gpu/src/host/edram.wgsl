@@ -8,7 +8,8 @@ struct Transfer {
     // First pixel row and the pixels per row.
     top: u32,
     width: u32,
-    // Bits for a stencil pass.
+    // Bits for a stencil pass. For one that loads depth, 1 if the draw needs
+    // the highest value that rounds to the bits.
     bit: u32,
     // Depth is 20e4 float.
     float: u32,
@@ -29,8 +30,13 @@ fn depth_bits(z: f32) -> u32 {
     return depth24(z);
 }
 
+// Whether a clear came after this depth (fill.wgsl). It may be -0.
+fn aside(z: f32) -> bool {
+    return bitcast<u32>(z) >> 31u != 0u;
+}
+
 fn stands_for(z: f32, v: u32) -> bool {
-    return z >= 0.0 && depth_bits(z) == v;
+    return !aside(z) && depth_bits(z) == v;
 }
 
 fn from_depth_bits(v: u32) -> f32 {
@@ -38,8 +44,34 @@ fn from_depth_bits(v: u32) -> f32 {
     return from_depth24(v);
 }
 
+// The highest or lowest float depth that rounds to these bits.
+fn end_of(v: u32, high: bool) -> f32 {
+    let z = from_depth_bits(v);
+    if v == select(0u, 0xFFFFFFu, high) { return z; }
+    let half = 0.5 * (z + from_depth_bits(select(v - 1u, v + 1u, high)));
+    // What is halfway goes to the even one.
+    if (v & 1u) == 0u { return half; }
+    return bitcast<f32>(select(bitcast<u32>(half) + 1u, bitcast<u32>(half) - 1u, high));
+}
+
+fn loaded(z: f32, v: u32) -> bool {
+    if t.float != 0u { return z == end_of(v, false) || z == end_of(v, true); }
+    return z == from_depth_bits(v);
+}
+
 //#store_color
 @group(0) @binding(2) var source: SOURCE<f32>;
+@group(0) @binding(3) var<storage, read_write> depths: array<f32>;
+
+fn put_word(w: u32, v: u32) {
+    // A game may clear depth and then draw a copy of it back as colour. The
+    // depth that was set aside then stands for the same bits as before. Tiles
+    // also pass through here unchanged, and those stay cleared.
+    let z = depths[w];
+    if aside(z) && (edram[w] ^ v) >> 8u != 0u { depths[w] = abs(z); }
+    edram[w] = v;
+}
+
 @compute @workgroup_size(8, 8)
 fn store_color(@builtin(global_invocation_id) id: vec3u) {
     let p = vec2u(id.x, id.y + t.top);
@@ -49,8 +81,8 @@ fn store_color(@builtin(global_invocation_id) id: vec3u) {
         if !wanted(at.x, at.y) { continue; }
         let v = store_target(t.surface.format, textureLoad(source, p, SAMPLE));
         let w = word_of(t.surface, at.x, at.y);
-        edram[w] = v.x;
-        if t.surface.words == 2u { edram[w + 1u] = v.y; }
+        put_word(w, v.x);
+        if t.surface.words == 2u { put_word(w + 1u, v.y); }
     }
 }
 
@@ -71,7 +103,8 @@ fn store_depth(@builtin(global_invocation_id) id: vec3u) {
         edram[w] = v << 8u | textureLoad(stencil, p, SAMPLE).x & 0xFFu;
         // Tiles pass through surfaces with the other kind of depth unchanged
         // when a draw's scissor is open: leave them what they had.
-        if z != from_depth_bits(v) || stands_for(depths[w], v) { depths[w] = z; }
+        let cleared = aside(depths[w]) && z == from_depth_bits(v);
+        if !cleared && !loaded(z, v) || stands_for(depths[w], v) { depths[w] = z; }
     }
 }
 
@@ -107,6 +140,11 @@ fn load_depth(@builtin(position) p: vec4f, @builtin(sample_index) sample: u32) -
     // depth in 24 bits, or half its pixels are behind themselves.
     let z = depths[w];
     if stands_for(z, v) { return z; }
+    // Something else was in its place in between, as happens to the rows that
+    // Halo 4 draws a picture's second part over. The console compares rounded
+    // depth, and so does this: what rounds to v is not below its lowest value.
+    // A clear is exact.
+    if t.float != 0u && !aside(z) { return end_of(v, t.bit != 0u); }
     return from_depth_bits(v);
 }
 

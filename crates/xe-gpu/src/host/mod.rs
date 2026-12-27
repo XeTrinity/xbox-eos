@@ -682,6 +682,12 @@ impl Host {
             shape: d.shape,
             colors: d.colors,
             depth: d.depth,
+            // With these a value passes, or not, as it would once rounded.
+            high_depth: d.key.depth.and_then(|k| match k.compare {
+                CompareFunction::LessEqual | CompareFunction::Greater => Some(true),
+                CompareFunction::GreaterEqual | CompareFunction::Less => Some(false),
+                _ => None,
+            }),
             clip: d.clip,
             constant: d.constant,
             stencil: regs[reg::STENCIL] & 0xFF,
@@ -763,7 +769,8 @@ impl Host {
             w.extend([x0 << sx, y0 << sy, x1 << sx, y1 << sy, value[0], value[1], 0, 0]);
             let words = self.words(&w);
             let groups = ((x1 - x0 << sx).div_ceil(8), (y1 - y0 << sy).div_ceil(8));
-            self.push(Work::Fill { key, rows: (y0, y1), words, groups });
+            let across = x0 == 0 && x1 + (80 >> sx) > key.size().0;
+            self.push(Work::Fill { key, rows: (y0, y1), across, words, groups });
         };
         if let (true, Some(key)) = (r.clear_color, color) {
             let hi = regs[reg::COLOR_CLEAR];

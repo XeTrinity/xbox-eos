@@ -109,6 +109,8 @@ struct Target {
     read: Vec<TextureView>,
     /// Tiles whose content is as new as anywhere.
     valid: Box<Tiles>,
+    /// Which end depth has that is not exact, see [`Targets::acquire`].
+    high: bool,
 }
 
 pub struct Targets {
@@ -118,6 +120,8 @@ pub struct Targets {
     /// Targets that own every tile of these tile rows, so that most draws need
     /// not look at any.
     held: Vec<(usize, Range<u32>)>,
+    /// Tiles that nothing but float depth and clears wrote to.
+    exact: Box<Tiles>,
     layout: BindGroupLayout,
     /// By whether it is depth, and the samples.
     stores: HashMap<(bool, u32), (BindGroupLayout, Soon<ComputePipeline>)>,
@@ -194,7 +198,7 @@ impl Targets {
             // Without the thread they are built when they are used.
             let _ = std::thread::Builder::new().name("shaders".into()).spawn(work);
         }
-        Targets { list: Vec::new(), owner: Box::new([None; N]), held: Vec::new(), layout, stores, loads }
+        Targets { list: Vec::new(), owner: Box::new([None; N]), held: Vec::new(), exact: Box::new([false; N]), layout, stores, loads }
     }
 
     pub fn view(&self, n: usize) -> &TextureView {
@@ -205,18 +209,33 @@ impl Targets {
     pub fn forget(&mut self) {
         self.owner.fill(None);
         self.held.clear();
+        self.exact.fill(false);
         self.list.iter_mut().for_each(|t| t.valid.fill(false));
     }
 
     /// Get the target of a surface ready to draw to pixel rows `y`, which it
-    /// then has the only copy of.
-    pub fn acquire(&mut self, f: &mut Core, key: Key, y: (u32, u32)) -> usize {
+    /// then has the only copy of. Depth of which only the bits are left comes
+    /// as the lowest value that rounds to them, or the highest if `high`. None
+    /// if that makes no difference.
+    pub fn acquire(&mut self, f: &mut Core, key: Key, y: (u32, u32), high: Option<bool>) -> usize {
+        let high = high.filter(|_| key.format == DEPTH + 1);
         let rows = key.rows(y);
-        let holds = |h: &&(usize, Range<u32>)| self.list[h.0].key == key && h.1.start <= rows.start && rows.end <= h.1.end;
+        let holds = |h: &&(usize, Range<u32>)| {
+            let t = &self.list[h.0];
+            t.key == key && h.1.start <= rows.start && rows.end <= h.1.end && high.is_none_or(|high| high == t.high)
+        };
         if let Some(h) = self.held.iter().find(holds) {
             return h.0;
         }
         let me = self.list.iter().position(|t| t.key == key).unwrap_or_else(|| self.create(f, key));
+        if let Some(high) = high.filter(|&high| high != self.list[me].high) {
+            // What was loaded has the wrong end, and goes back for the other.
+            let other: Vec<bool> = self.list[me].valid.iter().zip(self.exact.iter()).map(|(valid, exact)| *valid && !exact).collect();
+            self.store(f, |t| other[t]);
+            let t = &mut self.list[me];
+            t.high = high;
+            t.valid.iter_mut().zip(other).for_each(|(valid, other)| *valid &= !other);
+        }
         let mut missing = Box::new([false; N]);
         let mut any = false;
         for t in key.tiles(rows.clone()) {
@@ -247,10 +266,14 @@ impl Targets {
         self.store(f, |t| want[t]);
     }
 
-    /// As [`Targets::flush`], for changing the buffer there.
-    pub fn replace(&mut self, f: &mut Core, key: Key, y: (u32, u32)) {
+    /// As [`Targets::flush`], for changing the buffer there. `clear`: these
+    /// rows get cleared over all their width.
+    pub fn replace(&mut self, f: &mut Core, key: Key, y: (u32, u32), clear: bool) {
         self.flush(f, key, y);
+        // What is left of the last tiles is past the end of the picture.
+        let whole = clear && (y.0 << key.msaa.1).is_multiple_of(16);
         for t in key.tiles(key.rows(y)) {
+            self.exact[t] |= whole;
             self.list.iter_mut().for_each(|o| o.valid[t] = false);
         }
     }
@@ -290,7 +313,7 @@ impl Targets {
         } else {
             vec![part(TextureAspect::All)]
         };
-        Target { key, view: part(TextureAspect::All), read, valid: Box::new([false; N]) }
+        Target { key, view: part(TextureAspect::All), read, valid: Box::new([false; N]), high: false }
     }
 
     /// Copy the tiles `want` names to the buffer from the targets that own
@@ -304,6 +327,7 @@ impl Targets {
             for t in 0..N {
                 if self.owner[t] == Some(n) && want(t) {
                     tiles[t] = true;
+                    self.exact[t] &= key.format == DEPTH + 1;
                     self.owner[t] = None;
                     self.held.clear();
                     let row = (t as u32 + TILES - s.base) % TILES / s.pitch;
@@ -317,9 +341,7 @@ impl Targets {
             let (layout, pipeline) = &self.stores[&(key.depth(), key.samples())];
             let mut entries = vec![f.edram.as_entire_binding(), f.window()];
             entries.extend(self.list[n].read.iter().map(texture_view));
-            if key.depth() {
-                entries.push(f.depths.as_entire_binding());
-            }
+            entries.push(f.depths.as_entire_binding());
             let bind = group(&f.card.device, layout, &entries);
             let mut pass = f.main().begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
@@ -330,8 +352,9 @@ impl Targets {
 
     /// Fill tiles of a target from the buffer.
     fn load(&mut self, f: &mut Core, me: usize, rows: &std::ops::Range<u32>, tiles: &Tiles) {
-        let key = self.list[me].key;
-        let ready: Vec<_> = key.bits().iter().map(|&bit| (bit, f.uniform(&transfer(&key, rows, bit, tiles)))).collect();
+        let Target { key, high, .. } = self.list[me];
+        let word = |bit| if bit == 0 { high as u32 } else { bit };
+        let ready: Vec<_> = key.bits().iter().map(|&bit| (bit, f.uniform(&transfer(&key, rows, word(bit), tiles)))).collect();
         let bind = group(&f.card.device, &self.layout, &[f.edram.as_entire_binding(), f.window(), f.depths.as_entire_binding()]);
         let view = &self.list[me].view;
         let mut pass = if key.depth() { begin(f.main(), &[], Some(view), None) } else { begin(f.main(), &[Some(view)], None, None) };
@@ -411,6 +434,7 @@ fn store_layout(d: &Device, depth: bool, multisampled: bool) -> BindGroupLayout 
         entries.push(words_entry(4, ShaderStages::COMPUTE, false));
     } else {
         entries.push(texture(2, TextureSampleType::Float { filterable: false }));
+        entries.push(words_entry(3, ShaderStages::COMPUTE, false));
     }
     d.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &entries })
 }
