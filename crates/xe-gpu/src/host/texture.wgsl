@@ -22,6 +22,8 @@ struct Level {
     widths: vec4u,
     integer: u32,
     no_zero: u32,
+    // The format has this many; the last one takes the place of the others.
+    components: u32,
 }
 @group(0) @binding(0) var<storage, read> mem: array<u32>;
 @group(0) @binding(1) var<uniform> l: Level;
@@ -155,7 +157,10 @@ fn level(@builtin(global_invocation_id) id: vec3u) {
     }
     if l.block.z < 2u { words.x >>= 8u * (at & 3u); }
     let inside = p & ((vec2u(1u) << l.block.xy) - 1u);
-    let v = decode(words, inside.x, inside.y);
+    var v = decode(words, inside.x, inside.y);
+    if l.components == 1u { v = v.xxxx; }
+    if l.components == 2u { v = v.xyyy; }
+    if l.components == 3u { v = v.xyzz; }
     let out = vec4f(
         convert(v.x, l.widths.x, l.signs.x), convert(v.y, l.widths.y, l.signs.y),
         convert(v.z, l.widths.z, l.signs.z), convert(v.w, l.widths.w, l.signs.w));

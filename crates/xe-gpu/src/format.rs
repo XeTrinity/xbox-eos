@@ -172,6 +172,23 @@ pub fn widths(format: u8) -> [u32; 4] {
     }
 }
 
+/// How many components texels have. Shaders see the last one in place of each
+/// that is missing, as Xenia's format tables have it.
+pub fn components(format: u8) -> usize {
+    match format {
+        0 | 1 | 2 | 8 | 9 | 24 | 27 | 30 | 33 | 36 | 58 | 59 => 1,
+        10 | 13 | 25 | 28 | 31 | 34 | 37 | 49 | 60 => 2,
+        4 | 5 | 16 | 17 | 55 | 56 => 3,
+        _ => 4,
+    }
+}
+
+/// [`widths`] with the missing components in place.
+pub fn texture_widths(format: u8) -> [u32; 4] {
+    let (widths, last) = (widths(format), components(format) - 1);
+    std::array::from_fn(|c| widths[c.min(last)])
+}
+
 fn un(v: u64, at: u32, n: u32) -> f32 {
     let max = (1u64 << n) - 1;
     (v >> at & max) as f32 / max as f32
