@@ -104,7 +104,7 @@ was. The start of the file has all options and tells how to describe a scene.
 - **CPU:** exact inexact flags (XX, FR, FI) and floating-point traps.
 - **Kernel and devices:** digital audio, network, Kinect, and page protection (a store to a
   read-only page succeeds).
-- **Graphics:** anisotropic filtering, memory export from pixel shaders, and the gamma ramp on scan-out.
+- **Graphics:** anisotropic filtering, and the gamma ramp on scan-out.
 - **`xeos nand`:** does not decrypt CG.
 
 ## Releases

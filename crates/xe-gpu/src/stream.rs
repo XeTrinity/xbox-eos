@@ -1,4 +1,4 @@
-//! Arrays in memory that vertex shaders write to. `host/stream.wgsl` does the
+//! Arrays in memory that shaders write to. `host/stream.wgsl` does the
 //! same on the graphics card.
 //!
 //! The game puts one in a float constant, and a shader exports that constant

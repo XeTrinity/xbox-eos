@@ -1285,6 +1285,80 @@ fn nothing_is_written_past_the_end_of_a_stream() {
     });
 }
 
+/// Cover `w` by `h` pixels with a shader that writes r0 to memory as element
+/// `index` * r0 of a stream, unless a component of it is above that of `limit`.
+fn export_pixels(s: &mut Scene, [w, h]: [f32; 2], corners: [[f32; 2]; 4], room: u32, index: [f32; 4], limit: [f32; 4]) {
+    let stream = [1 << 30 | STREAM >> 2, 0x4B00_0000, 0x4B07_2602, 0x4B00_0000 | room];
+    s.regs[0x4400..0x4404].copy_from_slice(&stream);
+    for (n, c) in [[0.0, 1.0, 0.0, 0.0], limit, index].into_iter().enumerate() {
+        s.regs[0x4404 + 4 * n..][..4].copy_from_slice(&c.map(f32::to_bits));
+    }
+    let mut address = alu(11, 32, 15, true, 0b100, [1, 1, 0]);
+    address[1] = 0b01_10_11_00 << 16;
+    let ps = [
+        cf(12 << 44 | 3 << 41, exec_end(2, 5, 0)),
+        cf(0, 0),
+        alu(25, 2, 15, false, 0b100, [0, 2, 0]),
+        alu(15, 1, 15, false, 0b100, [0, 3, 0]),
+        address,
+        mov(33, 0),
+        mov(0, 0),
+    ];
+    let before = std::mem::replace(&mut s.ps, ps.concat());
+    let mut verts = quad(w, h);
+    verts.iter_mut().zip(corners).for_each(|(v, c)| (v[2], v[3]) = (c[0], c[1]));
+    s.draw(6, &verts);
+    s.ps = before;
+}
+
+#[test]
+fn pixels_write_to_memory_unless_they_are_killed() {
+    both(|new| {
+        // The last one is hidden: its depth test never passes.
+        for (mask, depth, samples) in [(15, 0, 0), (15, 0, 2), (0, 0, 0), (0, 2, 0)] {
+            let mut s = new(16, 16);
+            s.regs[0x2000] |= samples << 16;
+            s.regs[0x2104] = mask;
+            s.regs[0x2200] = depth;
+            let corners = quad(16.0, 16.0).map(|[x, y, ..]| [x, y]);
+            export_pixels(&mut s, [16.0; 2], corners, 256, [1.0, 16.0, 0.0, 0.0], [7.5, 1e9, 1e9, 1e9]);
+            for (n, element) in exported(&mut s, 4096).chunks(16).enumerate() {
+                let got: Vec<f32> = element.chunks(4).map(|b| f32::from_be_bytes(b.try_into().unwrap()).round()).collect();
+                let want = if n % 16 < 8 { [(n % 16) as f32, (n / 16) as f32, 0.0, 1.0] } else { [0.0; 4] };
+                assert_eq!(got, want, "pixel {n}, mask {mask}, depth {depth}, samples {samples}, software {}", s.software);
+            }
+        }
+    });
+}
+
+#[test]
+fn what_pixels_write_to_memory_is_there_for_later_draws_only() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.verts = STREAM;
+        s.vertices(&quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]));
+        s.verts = VERTS;
+        let covered = |s: &mut Scene| s.resolve(32, 32).iter().filter(|&&v| v != 0).count();
+        let from_stream = |s: &mut Scene| {
+            s.regs[0x4800] = STREAM | 3;
+            s.regs[0x2208] = 4;
+            s.draw_again(6, 4);
+            s.regs[0x4800] = VERTS | 3;
+        };
+        from_stream(&mut s);
+        // The corners of the left half, each from one of four pixels.
+        s.regs[0x2104] = 0;
+        let corners = quad(2.0, 2.0).map(|[x, y, ..]| [x * 16.0 - 0.5, y * 32.0 - 0.5]);
+        export_pixels(&mut s, [2.0; 2], corners, 4, [1.0 / 16.0, 2.0 / 32.0, 0.0, 1.0 / 16.0], [1e9; 4]);
+        s.regs[0x2104] = 15;
+        assert_eq!(covered(&mut s), 32 * 32, "software {}", s.software);
+        s.store(32, 32, 1 << 20 | 1 << 8 | 6 << 4, 6);
+        assert_eq!(covered(&mut s), 0, "software {}", s.software);
+        from_stream(&mut s);
+        assert_eq!(covered(&mut s), 16 * 32, "software {}", s.software);
+    });
+}
+
 #[test]
 fn point_sprites_have_coordinates_across_the_square() {
     both(|new| {

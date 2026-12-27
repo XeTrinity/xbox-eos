@@ -35,9 +35,15 @@ copied back right after each later resolve to it, until nobody has read it for s
 
 ## Shaders that write to memory
 
-A vertex shader can write to memory (memory export). Halo 4 uses it for faces, skin and particles. The
-card runs such a shader in a compute pass, once for each vertex (`xe-gpu/src/host/stream.wgsl`), and
-then does the draw as usual. In pixel shaders this is not supported yet.
+Shaders can write to memory (memory export). Halo 4 does so for faces, skin and particles, in vertex
+shaders. The card runs such a shader in a compute pass, once for each vertex
+(`xe-gpu/src/host/stream.wgsl`), and then does the draw as usual.
+
+Halo: Reach works out in pixel shaders where raindrops hit the ground, and draws a splash there. A
+pixel shader writes while the picture is drawn, and each such draw gets a render pass of its own,
+because the next one may read what it wrote. A card that cannot write to memory there leaves these
+draws to the software renderer. Killed pixels write nothing. Pixels that fail the depth test do write,
+as on a graphics card; what the console does with them is not known, and Xenia does the same.
 
 - The game says in shader constants where it writes, so all of those ranges count as changed on the
   card. Halo 4 has a buffer that begins and ends in the middle of a page, with variables of its own

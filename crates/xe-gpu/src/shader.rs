@@ -168,12 +168,9 @@ impl Shader {
             code: Vec::new(),
             exports: 0,
             kills: false,
-            stores: kind == Kind::Vertex && stores(words),
+            stores: stores(words),
             unsupported: Vec::new(),
         };
-        if kind == Kind::Pixel && stores(words) {
-            s.unsupported.push("a pixel shader that writes to memory".into());
-        }
         s.code = vec![Instr::None; words.len() / 3];
         let mut end = words.len() / 3;
         let mut last_vfetch = None;
@@ -382,6 +379,8 @@ pub struct State {
     set: [Mask; 5],
     /// What goes to memory, if anybody wants to know.
     pub(crate) stores: Option<Vec<Store>>,
+    /// Lanes that may write to memory. Others are only there for gradients.
+    pub(crate) covered: Mask,
 }
 
 impl Default for State {
@@ -406,6 +405,7 @@ impl Default for State {
             memory: [ZERO; 6],
             set: [0; 5],
             stores: None,
+            covered: Mask::MAX,
         }
     }
 }
@@ -799,7 +799,8 @@ impl State {
     fn store(&mut self) {
         let set = std::mem::take(&mut self.set);
         let Some(stores) = &mut self.stores else { return };
-        for i in (0..LANES).filter(|i| set.iter().any(|s| s >> i & 1 != 0)) {
+        let writes = self.covered & !self.killed;
+        for i in (0..LANES).filter(|i| writes >> i & 1 != 0 && set.iter().any(|s| s >> i & 1 != 0)) {
             let at = |r: &Reg| -> [f32; 4] { std::array::from_fn(|c| r[c][i]) };
             let Some(stream) = Stream::new(at(&self.memory[0]).map(f32::to_bits)) else { continue };
             for n in (0..5).filter(|&n| set[n] >> i & 1 != 0) {

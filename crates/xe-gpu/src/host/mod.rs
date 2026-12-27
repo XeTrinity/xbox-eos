@@ -131,8 +131,9 @@ struct Earlier {
 }
 
 impl Earlier {
-    /// Start on its pipelines. None if there is no telling.
-    fn open(dir: &Path, builders: &Queue) -> Option<Earlier> {
+    /// Start on its pipelines. None if there is no telling. `stores` is
+    /// whether pixels can write to memory on this card.
+    fn open(dir: &Path, builders: &Queue, stores: bool) -> Option<Earlier> {
         let (mut history, lines) = History::open(dir).ok()??;
         let (mut programs, mut pipelines) = (Programs::default(), FxHashMap::default());
         let mut numbers = Vec::new();
@@ -153,6 +154,10 @@ impl Earlier {
                         let Some(&pixel) = numbers.get(p.id as usize) else { continue };
                         p.id = pixel as u32;
                         ps = part(pixel, key.volumes[1]);
+                        // The history may be of another card.
+                        if ps.0.stores && !stores {
+                            continue;
+                        }
                     }
                     pipelines.entry(key).or_insert_with(|| builders.start(key, vs, ps));
                     continue;
@@ -603,8 +608,9 @@ impl Host {
     pub fn prepare(&mut self) {
         let Some(dir) = self.cache.take() else { return };
         let (builders, (done, earlier)) = (self.builders.queue(), channel());
+        let stores = self.card.device.features().contains(device::STORES);
         let work = move || {
-            let _ = done.send(Earlier::open(&dir, &builders));
+            let _ = done.send(Earlier::open(&dir, &builders, stores));
         };
         if std::thread::Builder::new().name("shader history".into()).spawn(work).is_ok() {
             self.earlier = Some(earlier);
@@ -615,10 +621,14 @@ impl Host {
     /// what the draw's indices came from.
     pub fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: &Indices, ram: &mut [u8]) -> Result<(), Unable> {
         let mode = regs[reg::MODECONTROL] & 7;
-        let writes = mode == 4 && regs[reg::COLOR_MASK] & 0xFFFF != 0 || regs[reg::DEPTHCONTROL] & 3 != 0;
+        let pixels_store = mode == 4 && crate::shader::stores(&code[1]);
+        let writes = pixels_store || mode == 4 && regs[reg::COLOR_MASK] & 0xFFFF != 0 || regs[reg::DEPTHCONTROL] & 3 != 0;
         let stores = matches!(mode, 4 | 5) && crate::shader::stores(&code[0]);
         if !(4..=6).contains(&mode) || mode != 6 && !writes && !stores {
             return Ok(());
+        }
+        if pixels_store && !self.card.device.features().contains(device::STORES) {
+            return Err(Unable);
         }
         self.prepare();
         if let Some(e) = self.earlier.take().and_then(|e| e.recv().ok().flatten()) {
@@ -634,7 +644,7 @@ impl Host {
         let pixel = self.program(Kind::Pixel, &code[1]);
         let exports = [vertex, pixel].map(|n| self.programs[n].shader.exports);
         // If the software renderer has to do the draw, it writes to memory too.
-        let drawing = if writes { Drawing::new(regs, prim, exports[1])? } else { None };
+        let drawing = if writes { Drawing::new(regs, prim, exports[1], pixels_store)? } else { None };
         let auto: Vec<u32>;
         let list = match indices {
             Indices::Auto(n) => {
@@ -644,7 +654,7 @@ impl Host {
             Indices::List(l) => l,
         };
         let reset = (regs[reg::SC_MODE_CNTL] >> 21 & 1 != 0).then_some(regs[reg::RESET_INDX]);
-        if !stores {
+        if !stores && !pixels_store {
             self.copy_streamed();
         }
         // Its vertices are what they were before it writes to memory.
@@ -659,7 +669,7 @@ impl Host {
         Ok(())
     }
 
-    fn pixels(&mut self, regs: &[u32], code: &[Vec<u32>; 2], d: Drawing, [vertex, pixel]: [usize; 2], prims: &[[u32; 3]], ram: &[u8]) {
+    fn pixels(&mut self, regs: &[u32], code: &[Vec<u32>; 2], d: Drawing, [vertex, pixel]: [usize; 2], prims: &[[u32; 3]], ram: &mut [u8]) {
         let exports = [vertex, pixel].map(|n| self.programs[n].shader.exports);
         let colors = regs[reg::MODECONTROL] & 7 == 4;
         let (used, volumes) = self.programs[vertex].uses(regs);
@@ -667,7 +677,9 @@ impl Host {
         let volumes = [volumes, pixel_volumes];
         let vs = self.programs[vertex].code(volumes[0]);
         let ps = if colors { self.programs[pixel].code(volumes[1]) } else { Default::default() };
+        let written = if ps.stores { self.streams(regs, 0x2308, &ps, ram) } else { Vec::new() };
         let inputs = self.inputs(regs, [&vs, &ps], volumes, used | pixel_used, ram);
+        let streams = self.written(&written);
 
         let key = pipeline::Key {
             vertex: vertex as u32,
@@ -691,7 +703,8 @@ impl Host {
         let solid = matches!(d.shape, Shape::Polygon | Shape::Sloped) && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
         // Only its depth test and the count of samples are left.
         use crate::shader::export;
-        let any_sample = exports[1] >> export::DEPTH & 1 == 0
+        let any_sample = !ps.stores
+            && exports[1] >> export::DEPTH & 1 == 0
             && !self.programs[pixel].shader.kills
             && d.alpha.is_none()
             && regs[reg::COLORCONTROL] & 16 == 0
@@ -707,7 +720,7 @@ impl Host {
         d.uniforms(regs, [&vs, &ps], &inputs.textures, &mut b.words);
         let work = back::Draw {
             pipeline,
-            optional: self.hasty && solid,
+            optional: self.hasty && solid && !ps.stores,
             constant_result,
             shape: d.shape,
             colors: d.colors,
@@ -724,10 +737,64 @@ impl Host {
             uniforms: indices.end..b.words.len(),
             indices,
             vertices: inputs.vertices,
-            streams: 0..0,
+            streams,
+            stores: ps.stores,
             slots: inputs.slots,
         };
         self.push(Work::Draw(Box::new(work)));
+    }
+
+    /// The streams a shader writes to, whose constants start at that of
+    /// register `base`: each from its first byte to the one after its last.
+    /// The card has what is there now.
+    ///
+    /// Where it writes is up to the shader, but games keep the streams in
+    /// constants.
+    fn streams(&mut self, regs: &[u32], base: usize, code: &Code, ram: &mut [u8]) -> Vec<(usize, usize)> {
+        let mut written: Vec<(usize, usize)> = Vec::new();
+        for &n in &code.constants {
+            let at = float_constant(regs[base], n);
+            let Some(stream) = Stream::new(*regs[at..].first_chunk().unwrap()) else { continue };
+            let (start, len) = stream.range();
+            // A swap for another endianness moves bytes within 16.
+            let exact = (start & !15, (start + len).next_multiple_of(16).min(ram.len()));
+            if exact.0 < exact.1 && !written.contains(&exact) {
+                written.push(exact);
+            }
+        }
+        for &(from, to) in &written {
+            let (at, len) = pages_of(from, to);
+            self.collect(at, len, ram);
+        }
+        // The console may never get to the memory that was copied back.
+        if self.copies.len() > COPIES {
+            // Those of what was written again since are of no use.
+            self.copy_streamed();
+            let old = self.copies.drain(..COPIES / 2).collect();
+            self.take(old, ram);
+        }
+        for &(from, to) in &written {
+            let (at, len) = pages_of(from, to);
+            self.upload(at, len, ram);
+        }
+        written
+    }
+
+    /// The next draw writes there, and has all it reads. Gives the pages as
+    /// spans of the batch.
+    fn written(&mut self, written: &[(usize, usize)]) -> Range<usize> {
+        let start = self.batch.spans.len();
+        for &(from, to) in written {
+            self.pages.resolved(from, to - from);
+            let (at, len) = pages_of(from, to);
+            if !self.batch.spans[start..].contains(&(at, len)) {
+                self.batch.spans.push((at, len));
+            }
+            if !self.streamed.contains(&(at..at + len)) {
+                self.streamed.push(at..at + len);
+            }
+        }
+        start..self.batch.spans.len()
     }
 
     /// Bring over what shaders read; `used` has a bit for each texture
@@ -790,38 +857,9 @@ impl Host {
         let (used, volumes) = self.programs[vertex].uses(regs);
         let vs = self.programs[vertex].code(volumes);
 
-        // Where it writes is up to the shader, but games keep the streams in
-        // constants.
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut written: Vec<(usize, usize)> = Vec::new();
-        for &n in &vs.constants {
-            let at = float_constant(regs[0x2307], n);
-            let Some(stream) = Stream::new(*regs[at..].first_chunk().unwrap()) else { continue };
-            let (start, len) = stream.range();
-            // A swap for another endianness moves bytes within 16.
-            let exact = (start & !15, (start + len).next_multiple_of(16).min(ram.len()));
-            if exact.0 < exact.1 && !written.contains(&exact) {
-                written.push(exact);
-            }
-            let end = (start + len).next_multiple_of(pages::PAGE).min(ram.len());
-            let start = start & !(pages::PAGE - 1);
-            if start < end && !ranges.contains(&(start, end - start)) {
-                ranges.push((start, end - start));
-            }
-        }
-        for &(at, len) in &ranges {
-            self.collect(at, len, ram);
-        }
-        // The console may never get to the memory that was copied back.
-        if self.copies.len() > COPIES {
-            // Those of what was written again since are of no use.
-            self.copy_streamed();
-            let old = self.copies.drain(..COPIES / 2).collect();
-            self.take(old, ram);
-        }
-        ranges.iter().for_each(|&(at, len)| self.upload(at, len, ram));
+        let mut written = self.streams(regs, 0x2307, &vs, ram);
         let inputs = self.inputs(regs, [&vs, &Code::default()], [volumes, 0], used, ram);
-        written.iter().for_each(|&(from, to)| self.pages.resolved(from, to - from));
+        let streams = self.written(&written);
 
         let key = pipeline::Key {
             vertex: vertex as u32,
@@ -842,8 +880,6 @@ impl Host {
         head[18] = regs[reg::INDX_OFFSET];
         b.words.extend(head);
         shader_uniforms(regs, [&vs, &Code::default()], &inputs.textures, &mut b.words);
-        let streams = b.spans.len()..b.spans.len() + ranges.len();
-        b.spans.extend_from_slice(&ranges);
         let work = back::Draw {
             pipeline,
             optional: false,
@@ -859,6 +895,7 @@ impl Host {
             indices,
             vertices: inputs.vertices,
             streams,
+            stores: false,
             slots: inputs.slots,
         };
         // Many such draws in a row each write to memory and then draw or count
@@ -872,16 +909,11 @@ impl Host {
             work.push(w);
         }
         let stays = |w: &Work| match w {
-            Work::Draw(d) => d.shape == Shape::Stream || !d.constant_result && self.reads(d, &written),
+            Work::Draw(d) => d.shape == Shape::Stream || d.stores || !d.constant_result && self.reads(d, &written),
             _ => true,
         };
         let before = self.batch.work.iter().rposition(stays).map_or(0, |n| n + 1);
         self.batch.work.splice(before..before, work.into_iter().rev());
-        for r in ranges.into_iter().map(|(at, len)| at..at + len) {
-            if !self.streamed.contains(&r) {
-                self.streamed.push(r);
-            }
-        }
         self.send_full();
     }
 
@@ -1020,8 +1052,9 @@ struct Drawing {
 }
 
 impl Drawing {
-    /// None when it cannot change anything.
-    fn new(regs: &[u32], prim: u32, exports: u64) -> Result<Option<Drawing>, Unable> {
+    /// None when it cannot change anything. With `stores` its pixels write to
+    /// memory.
+    fn new(regs: &[u32], prim: u32, exports: u64, stores: bool) -> Result<Option<Drawing>, Unable> {
         let mode = regs[reg::SC_MODE_CNTL];
         let shape = match prim {
             1 => Shape::Point,
@@ -1107,6 +1140,12 @@ impl Drawing {
                 read_mask: front >> 8 & 0xFF,
                 write_mask: if stencil { front >> 16 & 0xFF } else { 0 },
             });
+        }
+        if stores && depth.is_none() && colors == [None; 4] {
+            // The host has no pixels without a target.
+            let key = target::Key::new(regs[reg::COLOR_INFO[0]] & 0xFFF, width, msaa, 0);
+            colors[0] = Some(key);
+            targets[0] = Some((key.host(), None, ColorWrites::empty()));
         }
         let Some(any) = colors.iter().flatten().next().or(depth.as_ref()) else { return Ok(None) };
         let size = any.size();
@@ -1220,6 +1259,12 @@ fn shader_uniforms(regs: &[u32], codes: [&Code; 2], textures: &[Option<Texture>;
         }
         out.resize(out.len() + blank(code.constants.len(), 4), 0);
     }
+}
+
+/// Where the pages of a stretch of memory start, and their length.
+fn pages_of(from: usize, to: usize) -> (usize, usize) {
+    let start = from & !(pages::PAGE - 1);
+    (start, to.next_multiple_of(pages::PAGE) - start)
 }
 
 /// The register of float constant `n` of a shader whose first one `base` says.
