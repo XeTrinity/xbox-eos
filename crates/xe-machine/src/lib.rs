@@ -931,6 +931,9 @@ impl Machine {
             if st == Stage::Kernel && self.soc.hdd.unit.image.is_some() {
                 hle::trust_own_disk(self);
             }
+            if st == Stage::Kernel {
+                hle::start_downloads(self);
+            }
         }
     }
 

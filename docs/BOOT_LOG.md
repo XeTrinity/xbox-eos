@@ -306,6 +306,15 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
     their security information.
   - READ DVD STRUCTURE has to return the physical format (0). Without it the
     dashboard says "This disc is unreadable".
+- **Games made only for downloads.** A program lists the media it may start from at
+  0x17C of its security information, and the kernel (0x8007_8ED0 in 17559) compares that
+  with where it is: 0x16 for a game disc, and one bit in common is enough. Programs on discs
+  have 4, those for downloads only 0x1000. If the kernel refuses one, the dashboard shows the
+  game, but says "This disc is unreadable" when it is started. **Stand-in:** `hle.rs` reports
+  it as allowed when it is on a disc. It finds the check by shape, in 17511 and 17559.
+  xeBuild's images for a glitch chip leave the check out by themselves (its
+  [published patches](https://github.com/cOzInABox/XeBuild/blob/main/patches/17559/patches_kernel_17559.S)
+  say so, and the memory of such an image shows it).
 
 ## Keys and packages (kernel 17511)
 

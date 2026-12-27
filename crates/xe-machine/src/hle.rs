@@ -1,8 +1,8 @@
 //! High-level stand-ins for guest routines the emulator cannot run as-is.
 //!
-//! All cover signature checks. The first are those made with the boot ROM's
-//! RSA public key. That key lives in the CPU's mask ROM, which this
-//! project does not ship, so the checks would fail. Since the emulator
+//! All but the last cover signature checks. The first are those made with
+//! the boot ROM's RSA public key. That key lives in the CPU's mask ROM, which
+//! this project does not ship, so the checks would fail. Since the emulator
 //! only boots the user's own NAND dump, which already passed those checks
 //! on their console, it reports them as passed instead. A user who has the
 //! key can put it in keys.toml (`rom_pubkey`), and then the real check
@@ -22,6 +22,12 @@
 //! the CPU while CB_A compares the two, so that they pass for equal. There is no
 //! chip here, so the emulator changes the result of that comparison. Only
 //! versions of CB_A that such chips work on have it.
+//!
+//! The fifth is no signature check. A program names the media it may start
+//! from, and the kernel refuses one on a disc that does not name discs, such
+//! as a game made only for downloads. A real console with its own software
+//! does that too; images made by xeBuild leave the check out. The emulator
+//! reports every program on a disc as allowed.
 
 use crate::Machine;
 use crate::{dvd_auth, game_disc};
@@ -56,6 +62,9 @@ pub enum HookKind {
     /// Where CB_A looks at the result (r3) of comparing the hash of CB_B with
     /// its own. If they differ, make it 0 (equal), as a glitch chip does.
     Glitch,
+    /// The kernel's check that a program may start from the media (r3) it is
+    /// on, given those it allows (r4). Return 1 (it may) for a disc.
+    StartDownload,
 }
 
 /// Where CB_B puts CD in DRAM (`soc::phys::CD_LOAD` without the view).
@@ -188,6 +197,36 @@ pub fn trust_own_disk(m: &mut Machine) {
     }
 }
 
+/// The kernel's `may start(media, allowed media)`.
+fn find_media_check(code: &[u8]) -> Option<usize> {
+    const START: [u32; 5] = [
+        AND_R11_R3_R4,
+        0x4182_000C, // beq +0xC
+        0x3860_0001, // li r3,1
+        0x4E80_0020, // blr
+        0x548B_0462, // rlwinm r11,r4,0,17,17
+    ];
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w)).collect();
+    words.windows(START.len()).position(|w| w == START).map(|i| 4 * i)
+}
+
+/// `and. r11,r3,r4`
+const AND_R11_R3_R4: u32 = 0x7C6B_2039;
+/// Set in the kernel's media for a game disc, which are 0x16 as a whole
+/// (observed in 17559), and the only one that programs on discs allow.
+const DISC: u64 = 4;
+
+/// Called on first arrival in the kernel.
+pub fn start_downloads(m: &mut Machine) {
+    match find_media_check(&m.soc.ram[KERNEL_PHYS..KERNEL_PHYS + KERNEL_SIZE]) {
+        Some(off) => {
+            let phys = (KERNEL_PHYS + off) as u64;
+            m.hooks.push(Hook { phys, word: AND_R11_R3_R4, kind: HookKind::StartDownload, hits: 0 });
+        }
+        None => m.hle_log.push((m.icount, "kernel: did not find the media check; games marked Download may not start".into())),
+    }
+}
+
 /// Whether a hook may sit at `pc` (cheap pre-filter on the low bits; the
 /// run loop then resolves the physical address).
 #[inline]
@@ -277,6 +316,17 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
             }
             return false; // The comparison itself runs.
         }
+        HookKind::StartDownload => {
+            let [media, allowed] = [3, 4].map(|r| m.cpus[t].gpr[r]);
+            if media & DISC == 0 || media & allowed != 0 {
+                return false;
+            }
+            skip(m, t, idx, 1);
+            if m.hooks[idx].hits <= 8 {
+                let what = format!("kernel: program on the disc is not made for discs (media {allowed:#x}); reported as allowed");
+                m.hle_log.push((m.icount, what));
+            }
+        }
         HookKind::TrustOwnDisk => {
             let c = &m.cpus[t];
             if c.gpr[3] != 2 || !has_note(m, t, c.gpr[5], crate::disk::NOTE) {
@@ -354,6 +404,45 @@ mod tests {
         assert_eq!((m.cpus[0].pc, m.hle_log.len()), (passed, 1));
         let m = at_the_check(0);
         assert_eq!((m.cpus[0].pc, m.hle_log.len()), (passed, 0), "an original one needs no help");
+    }
+
+    /// What the kernel's check answers for a program that may start from
+    /// `allowed` and was found on `media`, and how often that was a stand-in.
+    fn may_start(media: u64, allowed: u64) -> (u64, usize) {
+        use crate::soc::Soc;
+        let routine = [
+            0x7C6B_2039u32, // and. r11,r3,r4
+            0x4182_000C,    // beq +0xC
+            0x3860_0001,    // li r3,1
+            0x4E80_0020,    // blr
+            0x548B_0462,    // rlwinm r11,r4,0,17,17
+            0x3860_0000,    // li r3,0
+            0x4E80_0020,    // blr
+        ];
+        const AT: usize = KERNEL_PHYS + 0x100;
+        const BACK: u64 = 0x1000;
+        let mut m = Machine::new(Soc::new(vec![0; 0x1000], [0; 12]));
+        for (i, w) in routine.iter().enumerate() {
+            m.soc.ram[AT + 4 * i..][..4].copy_from_slice(&w.to_be_bytes());
+        }
+        start_downloads(&mut m);
+        let c = &mut m.cpus[0];
+        c.sprs[xe_cpu::spr::HRMOR as usize] = 0;
+        c.context_sync();
+        (c.pc, c.lr, c.gpr[3], c.gpr[4]) = (AT as u64, BACK, media, allowed);
+        m.run(20, &[BACK]);
+        assert_eq!(m.cpus[0].pc, BACK);
+        (m.cpus[0].gpr[3], m.hle_log.len())
+    }
+
+    #[test]
+    fn a_download_starts_from_a_disc_and_is_reported() {
+        const DOWNLOAD: u64 = 0x1000;
+        const HARD_DRIVE: u64 = 1;
+        const IN_THE_DRIVE: u64 = 0x16;
+        assert_eq!(may_start(IN_THE_DRIVE, DOWNLOAD), (1, 1));
+        assert_eq!(may_start(IN_THE_DRIVE, DISC), (1, 0), "a program for discs needs no help");
+        assert_eq!(may_start(HARD_DRIVE, DOWNLOAD), (0, 0), "only discs are let through");
     }
 
     #[test]
