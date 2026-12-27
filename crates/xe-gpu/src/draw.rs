@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
@@ -398,6 +398,9 @@ struct Job {
     moves: bool,
     /// The shader has a say in which samples are drawn or how deep they are.
     late: bool,
+    /// The shader writes to memory. It then runs for hidden pixels too, as it
+    /// does on a graphics card. What the console does with those is not known.
+    stores: bool,
     /// What is drawn depends on what was there.
     mixes: bool,
 }
@@ -569,23 +572,27 @@ impl Renderer {
         }
         let vs = self.shader(Kind::Vertex, &code[0]);
         let ps = self.shader(Kind::Pixel, &code[1]);
-        if !vs.stores || mode == 6 {
+        if mode == 6 || !vs.stores && !(mode == 4 && ps.stores) {
             return self.pixels(regs, [vs, ps], prim, indices, ram);
         }
-        let vtex = self.textures(regs, &vs, ram);
-        let env = Env { regs, ram, textures: &vtex };
-        let stores = self.pool.install(|| stores(&vs, &env, &indices.list(), reset(regs)));
+        let mut stores = Vec::new();
+        if vs.stores {
+            let vtex = self.textures(regs, &vs, ram);
+            let env = Env { regs, ram, textures: &vtex };
+            stores = self.pool.install(|| self::stores(&vs, &env, &indices.list(), reset(regs)));
+        }
         self.pixels(regs, [vs, ps], prim, indices, ram);
         // Draws that wait, this one too, read what is there now.
         self.memory_changed(ram);
-        stores.iter().for_each(|s| s.write(ram));
-        self.stored = stores;
+        self.stored.extend(stores);
+        self.stored.iter().for_each(|s| s.write(ram));
     }
 
     fn pixels(&mut self, regs: &[u32], [vs, ps]: [Arc<Shader>; 2], prim: u32, indices: Indices, ram: &mut [u8]) {
         let mode = regs[reg::MODECONTROL] & 7;
         let color_only = mode == 4;
-        let wants_pixels = mode == 6 || self.writes(regs, color_only);
+        let stores = color_only && ps.stores;
+        let wants_pixels = mode == 6 || stores || self.writes(regs, color_only);
         if !wants_pixels {
             return;
         }
@@ -613,7 +620,7 @@ impl Renderer {
             let cc = regs[reg::COLORCONTROL];
             alpha_test = (cc & 8 != 0 && cc & 7 != 7).then_some((cc & 7, f32::from_bits(regs[reg::ALPHA_REF])));
             alpha_to_mask = cc & 16 != 0;
-            late |= ps.kills || alpha_test.is_some() || alpha_to_mask;
+            late |= stores || ps.kills || alpha_test.is_some() || alpha_to_mask;
         }
         let ps = (late || colors.iter().any(Option::is_some)).then_some(ps);
         let ptex = ps.as_ref().map_or(Vec::new(), |ps| self.textures(regs, ps, ram));
@@ -640,6 +647,7 @@ impl Renderer {
             alpha_to_mask,
             moves,
             late,
+            stores,
             mixes: colors.iter().flatten().any(|c| !c.plain() || c.keep != 0),
         };
         let surfaces = [reg::SURFACE_INFO, reg::DEPTH_INFO, reg::COLOR_INFO[0], reg::COLOR_INFO[1], reg::COLOR_INFO[2], reg::COLOR_INFO[3]];
@@ -682,6 +690,7 @@ impl Renderer {
         surfaces.sort_unstable_by_key(|s| (s.base, s.words));
         surfaces.dedup_by_key(|s| (s.base, s.words));
         let shared = jobs.first().is_some_and(|s| s.overlaps(surfaces.into_iter(), area));
+        let stored = Mutex::new(Vec::new());
         // Draw one cell, or everything.
         let draw = |cell: Option<[i32; 2]>| {
             let [x, y] = cell.map_or([0..i32::MAX, 0..i32::MAX], |c| [0, 1].map(|n| c[n] * CELL[n]..(c[n] + 1) * CELL[n]));
@@ -697,6 +706,9 @@ impl Renderer {
                             // same there in every run.
                             w.state.r = [Default::default(); 64];
                             w.state.out = Default::default();
+                            if s.stores {
+                                w.state.stores.get_or_insert_default();
+                            }
                             w.state.prepare(ps, &env);
                         }
                         ready = true;
@@ -709,6 +721,9 @@ impl Renderer {
                 self.shade(s, &env, &mut w, s.late);
             }
             self.passed.fetch_add(w.passed, Relaxed);
+            if let Some(stores) = w.state.stores {
+                stored.lock().unwrap().push((cell, stores));
+            }
         };
         let pixels = |t: &Triangle| (t.bounds[2] - t.bounds[0]) as i64 * (t.bounds[3] - t.bounds[1]) as i64;
         let [columns, rows] = cells(area);
@@ -720,6 +735,10 @@ impl Renderer {
         } else {
             self.pool.install(|| all.into_par_iter().with_max_len(1).for_each(|c| draw(Some(c))));
         }
+        // In an order that is the same in every run.
+        let mut stored = stored.into_inner().unwrap();
+        stored.sort_unstable_by_key(|s| s.0);
+        self.stored.extend(stored.into_iter().flat_map(|s| s.1));
         self.spare.extend(jobs.drain(..).map(|s| s.regs));
         self.queue = jobs;
     }
@@ -777,7 +796,7 @@ impl Renderer {
                 if cover == [0; 4] {
                     continue;
                 }
-                if let Some(d) = s.depth.as_ref().filter(|d| !late || !g.overlap && !s.moves && d.settles()) {
+                if let Some(d) = s.depth.as_ref().filter(|d| !late || !g.overlap && !s.moves && !s.stores && d.settles()) {
                     let place = d.surface.quad(x as u32, y as u32, s.msaa);
                     for n in 0..samples {
                         if cover[n] != 0 {
@@ -843,6 +862,10 @@ impl Renderer {
                     let v = [sign(q.x as usize + (i & 1), q.t.back), sign(q.y as usize + (i >> 1 & 1), q.t.sprite != 0), st[0], st[1]];
                     state.r[n].iter_mut().zip(v).for_each(|(r, v)| r[i] = v);
                 }
+            }
+            if s.stores {
+                state.covered =
+                    quads.iter().enumerate().fold(0, |m, (k, q)| m | (q.cover.iter().fold(0, |m, c| m | c) as Mask) << (QUAD * k));
             }
             state.run(ps, env, live);
             keep &= !state.killed;

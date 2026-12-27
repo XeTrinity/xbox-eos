@@ -51,6 +51,10 @@ const NEEDED: Features = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
     .union(Features::CLIP_DISTANCES)
     .union(Features::ADDRESS_MODE_CLAMP_TO_BORDER);
 
+/// Pixel shaders write to memory with it. The vertices of the same draw read
+/// from that buffer, and it has to be bound to both in the same way.
+pub const STORES: Features = Features::VERTEX_WRITABLE_STORAGE;
+
 /// OpenGL cannot do it, and NVIDIA's driver may hang when it is started while
 /// a thread ends.
 pub const BACKENDS: Backends = Backends::VULKAN.union(Backends::DX12).union(Backends::METAL);
@@ -83,7 +87,7 @@ pub fn descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     let has = adapter.limits();
     wgpu::DeviceDescriptor {
         label: Some("xbox-eos"),
-        required_features: NEEDED | adapter.features() & Clock::NEEDED,
+        required_features: NEEDED | adapter.features() & (Clock::NEEDED | STORES),
         required_limits: Limits {
             max_storage_buffer_binding_size: super::MEMORY,
             max_buffer_size: super::MEMORY,

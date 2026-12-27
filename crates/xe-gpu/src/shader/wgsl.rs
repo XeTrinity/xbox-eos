@@ -29,6 +29,8 @@ pub struct Code {
     pub textures: Vec<u8>,
     pub samplers: Vec<Sampler>,
     pub kills: bool,
+    /// It writes to memory.
+    pub stores: bool,
 }
 
 const COMPS: [char; 4] = ['x', 'y', 'z', 'w'];
@@ -73,8 +75,8 @@ impl Shader {
             }
         }
         let k = if self.kind == Kind::Vertex { 'v' } else { 'p' };
-        let mut w =
-            Writer { sh: self, k, out: Code::default(), indexed_temps: temps, indexed_consts: consts, used: 0, al: "0".into(), volumes };
+        let out = Code { stores: self.stores, ..Default::default() };
+        let mut w = Writer { sh: self, k, out, indexed_temps: temps, indexed_consts: consts, used: 0, al: "0".into(), volumes };
         if consts {
             w.out.constants = (0..512).collect();
         }
@@ -338,7 +340,7 @@ impl Writer<'_> {
         if a.export {
             let Some(dst) = self.export(a.vdst) else { return s };
             if self.sh.stores && a.vdst as usize == export::MEM_ADDR {
-                s += "send(); ";
+                let _ = write!(s, "send_{}(); ", self.k);
             } else if self.sh.stores && export::MEMORY.contains(&(a.vdst as usize)) && a.vmask | a.smask | a.ones | a.zeros != 0 {
                 let _ = write!(s, "m_has |= {}u; ", 1 << (a.vdst as usize - export::MEM_ADDR - 1));
             }
@@ -383,8 +385,8 @@ impl Writer<'_> {
             ('v', n @ 0..16) => format!("vo{n}"),
             ('v', export::POSITION) => "v_position".into(),
             ('v', export::POINT_SIZE) => "v_misc".into(),
-            ('v', export::MEM_ADDR) if self.sh.stores => "m_at".into(),
-            ('v', n) if self.sh.stores && export::MEMORY.contains(&n) => format!("m_data[{}]", n - export::MEM_ADDR - 1),
+            (_, export::MEM_ADDR) if self.sh.stores => "m_at".into(),
+            (_, n) if self.sh.stores && export::MEMORY.contains(&n) => format!("m_data[{}]", n - export::MEM_ADDR - 1),
             ('p', n @ 0..4) => format!("po{n}"),
             ('p', export::DEPTH) => "p_depth".into(),
             _ => return None,

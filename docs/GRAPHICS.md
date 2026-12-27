@@ -35,9 +35,15 @@ copied back right after each later resolve to it, until nobody has read it for s
 
 ## Shaders that write to memory
 
-A vertex shader can write to memory (memory export). Halo 4 uses it for faces, skin and particles. The
-card runs such a shader in a compute pass, once for each vertex (`xe-gpu/src/host/stream.wgsl`), and
-then does the draw as usual. In pixel shaders this is not supported yet.
+Shaders can write to memory (memory export). Halo 4 does so for faces, skin and particles, in vertex
+shaders. The card runs such a shader in a compute pass, once for each vertex
+(`xe-gpu/src/host/stream.wgsl`), and then does the draw as usual.
+
+Halo: Reach works out in pixel shaders where raindrops hit the ground, and draws a splash there. A
+pixel shader writes while the picture is drawn, and each such draw gets a render pass of its own,
+because the next one may read what it wrote. A card that cannot write to memory there leaves these
+draws to the software renderer. Killed pixels write nothing. Pixels that fail the depth test do write,
+as on a graphics card; what the console does with them is not known, and Xenia does the same.
 
 - The game says in shader constants where it writes, so all of those ranges count as changed on the
   card. Halo 4 has a buffer that begins and ends in the middle of a page, with variables of its own
@@ -46,11 +52,12 @@ then does the draw as usual. In pixel shaders this is not supported yet.
 - Halo 4 updates particles with more than 100 draws in a row that write to memory and otherwise only
   count samples of a point that never moves. Changing between compute and render passes each time
   took the card longer than the rest of the picture. So the writes of such draws go first.
-- Modern Warfare 3 does so for each of its many small groups of particles, and draws them with the
-  same draw. Such writes go before earlier draws that do not read what they change.
-- It also reuses the memory of old particles for something else some frames later. The console then had
-  to wait for the card each time. Once that has happened, everything such draws write is copied back
-  ahead of time.
+- Modern Warfare 3 moves its textures around in memory while it plays, with many small draws of points
+  that each copy 64 bytes. Without them the textures stay mixed up for good: characters turn green,
+  smoke has stripes and walls are full of blocks. A saved state keeps that damage, whatever version
+  plays it on. Such writes go before earlier draws that do not read what they change.
+- It also uses that memory for something else some frames later. The console then had to wait for the
+  card each time. Once that has happened, everything such draws write is copied back ahead of time.
 - Branches in shaders become a list of blocks that is gone through in order, and those that jump ahead
   wait. As a `switch` in a loop, a card goes through the same instructions once for each vertex.
 

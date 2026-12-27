@@ -147,7 +147,10 @@ pub struct Draw {
     pub uniforms: Range<usize>,
     /// The memory its vertices are in.
     pub vertices: Range<usize>,
+    /// Memory it may write to.
     pub streams: Range<usize>,
+    /// Its pixels write to memory.
+    pub stores: bool,
     /// What to bind for its textures and samplers.
     pub slots: Range<usize>,
 }
@@ -498,7 +501,8 @@ pub(crate) struct Back {
     targets: Targets,
     textures: Textures,
     pipelines: Vec<Result<Pipeline, Receiver<Pipeline>>>,
-    binds: [BindGroup; 2],
+    /// One for each of [`pipeline::common_layouts`].
+    binds: Vec<BindGroup>,
     /// Textures and samplers, by pipeline and their numbers.
     groups: FxHashMap<Vec<u64>, BindGroup>,
     /// The key of the group being looked for.
@@ -515,7 +519,9 @@ impl Back {
         let core = Core::new(card);
         let d = &core.card.device;
         let binds = pipeline::common_layouts(d)
-            .map(|common| group(d, &common, &[core.mem.as_entire_binding(), core.window(), core.indices.as_entire_binding()]));
+            .iter()
+            .map(|common| group(d, common, &[core.mem.as_entire_binding(), core.window(), core.indices.as_entire_binding()]))
+            .collect();
         let blank = [TextureDimension::D2, TextureDimension::D3].map(|dimension| {
             let t = d.create_texture(&TextureDescriptor {
                 label: Some("blank"),
@@ -752,7 +758,8 @@ impl Back {
                 return;
             }
         };
-        if open != Some(attachments) || f.pass.is_none() {
+        // Within a pass nothing makes a draw wait for the memory another writes.
+        if d.stores || open != Some(attachments) || f.pass.is_none() {
             let colors = attachments.0.map(|t| t.map(|t| self.targets.view(t)));
             let count = colors.iter().rposition(|t| t.is_some()).map_or(0, |n| n + 1);
             let depth = attachments.1.map(|t| self.targets.view(t));
@@ -769,7 +776,7 @@ impl Back {
         f.drawn[0] += 1;
         let pass = &mut f.pass.as_mut().unwrap().1;
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.binds[0], &[at]);
+        pass.set_bind_group(0, &self.binds[if d.stores { 2 } else { 0 }], &[at]);
         pass.set_bind_group(1, binds, &[]);
         let c = d.clip;
         pass.set_scissor_rect(c[0], c[1], c[2] - c[0], c[3] - c[1]);
@@ -781,6 +788,10 @@ impl Back {
             pass.draw_indexed(first..first + n, 0, 0..1);
         } else {
             pass.draw(0..if d.shape == Shape::Sloped { n } else { 2 * n }, 0..1);
+        }
+        if d.stores {
+            f.end_pass();
+            b.spans[d.streams.clone()].iter().for_each(|&(at, len)| f.writing(at..at + len));
         }
     }
 

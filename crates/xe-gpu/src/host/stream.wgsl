@@ -1,4 +1,4 @@
-// Writes of vertex shaders to memory, as in stream.rs. The shader leaves the
+// Writes of shaders to memory, as in stream.rs. The shader leaves the
 // address in `m_at`, elements in `m_data`, and a bit in `m_has` for each.
 
 fn storable(format: u32) -> bool {
@@ -51,7 +51,7 @@ fn encode_as(v: vec4f, format: u32, number: u32) -> vec4u {
 fn send() {
     let has = m_has;
     m_has = 0u;
-    if has == 0u { return; }
+    if has == 0u || killed { return; }
     let w = bitcast<vec4u>(m_at);
     let format = w.z >> 8u & 63u;
     if w.x >> 30u != 1u || w.y >> 23u != 0x96u || w.w >> 23u != 0x96u || !storable(format) { return; }
@@ -66,6 +66,7 @@ fn send() {
     }
 }
 
+//#
 @compute @workgroup_size(64)
 fn stream(@builtin(global_invocation_id) id: vec3u) {
     // How many there are is in `mode`, which only a picture has.

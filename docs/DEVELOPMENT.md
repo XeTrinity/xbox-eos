@@ -98,13 +98,15 @@ was. The start of the file has all options and tells how to describe a scene.
 - Worktrees share the scenes and the drive in `user/test`. Only one run at a time has the graphics card.
 - Three games at a time fill 8 GB of graphics memory. With less, use `--jobs`.
 - Installing something on the test drive makes its scenes useless. Make them again with `--make`.
+- A scene also keeps what the version that saved it got wrong in memory. If a fix does not show, make
+  the scene again before you look for another cause.
 
 ## Known gaps
 
 - **CPU:** exact inexact flags (XX, FR, FI) and floating-point traps.
 - **Kernel and devices:** digital audio, network, Kinect, and page protection (a store to a
   read-only page succeeds).
-- **Graphics:** anisotropic filtering, memory export from pixel shaders, and the gamma ramp on scan-out.
+- **Graphics:** anisotropic filtering, and the gamma ramp on scan-out.
 - **`xeos nand`:** does not decrypt CG.
 
 ## Releases

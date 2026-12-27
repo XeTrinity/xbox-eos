@@ -11,6 +11,7 @@ use wgpu::*;
 use xe_probe::Track;
 
 use super::back::{module, storage_entry};
+use super::device::STORES;
 use super::target::uniform_entry;
 use crate::shader::export;
 use crate::shader::wgsl::Code;
@@ -161,15 +162,21 @@ impl Drop for Builders {
 }
 
 /// What guest shaders reach through group 0: memory, the uniforms and the
-/// index list. First for draws, then for [`Shape::Stream`].
-pub fn common_layouts(d: &Device) -> [BindGroupLayout; 2] {
-    let (v, c) = (ShaderStages::VERTEX, ShaderStages::COMPUTE);
-    [(v, ShaderStages::VERTEX_FRAGMENT, true), (c, c, false)].map(|(first, all, read_only)| {
+/// index list. First for draws, then for [`Shape::Stream`], and last, on
+/// cards that have [`STORES`], for draws whose pixels write to memory.
+pub fn common_layouts(d: &Device) -> Vec<BindGroupLayout> {
+    let (v, c, all) = (ShaderStages::VERTEX, ShaderStages::COMPUTE, ShaderStages::VERTEX_FRAGMENT);
+    let mut kinds = vec![(v, v, all, true), (c, c, c, false)];
+    if d.features().contains(STORES) {
+        kinds.push((v, all, all, false));
+    }
+    let layout = |(first, memory, uniforms, read_only)| {
         d.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("guest"),
-            entries: &[storage_entry(0, first, read_only), uniform_entry(1, all), storage_entry(2, first, true)],
+            entries: &[storage_entry(0, memory, read_only), uniform_entry(1, uniforms), storage_entry(2, first, true)],
         })
-    })
+    };
+    kinds.into_iter().map(layout).collect()
 }
 
 fn section(name: &str) -> &'static str {
@@ -188,11 +195,17 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
         let _ = writeln!(s, "{name}: array<{kind}, {}>,", n.max(1));
     }
     s += "}\n@group(0) @binding(1) var<uniform> u: Uniforms;\n@group(0) @binding(2) var<storage, read> list: array<u32>;\n";
-    s += if streams {
-        "@group(0) @binding(0) var<storage, read_write> mem: array<atomic<u32>>;\nfn word(n: u32) -> u32 { return atomicLoad(&mem[n]); }\n"
+    let (stream, stream_entry) = include_str!("stream.wgsl").split_once("//#").unwrap();
+    if streams || ps.stores {
+        s += "@group(0) @binding(0) var<storage, read_write> mem: array<atomic<u32>>;\nfn word(n: u32) -> u32 { return atomicLoad(&mem[n]); }\n";
+        s += include_str!("encode.wgsl");
+        s += stream;
     } else {
-        "@group(0) @binding(0) var<storage, read> mem: array<u32>;\nfn word(n: u32) -> u32 { return mem[n]; }\nfn send() {}\n"
-    };
+        s += "@group(0) @binding(0) var<storage, read> mem: array<u32>;\nfn word(n: u32) -> u32 { return mem[n]; }\n";
+    }
+    // What the vertices write is a draw of its own.
+    s += if streams { "fn send_v() { send(); }\n" } else { "fn send_v() {}\n" };
+    s += if ps.stores { "fn send_p() { send(); }\n" } else { "" };
     s += "var<private> m_at: vec4f; var<private> m_data: array<vec4f, 5>; var<private> m_has: u32;\n";
     let mut binding = 0;
     for (k, code, volumes) in [('v', vs, key.volumes[0]), ('p', ps, key.volumes[1])] {
@@ -219,7 +232,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     }
     s += "\nv_index = f32((n + u.index_offset) & 0xFFFFFFu);\nguest_v();\n}\n";
     if streams {
-        return s + include_str!("encode.wgsl") + include_str!("stream.wgsl");
+        return s + stream_entry;
     }
 
     let interps = key.pixels.map_or(0, |p| p.interps);
@@ -283,6 +296,9 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
         );
     }
     s += "\nguest_p();\n";
+    if ps.stores {
+        s += "send_p();\n";
+    }
     if ps.kills {
         s += "if killed { discard; }\n";
     }
@@ -309,7 +325,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     s + if some { "return o;\n}\n" } else { "}\n" }
 }
 
-fn build(d: &Device, common: &[BindGroupLayout; 2], key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
+fn build(d: &Device, common: &[BindGroupLayout], key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
     let module = module(d, &text(key, &vs.0, &ps.0, vs.1, ps.1));
     let streams = key.shape == Shape::Stream;
     let first = if streams { ShaderStages::COMPUTE } else { ShaderStages::VERTEX };
@@ -332,7 +348,7 @@ fn build(d: &Device, common: &[BindGroupLayout; 2], key: &Key, vs: (Arc<Code>, u
     let textures = d.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &entries });
     let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[Some(&common[streams as usize]), Some(&textures)],
+        bind_group_layouts: &[Some(&common[if ps.0.stores { 2 } else { streams as usize }]), Some(&textures)],
         immediate_size: 0,
     });
     if streams {
