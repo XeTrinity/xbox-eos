@@ -68,6 +68,25 @@ What is easy to get wrong:
   graphics card worked for a frame: they work side by side, so the longest is the limit. Games that
   wait for the display show 60, 30 or 20 pictures a second, so compare these times, not only the rate.
 
+## Checking games
+
+`bun scripts/games.ts` plays saved scenes of your games without a window. Each leaves one picture to
+look at, with eight moments of the scene and its sound drawn below them, and is compared with how it
+was. The start of the file has all options and tells how to describe a scene.
+
+- **"As it was" does not mean right.** What was kept can have faults: look at the picture. Known ones
+  are listed with the scene.
+- **Wrong picture:** `--renderers` tells which draws differ between the two renderers. If both draw the
+  fault, it is not the graphics card's part. [GRAPHICS.md](GRAPHICS.md) has harmless differences.
+- **Slow, or sound that stutters:** `--speed` measures it in a window, and names what takes the time.
+  `--against DIR` measures another checkout in turn. The other runs say nothing about speed.
+- A change to timing moves what is in the pictures and the sound without being wrong. Look at both,
+  then approve the new ones with `--keep`.
+- It runs `target/release/xeos`, and `xe-view` for `--speed`: build them first.
+- Worktrees share the scenes and the drive in `user/test`. Only one run at a time has the graphics card.
+- Three games at a time fill 8 GB of graphics memory. With less, use `--jobs`.
+- Installing something on the test drive makes its scenes useless. Make them again with `--make`.
+
 ## Known gaps
 
 - **CPU:** exact inexact flags (XX, FR, FI) and floating-point traps.
