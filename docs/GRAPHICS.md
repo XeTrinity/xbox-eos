@@ -52,11 +52,12 @@ as on a graphics card; what the console does with them is not known, and Xenia d
 - Halo 4 updates particles with more than 100 draws in a row that write to memory and otherwise only
   count samples of a point that never moves. Changing between compute and render passes each time
   took the card longer than the rest of the picture. So the writes of such draws go first.
-- Modern Warfare 3 does so for each of its many small groups of particles, and draws them with the
-  same draw. Such writes go before earlier draws that do not read what they change.
-- It also reuses the memory of old particles for something else some frames later. The console then had
-  to wait for the card each time. Once that has happened, everything such draws write is copied back
-  ahead of time.
+- Modern Warfare 3 moves its textures around in memory while it plays, with many small draws of points
+  that each copy 64 bytes. Without them the textures stay mixed up for good: characters turn green,
+  smoke has stripes and walls are full of blocks. A saved state keeps that damage, whatever version
+  plays it on. Such writes go before earlier draws that do not read what they change.
+- It also uses that memory for something else some frames later. The console then had to wait for the
+  card each time. Once that has happened, everything such draws write is copied back ahead of time.
 - Branches in shaders become a list of blocks that is gone through in order, and those that jump ahead
   wait. As a `switch` in a loop, a card goes through the same instructions once for each vertex.
 

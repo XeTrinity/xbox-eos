@@ -98,6 +98,8 @@ was. The start of the file has all options and tells how to describe a scene.
 - Worktrees share the scenes and the drive in `user/test`. Only one run at a time has the graphics card.
 - Three games at a time fill 8 GB of graphics memory. With less, use `--jobs`.
 - Installing something on the test drive makes its scenes useless. Make them again with `--make`.
+- A scene also keeps what the version that saved it got wrong in memory. If a fix does not show, make
+  the scene again before you look for another cause.
 
 ## Known gaps
 

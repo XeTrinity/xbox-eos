@@ -16,6 +16,7 @@ code and no games**, and does not say where to download any.
 | Game | How far | Pictures per second | Known problems |
 |---|---|---|---|
 | Call of Duty 4 | First mission | 60 | Multiplayer matches were too slow when last tried |
+| Call of Duty: Modern Warfare 3 | First mission, on foot | 57 | Short stutters |
 | Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 26 to 40 | Dips to about 20 |
 | Halo: Reach | First mission, on foot | 30, its limit | Green bands in dark areas for a moment after some cuts |
 | Halo 4 | First mission, on foot | About 16 | Too slow, and a few patches of floor stay dark |
