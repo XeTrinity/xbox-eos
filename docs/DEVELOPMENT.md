@@ -40,6 +40,7 @@ but Ubuntu's packages have no Vulkan driver for the graphics card there, and the
 | `crates/xe-machine` | Devices, boot ROM stand-in, `hle.rs` |
 | `crates/xe-boot` | What all programs share: the user's files, library, drives, settings |
 | `crates/xe-view`, `xeos` | The console's window, and the command line |
+| `crates/xe-probe` | Records what each thread did in the last seconds |
 | `launcher` | Tauri and React, a workspace of its own. It has `xe-view` built in and runs itself again with `--console` to start it |
 
 ## Command line
@@ -70,6 +71,12 @@ What is easy to get wrong:
   limit. Reading the drives' files is part of the console's time, and holds it up. Games that wait for
   the display show 60, 30 or 20 pictures a second, so compare these times, not only the rate. F3 shows
   the same while you play.
+- Shift+F3 writes the last 10 seconds to `recordings` in the `user/` folder, and `--record SECONDS` does
+  so after that time. The Timeline page of the developer view (F12) shows what each thread did around a
+  hitch, and [ui.perfetto.dev](https://ui.perfetto.dev) opens the file too. Start with the `.txt` beside it:
+  it tells what each thread did, and what was unusual about the longest pictures. The graphics card is
+  in it with `--record`, and otherwise only if F3 was on. Both files have only names and times, nothing
+  out of the console. To see something new there, call `xe_probe::record` or `xe_probe::span`.
 
 ## Checking games
 

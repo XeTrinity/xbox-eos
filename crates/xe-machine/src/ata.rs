@@ -13,6 +13,7 @@
 use std::time::Instant;
 
 use crate::dma::Dma;
+use xe_probe::Track;
 use xe_state::State;
 
 pub const SIZE: u64 = 0x100;
@@ -180,7 +181,9 @@ impl<U: Unit> Port<U> {
     fn timed<T>(&mut self, work: impl FnOnce(&mut U, &mut Task) -> T) -> T {
         let began = Instant::now();
         let done = work(&mut self.unit, &mut self.task);
-        let took = began.elapsed().as_nanos() as u64;
+        let ended = Instant::now();
+        xe_probe::record(Track::Drives, "Reads or writes", began, ended);
+        let took = (ended - began).as_nanos() as u64;
         self.host_nanos += took;
         self.host_longest = self.host_longest.max(took);
         done

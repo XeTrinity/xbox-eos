@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use xe_cpu::{Bus, BusFault, Event, Halt, Thread, TlbIndex, irq};
 use xe_gpu::host::{Pages, Slots};
 use xe_jit::{Found, Jit, Key, Mode};
+use xe_probe::Track;
 
 use crate::hle::Hook;
 use crate::pool::Pool;
@@ -86,6 +87,22 @@ pub struct Load {
 
 fn nanos(d: Duration) -> u64 {
     d.as_nanos() as u64
+}
+
+fn note(track: Track, what: &'static str, began: Instant) -> Duration {
+    let now = Instant::now();
+    xe_probe::record(track, what, began, now);
+    now - began
+}
+
+/// The same for what needed all threads to stop. That is worth a note only
+/// where it takes much longer than usual.
+fn stopped(began: Instant) -> u64 {
+    let now = Instant::now();
+    if now - began > Duration::from_micros(50) {
+        xe_probe::record(Track::Console, "Stops all threads", began, now);
+    }
+    nanos(now - began)
 }
 
 /// What only running in parallel needs.
@@ -301,7 +318,7 @@ impl<'a> Round<'a> {
     fn graphics(&self) {
         let began = Instant::now();
         self.graphics_beside();
-        self.commands.fetch_add(nanos(began.elapsed()), Relaxed);
+        self.commands.fetch_add(nanos(note(Track::Commands, "Runs commands", began)), Relaxed);
         if let Some(f) = &self.free {
             f.drawing.store(false, Relaxed);
             f.stop();
@@ -559,11 +576,13 @@ impl Slice<'_> {
             self.idle = None;
         }
         self.stop_idling();
-        self.took += began.elapsed();
+        self.took += note(Track::Cpu(self.id), "Runs", began);
     }
 
     fn stop_idling(&mut self) {
-        self.idled += self.idle.take().map_or(Duration::ZERO, |t| t.elapsed());
+        if let Some(since) = self.idle.take() {
+            self.idled += note(Track::Cpu(self.id), "Waits in a loop", since);
+        }
     }
 
     fn go_on(&mut self, round: &Round, limit: u64, alone: bool) {
@@ -922,7 +941,7 @@ impl Machine {
             f.drawing.store(beside, Relaxed);
         }
         let drew = beside;
-        let started = Instant::now();
+        self.load.stopped += stopped(began);
         for part in work.chunks(state.pool.hosts()) {
             round.busy.store(part.len(), Relaxed);
             round.left.store(part.len(), Relaxed);
@@ -935,7 +954,7 @@ impl Machine {
             });
         }
         drop(work);
-        let together = started.elapsed();
+        let ended = Instant::now();
         self.load.devices += *round.waited.get_mut();
         self.load.commands += *round.commands.get_mut();
         let free = round.free.take();
@@ -978,7 +997,7 @@ impl Machine {
         let beside = room && !idle && self.soc.gpu.can_go_beside();
         let commands = Instant::now();
         self.soc.gpu_catch_up(beside);
-        self.load.commands += nanos(commands.elapsed());
+        self.load.commands += nanos(note(Track::Commands, "Runs commands", commands));
         let mut stop = None;
         for o in outcomes {
             self.cur = o.id;
@@ -1011,7 +1030,7 @@ impl Machine {
         if idle && !news && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
             self.skip_ahead();
         }
-        self.load.stopped += nanos(began.elapsed().saturating_sub(together));
+        self.load.stopped += stopped(ended);
         stop
     }
 

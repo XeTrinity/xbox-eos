@@ -14,17 +14,19 @@ use xe_boot::shelf::{self, Shelf};
 use xe_gpu::host::Card;
 use xe_machine::Stage;
 use xe_machine::disc::Disc;
+use xe_probe::Recording;
 
 use crate::bar;
 use crate::console::{Console, Launch};
 use crate::input::{Controls, Input};
-use crate::job::{self, Picked};
+use crate::job::{self, Job, Picked};
 use crate::memory::Memory;
 use crate::overlay::Overlay;
 use crate::remote::{Order, Remote};
 use crate::sound::Sound;
 use crate::step::Step;
 use crate::theme::{self, BAD, GROUND, INK, LINE, MUTED, muted, small};
+use crate::timeline::{self, Timeline};
 use crate::worker::{Cmd, RunState};
 use crate::{Options, machine};
 
@@ -46,9 +48,17 @@ pub enum Act {
     Fullscreen,
     /// Show more or less about the frames.
     Stats,
+    Record,
     Developer,
     /// The volume changed; keep it.
     Keep,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Picture,
+    Processor,
+    Timeline,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,8 +96,10 @@ pub struct App {
     told: Arc<str>,
     overlay: Overlay,
     measured: Instant,
+    recording: Option<Job<(Timeline, Result<PathBuf, String>)>>,
+    timeline: Option<Timeline>,
     developer: bool,
-    machine_inside: bool,
+    page: Page,
     /// Whether the bar stays over the picture.
     menu: bool,
     fullscreen: bool,
@@ -134,8 +146,10 @@ impl App {
             told: Arc::default(),
             overlay: Overlay::default(),
             measured: Instant::now(),
+            recording: None,
+            timeline: None,
             developer: options.developer,
-            machine_inside: false,
+            page: Page::Picture,
             menu: false,
             fullscreen: false,
             moved: Instant::now(),
@@ -318,8 +332,32 @@ impl App {
             Act::Cover => self.take_cover(ctx),
             Act::Fullscreen => self.set_fullscreen(ctx, !self.fullscreen),
             Act::Stats => self.options.stats = self.options.stats.next(),
+            Act::Record => self.record(ctx),
             Act::Developer => self.developer ^= true,
             Act::Keep => self.keep_settings(),
+        }
+    }
+
+    fn record(&mut self, ctx: &egui::Context) {
+        if self.recording.is_some() {
+            return;
+        }
+        let taken = Recording::take();
+        let (folder, name) = (self.home.join("recordings"), file_name(self.disc_name().as_deref()));
+        self.recording = Some(Job::new(ctx, move || {
+            let timeline = Timeline::new(taken);
+            let saved = timeline::save(&timeline, &folder, &name);
+            (timeline, saved)
+        }));
+    }
+
+    fn recorded(&mut self) {
+        let Some((timeline, saved)) = job::take(&mut self.recording) else { return };
+        self.timeline = Some(timeline);
+        self.page = Page::Timeline;
+        match saved {
+            Ok(p) => self.say(format!("Recorded the last 10 seconds. F12 shows them. They are also in {}", p.display()), false),
+            Err(e) => self.say(format!("The recording could not be kept, but F12 shows it. {e}"), true),
         }
     }
 
@@ -384,6 +422,9 @@ impl App {
         if pressed(Key::Escape) {
             self.menu ^= true;
             self.moved = Instant::now() - Duration::from_secs(60);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F3)) {
+            self.act(ctx, frame, Act::Record);
         }
         // `xe_boot::controls` leaves these to the window.
         for (key, act) in [
@@ -655,10 +696,14 @@ fn save_part(img: &egui::ColorImage, r: Rect, scale: f32, to: &Path) -> Result<(
     picture.save(to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+fn file_name(game: Option<&str>) -> String {
+    game.unwrap_or("console").chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect()
+}
+
 /// What the quick save of a game is called. `disc` is which of its discs it is
 /// made with, and how many there are.
 fn state_name(game: Option<&str>, disc: Option<[u8; 2]>) -> String {
-    let name: String = game.unwrap_or("console").chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let name = file_name(game);
     let disc = disc.map_or(String::new(), |[n, _]| format!("-disc-{n}"));
     format!("{name}{disc}.state")
 }
@@ -716,7 +761,8 @@ impl eframe::App for App {
         self.console.update(ctx, frame, &self.sound.queue);
         self.obey(ctx);
         self.sound.update();
-        let watched = self.options.bench.is_some() || self.options.stats != crate::perf::Panel::Off;
+        let asked = self.options.bench.is_some() || self.options.record.is_some();
+        let watched = asked || self.options.stats != crate::perf::Panel::Off;
         if let Some(c) = &self.card {
             c.timings.measure.store(watched, std::sync::atomic::Ordering::Relaxed);
         }
@@ -726,6 +772,10 @@ impl eframe::App for App {
             if let Some(mut m) = self.console.meter() {
                 m.memory = memory;
             }
+        }
+        if self.options.record.is_some_and(|after| self.t0.elapsed().as_secs_f32() >= after) {
+            self.options.record = None;
+            self.record(ctx);
         }
         if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
             b.update(ctx, self.t0, &mut m);
@@ -740,6 +790,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.learn_name();
+        self.recorded();
         self.dropped(&ctx, frame);
         self.hotkeys(&ctx, frame);
         self.drive_controller(&ctx);
@@ -785,6 +836,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.console.stop();
         self.console.wait();
+        if let Some(job) = self.recording.take() {
+            job.wait();
+        }
     }
 }
 
@@ -835,15 +889,30 @@ impl App {
         let time = self.t0.elapsed().as_secs_f32();
         egui::Panel::top("machine").frame(egui::Frame::new().fill(GROUND).inner_margin(12)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.machine_inside, false, "Picture");
-                ui.selectable_value(&mut self.machine_inside, true, "Processor");
+                for (page, name) in [(Page::Picture, "Picture"), (Page::Processor, "Processor"), (Page::Timeline, "Timeline")] {
+                    ui.selectable_value(&mut self.page, page, name);
+                }
             });
-            machine::top(ui, &self.console.snap, time, |c| self.console.send(c));
+            if self.page != Page::Timeline {
+                machine::top(ui, &self.console.snap, time, |c| self.console.send(c));
+            }
         });
+        if self.page == Page::Timeline {
+            egui::CentralPanel::default().frame(side).show(ui, |ui| match &mut self.timeline {
+                Some(t) => t.show(ui),
+                None => {
+                    ui.label("Press Shift+F3 right after a hitch to see here what every part did in the last 10 seconds.");
+                    if ui.button("Record the last 10 seconds").clicked() {
+                        self.record(ui.ctx());
+                    }
+                }
+            });
+            return;
+        }
         egui::Panel::left("signals").default_size(270.0).frame(side).show(ui, |ui| machine::left(ui, &self.console.snap));
         egui::Panel::right("devices").default_size(340.0).frame(side).show(ui, |ui| machine::right(ui, &self.console.snap));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(GROUND)).show(ui, |ui| {
-            if self.machine_inside {
+            if self.page == Page::Processor {
                 machine::center(ui, &self.console.snap);
             } else {
                 self.watch_page(ui, frame, 0.0);
@@ -874,6 +943,31 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
         assert!(written);
         assert!(sent.values().flatten().any(|c| *c == egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn a_recording_is_kept_when_a_minimized_window_closes_right_after() {
+        let (mut app, home) = app("record");
+        app.options.record = Some(0.0);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        eframe::App::on_exit(&mut app);
+        let kept = std::fs::read_dir(home.join("recordings")).map_or(0, |d| d.count());
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(kept, 2, "the recording and its summary");
+    }
+
+    #[test]
+    fn shift_may_be_let_go_in_the_same_frame() {
+        let (mut app, home) = app("shift");
+        let modifiers = egui::Modifiers::SHIFT;
+        let events = vec![egui::Event::Key { key: Key::F3, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let raw = egui::RawInput { events, ..Default::default() };
+        let _ = egui::Context::default().run_ui(raw, |ui| app.hotkeys(ui.ctx(), &eframe::Frame::_new_kittest()));
+        assert!(app.recording.is_some());
+        assert!(app.options.stats == crate::perf::Panel::Off);
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn app(name: &str) -> (App, PathBuf) {

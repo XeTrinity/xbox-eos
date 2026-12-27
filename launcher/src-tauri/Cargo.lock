@@ -7376,6 +7376,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+ "xe-probe",
  "xe-state",
 ]
 
@@ -7403,6 +7404,7 @@ dependencies = [
  "xe-crypto",
  "xe-gpu",
  "xe-jit",
+ "xe-probe",
  "xe-state",
  "xe-xma",
 ]
@@ -7414,6 +7416,10 @@ dependencies = [
  "xe-cpu",
  "xe-crypto",
 ]
+
+[[package]]
+name = "xe-probe"
+version = "0.0.1"
 
 [[package]]
 name = "xe-state"
@@ -7437,6 +7443,7 @@ dependencies = [
  "xe-cpu",
  "xe-gpu",
  "xe-machine",
+ "xe-probe",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ xe-state = { path = "../xe-state" }
 xe-cpu = { path = "../xe-cpu" }
 xe-jit = { path = "../xe-jit" }
 xe-gpu = { path = "../xe-gpu" }
+xe-probe = { path = "../xe-probe" }
 xe-xma = { path = "../xe-xma" }
 aes = "0.9"
 des = "0.9"

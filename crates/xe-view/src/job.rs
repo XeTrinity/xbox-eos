@@ -28,6 +28,10 @@ impl<T: Send + 'static> Job<T> {
             Err(TryRecvError::Disconnected) => Some(None),
         }
     }
+
+    pub fn wait(self) -> Option<T> {
+        self.0.recv().ok()
+    }
 }
 
 /// Take a finished job's result out of its slot.
