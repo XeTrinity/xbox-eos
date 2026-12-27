@@ -8,11 +8,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::input::Controls;
-use crate::perf::{Made, Meter, SoundState};
+use crate::perf::{Made, Meter, Ran, SoundState};
 use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
-use xe_machine::{Machine, Stage, Stop, disc::Disc, tray};
+use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, tray};
 
 pub enum Cmd {
     Run,
@@ -474,7 +474,7 @@ fn run(
             }
             let t0 = Instant::now();
             let before = s.m.icount;
-            let compiled = s.m.jit.as_ref().map_or(0, |j| j.stats.compiled);
+            let counted = counts(&s.m);
             s.m.soc.gpu.flips.get_or_insert_default();
             s.m.soc.audio.out.get_or_insert_default();
             s.m.until = s.m.ticks + STEP;
@@ -487,9 +487,21 @@ fn run(
             };
             {
                 let mut m = meter.lock().unwrap();
-                let files = std::mem::take(&mut s.m.soc.hdd.host_nanos) + std::mem::take(&mut s.m.soc.dvd.host_nanos);
-                let compiled = s.m.jit.as_ref().map_or(0, |j| j.stats.compiled) - compiled;
-                m.ran(t0.elapsed(), Duration::from_nanos(files), compiled);
+                let now = counts(&s.m);
+                let [compiled, read_bytes, damaged] = std::array::from_fn(|i| now[i] - counted[i]);
+                let Soc { hdd, dvd, .. } = &mut s.m.soc;
+                let files = std::mem::take(&mut hdd.host_nanos) + std::mem::take(&mut dvd.host_nanos);
+                let longest = std::mem::take(&mut hdd.host_longest).max(std::mem::take(&mut dvd.host_longest));
+                m.ran(Ran {
+                    took: t0.elapsed(),
+                    load: std::mem::take(&mut s.m.load),
+                    files: Duration::from_nanos(files),
+                    longest_file: Duration::from_nanos(longest),
+                    read_bytes,
+                    compiled,
+                    damaged,
+                });
+                m.code = s.m.jit.as_ref().map_or(0, |j| j.code_bytes());
                 m.sound(heard);
                 for (at, console) in s.m.soc.gpu.flips.take().unwrap_or_default() {
                     m.made(Made { at, console });
@@ -560,6 +572,13 @@ fn run(
 const STEP: u64 = 50_000;
 /// Instructions to run at most, if the console's time stands still.
 const MOST: u64 = 5_000_000;
+
+/// Pieces of code recompiled, bytes read from the drives, and damaged pieces
+/// of sound so far.
+fn counts(m: &Machine) -> [u64; 3] {
+    let compiled = m.jit.as_ref().map_or(0, |j| j.stats.compiled);
+    [compiled, m.soc.hdd.read_bytes + m.soc.dvd.read_bytes, m.soc.xma.damaged]
+}
 
 fn note_stop(s: &mut Session, stop: Stop) {
     let t = s.m.cur;

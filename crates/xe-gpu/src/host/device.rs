@@ -23,6 +23,12 @@ pub struct Timings {
     pub left_out: AtomicU64,
     /// Time the card has worked for the console, while `measure` is set.
     pub card_nanos: AtomicU64,
+    /// What was sent to it.
+    pub draws: AtomicU64,
+    pub passes: AtomicU64,
+    pub sent_bytes: AtomicU64,
+    /// Memory the textures take now.
+    pub texture_bytes: AtomicU64,
     pub measure: AtomicBool,
 }
 

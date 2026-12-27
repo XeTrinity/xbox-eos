@@ -607,6 +607,10 @@ impl Jit {
         }
     }
 
+    pub fn code_bytes(&self) -> usize {
+        self.used
+    }
+
     /// Take in what the compiler threads have finished; with `wait`,
     /// everything asked for.
     pub fn poll(&mut self, wait: bool) {

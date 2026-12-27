@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 use rustc_hash::FxHashMap;
 use wgpu::*;
@@ -111,6 +112,7 @@ impl Textures {
             self.bytes -= self.images.remove(&k).unwrap().image.bytes;
             self.dropped = true;
         }
+        f.card.timings.texture_bytes.store(self.bytes, Relaxed);
         id
     }
 

@@ -12,9 +12,15 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use xe_gpu::host::Timings;
+use xe_machine::{Load, THREADS};
+
+use crate::memory::Memory;
 
 /// Time base ticks a millisecond.
 const TICKS: f32 = 50e3;
+/// The console may stand still about this long before the sound runs out.
+const STALL: Duration = Duration::from_millis(25);
+const GB: f32 = (1u64 << 30) as f32;
 const KEPT: usize = 200_000;
 
 /// What the emulator did over some time.
@@ -40,6 +46,31 @@ pub struct Work {
     pub compiled: u32,
     /// Draws left out because their shaders were not there yet.
     pub left_out: u32,
+    /// Each of the console's threads at work, if they ran side by side.
+    pub threads: [f32; THREADS],
+    /// All of them stopped, or waiting for others to be done with a device.
+    pub stopped_ms: f32,
+    pub devices_ms: f32,
+    pub commands_ms: f32,
+    /// The longest single command of a drive, and what they all read.
+    pub longest_file_ms: f32,
+    pub read_mb: f32,
+    pub draws: f32,
+    pub passes: f32,
+    pub sent_mb: f32,
+    pub damaged: u32,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Ran {
+    pub took: Duration,
+    pub load: Load,
+    /// The part of it that ran the drives' commands, and the longest of them.
+    pub files: Duration,
+    pub longest_file: Duration,
+    pub read_bytes: u64,
+    pub compiled: u64,
+    pub damaged: u64,
 }
 
 /// What works on a frame. All but the files do so side by side.
@@ -81,38 +112,75 @@ impl Work {
         Part::ALL.into_iter().max_by(|&a, &b| self.of(a).total_cmp(&self.of(b))).unwrap()
     }
 
+    /// The busiest of the console's threads, if that is known.
+    pub fn busiest_thread(&self) -> Option<(usize, f32)> {
+        self.threads.into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).filter(|t| t.1 > 0.0)
+    }
+
+    /// What there is an average of.
+    fn amounts(&mut self) -> impl Iterator<Item = &mut f32> {
+        [
+            &mut self.ran,
+            &mut self.waited,
+            &mut self.shader_ms,
+            &mut self.blocked_ms,
+            &mut self.drawing_ms,
+            &mut self.submitting_ms,
+            &mut self.card_ms,
+            &mut self.files_ms,
+            &mut self.stopped_ms,
+            &mut self.devices_ms,
+            &mut self.commands_ms,
+            &mut self.read_mb,
+            &mut self.draws,
+            &mut self.passes,
+            &mut self.sent_mb,
+        ]
+        .into_iter()
+        .chain(&mut self.threads)
+    }
+
     pub fn mean<'a>(frames: impl Iterator<Item = &'a Frame>) -> Work {
-        let (mut n, mut s) = (0u32, Work::default());
+        let (mut n, mut mean) = (0u32, Work::default());
         for f in frames {
-            let w = &f.work;
             n += 1;
-            for (to, from) in [
-                (&mut s.ran, w.ran),
-                (&mut s.waited, w.waited),
-                (&mut s.shader_ms, w.shader_ms),
-                (&mut s.blocked_ms, w.blocked_ms),
-                (&mut s.drawing_ms, w.drawing_ms),
-                (&mut s.submitting_ms, w.submitting_ms),
-                (&mut s.card_ms, w.card_ms),
-                (&mut s.files_ms, w.files_ms),
-            ] {
-                *to += from;
-            }
+            let mut w = f.work;
+            mean.amounts().zip(w.amounts()).for_each(|(to, from)| *to += *from);
         }
-        let k = 1.0 / n.max(1) as f32;
-        Work {
-            ran: k * s.ran,
-            waited: k * s.waited,
-            shader_ms: k * s.shader_ms,
-            blocked_ms: k * s.blocked_ms,
-            drawing_ms: k * s.drawing_ms,
-            submitting_ms: k * s.submitting_ms,
-            card_ms: k * s.card_ms,
-            files_ms: k * s.files_ms,
-            ..s
-        }
+        mean.amounts().for_each(|x| *x /= n.max(1) as f32);
+        mean
     }
 }
+
+type Column = (&'static str, fn(&Work) -> f32);
+const COLUMNS: [Column; 26] = [
+    ("ran", |w| w.ran),
+    ("waited", |w| w.waited),
+    ("shaders", |w| w.shaders as f32),
+    ("shader_ms", |w| w.shader_ms),
+    ("blocked_ms", |w| w.blocked_ms),
+    ("compiled", |w| w.compiled as f32),
+    ("drawing_ms", |w| w.drawing_ms),
+    ("card_ms", |w| w.card_ms),
+    ("submitting_ms", |w| w.submitting_ms),
+    ("files_ms", |w| w.files_ms),
+    ("left_out", |w| w.left_out as f32),
+    ("thread0_ms", |w| w.threads[0]),
+    ("thread1_ms", |w| w.threads[1]),
+    ("thread2_ms", |w| w.threads[2]),
+    ("thread3_ms", |w| w.threads[3]),
+    ("thread4_ms", |w| w.threads[4]),
+    ("thread5_ms", |w| w.threads[5]),
+    ("stopped_ms", |w| w.stopped_ms),
+    ("devices_ms", |w| w.devices_ms),
+    ("commands_ms", |w| w.commands_ms),
+    ("longest_file_ms", |w| w.longest_file_ms),
+    ("read_mb", |w| w.read_mb),
+    ("draws", |w| w.draws),
+    ("passes", |w| w.passes),
+    ("sent_mb", |w| w.sent_mb),
+    ("damaged", |w| w.damaged as f32),
+];
 
 /// What decides how many frames there are.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,9 +251,15 @@ pub struct Meter {
     pub shown: VecDeque<Frame>,
     pub made: VecDeque<Made>,
     pub sound: VecDeque<(Instant, SoundState)>,
+    /// When the sound ran out, and whether the console stood still just before.
+    /// Otherwise it was too slow for a while.
+    pub gaps: VecDeque<(Instant, bool)>,
+    pub memory: Memory,
+    pub code: usize,
+    stalled: Option<Instant>,
     work: Work,
     last: Option<Instant>,
-    seen: [u64; 7],
+    seen: [u64; 10],
     timings: Option<Arc<Timings>>,
 }
 
@@ -242,7 +316,7 @@ impl Meter {
     }
 
     pub fn reset(&mut self) {
-        *self = Meter { timings: self.timings.take(), seen: self.seen, ..Default::default() };
+        *self = Meter { timings: self.timings.take(), seen: self.seen, memory: self.memory, code: self.code, ..Default::default() };
     }
 
     /// The time it stood still belongs to no picture.
@@ -251,11 +325,22 @@ impl Meter {
         self.made.clear();
     }
 
-    /// `files` is the part of it that ran the drives' commands.
-    pub fn ran(&mut self, ran: Duration, files: Duration, compiled: u64) {
-        self.work.ran += millis(ran);
-        self.work.files_ms += millis(files);
-        self.work.compiled += compiled as u32;
+    pub fn ran(&mut self, s: Ran) {
+        let w = &mut self.work;
+        let nanos = |n: u64| n as f32 / 1e6;
+        w.ran += millis(s.took);
+        w.files_ms += millis(s.files);
+        w.longest_file_ms = w.longest_file_ms.max(millis(s.longest_file));
+        w.read_mb += s.read_bytes as f32 / 1e6;
+        w.compiled += s.compiled as u32;
+        w.damaged += s.damaged as u32;
+        w.threads.iter_mut().zip(s.load.busy).for_each(|(to, busy)| *to += nanos(busy));
+        w.stopped_ms += nanos(s.load.stopped);
+        w.devices_ms += nanos(s.load.devices);
+        w.commands_ms += nanos(s.load.commands);
+        if s.took >= STALL {
+            self.stalled = Some(Instant::now());
+        }
     }
 
     pub fn waited(&mut self, d: Duration) {
@@ -271,7 +356,11 @@ impl Meter {
     }
 
     pub fn sound(&mut self, s: SoundState) {
-        push(&mut self.sound, (Instant::now(), s));
+        let now = Instant::now();
+        let more = self.sound.back().map_or(0, |last| s.gaps.saturating_sub(last.1.gaps));
+        let stood_still = self.stalled.is_some_and(|t| now - t < Duration::from_millis(100));
+        (0..more).for_each(|_| push(&mut self.gaps, (now, stood_still)));
+        push(&mut self.sound, (now, s));
     }
 
     /// A new picture is on its way to the window.
@@ -279,12 +368,24 @@ impl Meter {
         let now = Instant::now();
         let mut work = std::mem::take(&mut self.work);
         if let Some(t) = &self.timings {
-            let new =
-                [&t.pipelines, &t.left_out, &t.pipeline_nanos, &t.blocked_nanos, &t.drawing_nanos, &t.submitting_nanos, &t.card_nanos]
-                    .map(|n| n.load(Relaxed));
-            let [shaders, left_out, nanos @ ..]: [u64; 7] = std::array::from_fn(|i| new[i].saturating_sub(self.seen[i]));
+            let new = [
+                &t.pipelines,
+                &t.left_out,
+                &t.draws,
+                &t.passes,
+                &t.sent_bytes,
+                &t.pipeline_nanos,
+                &t.blocked_nanos,
+                &t.drawing_nanos,
+                &t.submitting_nanos,
+                &t.card_nanos,
+            ]
+            .map(|n| n.load(Relaxed));
+            let since: [u64; 10] = std::array::from_fn(|i| new[i].saturating_sub(self.seen[i]));
+            let [shaders, left_out, draws, passes, sent, nanos @ ..] = since;
             self.seen = new;
             (work.shaders, work.left_out) = (shaders as u32, left_out as u32);
+            (work.draws, work.passes, work.sent_mb) = (draws as f32, passes as f32, sent as f32 / 1e6);
             [work.shader_ms, work.blocked_ms, work.drawing_ms, work.submitting_ms, work.card_ms] = nanos.map(|n| n as f32 / 1e6);
         }
         if let Some(last) = self.last.replace(now) {
@@ -337,8 +438,8 @@ impl Meter {
             );
         }
         let delays = Summary::of(self.sound.iter().map(|x| x.1.delay));
-        let gaps = self.sound.back().map_or(0, |b| b.1.gaps) - self.sound.front().map_or(0, |a| a.1.gaps);
-        let _ = writeln!(
+        let gaps = self.gaps.len();
+        let _ = write!(
             s,
             "speed {:.1}%, sound {:.0} ms late (99% under {:.0}, worst {:.0}), ran out {gaps} times",
             100.0 * self.speed(from),
@@ -346,13 +447,48 @@ impl Meter {
             delays.p99,
             delays.worst
         );
+        if gaps > 0 {
+            let still = self.gaps.iter().filter(|g| g.1).count();
+            let _ = write!(s, ": {still} as the console stood still, {} as it was too slow", gaps - still);
+        }
+        s.push('\n');
         let w = Work::mean(self.shown.iter());
         let _ = writeln!(
             s,
             "a frame: console {:.1} ms, of it {:.1} behind the drawing thread and {:.1} for the drives' files; drawing thread {:.1} ms, submitting thread {:.1} ms, graphics card {:.1} ms",
             w.ran, w.blocked_ms, w.files_ms, w.drawing_ms, w.submitting_ms, w.card_ms
         );
+        if w.busiest_thread().is_some() {
+            let threads = w.threads.map(|ms| format!("{ms:.1}")).join(", ");
+            let _ = writeln!(
+                s,
+                "the console's threads: {threads} ms; graphics commands {:.1} ms; all stopped for {:.1} ms, waiting for devices {:.1} ms",
+                w.commands_ms, w.stopped_ms, w.devices_ms
+            );
+        }
+        if w.draws > 0.0 {
+            let _ = writeln!(s, "to the graphics card: {:.0} draws in {:.0} passes, {:.1} MB", w.draws, w.passes, w.sent_mb);
+        }
         let _ = writeln!(s, "{}", self.verdict(&all[0], &w, self.speed(from)));
+        let read: f32 = self.shown.iter().map(|f| f.work.read_mb).sum();
+        if read > 0.0 {
+            let longest = self.shown.iter().map(|f| f.work.longest_file_ms).fold(0.0, f32::max);
+            let _ = writeln!(s, "drives: {read:.1} MB read, the longest command took {longest:.1} ms");
+        }
+        let m = &self.memory;
+        let known = [
+            (m.program, format!("{:.1} GB", m.program as f32 / GB)),
+            (self.code as u64, format!("recompiled code {} MB", self.code >> 20)),
+            (m.card, format!("on the graphics card {:.1} GB, with {:.1} GB of textures", m.card as f32 / GB, m.textures as f32 / GB)),
+        ];
+        let known: Vec<String> = known.into_iter().filter(|k| k.0 > 0).map(|k| k.1).collect();
+        if !known.is_empty() {
+            let _ = writeln!(s, "memory: {}", known.join(", "));
+        }
+        let damaged: u32 = self.shown.iter().map(|f| f.work.damaged).sum();
+        if damaged > 0 {
+            let _ = writeln!(s, "{damaged} pieces of sound were damaged");
+        }
         let (missing, shaders) = self.shown.iter().fold((0, 0), |n, f| (n.0 + f.work.left_out, n.1 + f.work.shaders));
         if shaders > 0 || missing > 0 {
             let _ = writeln!(s, "{shaders} new shaders, {missing} draws left out while theirs were built");
@@ -377,30 +513,12 @@ impl Meter {
     }
 
     pub fn csv(&self) -> String {
-        let mut s = String::from(
-            "series,seconds,ms,ran,waited,shaders,shader_ms,blocked_ms,compiled,drawing_ms,card_ms,submitting_ms,files_ms,left_out\n",
-        );
-        let none = ",".repeat(11);
+        let mut s = format!("series,seconds,ms,{}\n", COLUMNS.map(|c| c.0).join(","));
+        let none = ",".repeat(COLUMNS.len());
         let Some(from) = self.shown.front().map(|f| f.at) else { return s };
         for f in &self.shown {
-            let w = &f.work;
-            let _ = writeln!(
-                s,
-                "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{}",
-                (f.at - from).as_secs_f32(),
-                f.ms,
-                w.ran,
-                w.waited,
-                w.shaders,
-                w.shader_ms,
-                w.blocked_ms,
-                w.compiled,
-                w.drawing_ms,
-                w.card_ms,
-                w.submitting_ms,
-                w.files_ms,
-                w.left_out
-            );
+            let work = COLUMNS.map(|c| ((c.1(&f.work) * 100.0).round() / 100.0).to_string()).join(",");
+            let _ = writeln!(s, "shown,{:.4},{:.2},{work}", (f.at - from).as_secs_f32(), f.ms);
         }
         for (a, b) in self.made.iter().zip(self.made.iter().skip(1)) {
             let _ = writeln!(s, "made,{:.4},{:.2}{none}", b.at.saturating_duration_since(from).as_secs_f32(), millis(b.at - a.at));
@@ -448,7 +566,10 @@ impl Frame {
             };
         }
         match part {
-            Part::Console if w.compiled >= 100 => format!("The console took {ms:.0} ms, with {} new pieces of code", w.compiled),
+            Part::Console if w.compiled >= 100 => format!("Console took {ms:.0} ms, {} new pieces of code", w.compiled),
+            Part::Console if let Some((t, ms)) = w.busiest_thread().filter(|t| t.1 >= 0.6 * self.ms) => {
+                format!("CPU thread {t} worked for {ms:.0} ms")
+            }
             _ => format!("{} took {ms:.0} ms", part.name()),
         }
     }
@@ -548,6 +669,29 @@ mod tests {
         assert_eq!(cause(Work { ran: 48.0, files_ms: 30.0, ..Default::default() }), "The drives' files took 30 ms");
         assert_eq!(cause(Work { ran: 48.0, ..Default::default() }), "Console took 48 ms");
         assert_eq!(cause(Work { ran: 5.0, waited: 45.0, ..Default::default() }), "The console had nothing to do for 45 ms");
+    }
+
+    #[test]
+    fn sound_that_runs_out_tells_a_stall_from_a_slow_console() {
+        let mut m = Meter::default();
+        let heard = |gaps| SoundState { delay: 0.0, gaps };
+        m.sound(heard(4));
+        m.sound(heard(5));
+        m.ran(Ran { took: Duration::from_millis(60), ..Default::default() });
+        m.sound(heard(6));
+        assert_eq!(m.gaps.iter().map(|g| g.1).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn the_file_has_a_name_for_every_number() {
+        let mut m = Meter::default();
+        m.show();
+        m.ran(Ran { compiled: 7, load: Load { busy: [0, 0, 0, 0, 0, 2_500_000], ..Default::default() }, ..Default::default() });
+        m.show();
+        let csv = m.csv();
+        let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
+        let of = |name| rows[1][rows[0].iter().position(|n| *n == name).unwrap()];
+        assert_eq!((rows[1].len(), of("compiled"), of("thread5_ms")), (rows[0].len(), "7", "2.5"));
     }
 
     #[test]

@@ -183,6 +183,8 @@ pub(crate) struct Core {
     count_from: u32,
     /// Time spent waiting for the card since [`Core::worked`].
     waited: Duration,
+    /// Draws, and the passes they are in, since the last submission.
+    drawn: [u64; 2],
 }
 
 /// Counts the samples that pass, one query for each render pass.
@@ -235,6 +237,7 @@ impl Core {
             counter: None,
             count_from: 0,
             waited: Duration::ZERO,
+            drawn: [0; 2],
             card,
         }
     }
@@ -413,6 +416,11 @@ impl Core {
         s.commands = [self.early.take(), self.main.take()];
         s.passes = std::mem::take(&mut self.passes);
         s.done = done;
+        let [draws, passes] = std::mem::take(&mut self.drawn);
+        let t = &self.card.timings;
+        t.draws.fetch_add(draws, Relaxed);
+        t.passes.fetch_add(passes, Relaxed);
+        t.sent_bytes.fetch_add((s.bytes.len() + 4 * (s.uniforms.len() + s.indices.len())) as u64, Relaxed);
         self.order(Order::Submit(s));
         self.batch += 1;
         self.resolved.clear();
@@ -716,7 +724,9 @@ impl Back {
                 c.used += 1;
             }
             f.pass = Some((attachments, pass));
+            f.drawn[1] += 1;
         }
+        f.drawn[0] += 1;
         let pass = &mut f.pass.as_mut().unwrap().1;
         pass.set_pipeline(&pipe.pipeline);
         pass.set_bind_group(0, &self.bind, &[at]);

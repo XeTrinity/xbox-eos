@@ -36,7 +36,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xe_cpu::{Bus, BusFault, Event, Halt, Thread, TlbIndex, irq};
 use xe_gpu::host::{Pages, Slots};
@@ -69,6 +69,24 @@ const CHUNK: u64 = 8192;
 const STEP: u64 = 256;
 /// Longest round in real time, in ticks: 1 ms.
 const LONGEST: u64 = 50_000;
+
+/// What rounds have cost, in nanoseconds of the host. Whoever wants to know
+/// takes it from [`Machine::load`].
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Load {
+    /// Each thread at work, without what it spent waiting in a loop.
+    pub busy: [u64; THREADS],
+    /// All threads together waiting for others to be done with the devices.
+    pub devices: u64,
+    /// Carrying out graphics commands.
+    pub commands: u64,
+    /// While no thread ran, because something needed all of them to stop.
+    pub stopped: u64,
+}
+
+fn nanos(d: Duration) -> u64 {
+    d.as_nanos() as u64
+}
 
 /// What only running in parallel needs.
 pub(crate) struct Parallel {
@@ -238,6 +256,8 @@ struct Round<'a> {
     left: AtomicUsize,
     /// Threads that want the devices while the graphics processor has them.
     waiting: AtomicUsize,
+    waited: AtomicU64,
+    commands: AtomicU64,
     free: Option<Free>,
 }
 
@@ -264,6 +284,7 @@ impl<'a> Round<'a> {
         // Everyone has them for a few microseconds at most, which is less
         // than it takes to fall asleep.
         self.waiting.fetch_add(1, SeqCst);
+        let began = Instant::now();
         let d = (0..PATIENCE)
             .find_map(|_| {
                 std::hint::spin_loop();
@@ -271,13 +292,16 @@ impl<'a> Round<'a> {
             })
             .unwrap_or_else(|| self.devices.lock().unwrap());
         self.waiting.fetch_sub(1, SeqCst);
+        self.waited.fetch_add(nanos(began.elapsed()), Relaxed);
         d
     }
 
     /// Carry out graphics commands while the threads run. In real time, have
     /// them stop when none are left that can be carried out beside them.
     fn graphics(&self) {
+        let began = Instant::now();
         self.graphics_beside();
+        self.commands.fetch_add(nanos(began.elapsed()), Relaxed);
         if let Some(f) = &self.free {
             f.drawing.store(false, Relaxed);
             f.stop();
@@ -516,11 +540,33 @@ struct Slice<'a> {
     hooked: bool,
     /// Code to compile, with its physical address.
     wanted: Vec<(Key, u64)>,
+    /// Host time it took, how much of that it only spun, and since when it
+    /// does so now.
+    took: Duration,
+    idled: Duration,
+    idle: Option<Instant>,
+    /// Without real time: the step at which it last looked for something to do.
+    yielded: u64,
 }
 
 impl Slice<'_> {
     /// Run up to `limit` steps in all. `alone`: no other thread runs now.
     fn run(&mut self, round: &Round, limit: u64, alone: bool) {
+        let began = Instant::now();
+        self.go_on(round, limit, alone);
+        // Without real time nothing says that it has got out of its loop.
+        if round.free.is_none() && self.n - self.yielded >= SPIN_SLICE {
+            self.idle = None;
+        }
+        self.stop_idling();
+        self.took += began.elapsed();
+    }
+
+    fn stop_idling(&mut self) {
+        self.idled += self.idle.take().map_or(Duration::ZERO, |t| t.elapsed());
+    }
+
+    fn go_on(&mut self, round: &Round, limit: u64, alone: bool) {
         let line = self.t.irq & irq::EXTERNAL != 0;
         let mut port = Port { round, id: self.id, line, stale: false, called: false, attention: false, ticked: 0 };
         self.spinning = false;
@@ -572,7 +618,7 @@ impl Slice<'_> {
         let round = port.round;
         let mut inside = false;
         let mut looked = 0;
-        let mut worked_from = self.n;
+        self.yielded = self.n;
         while self.n < limit && self.t.running {
             round.flushes[self.id].answer(self.t);
             match self.t.event {
@@ -598,9 +644,13 @@ impl Slice<'_> {
                 return;
             }
             if std::mem::take(&mut self.t.yield_hint) {
-                let spun = self.n - worked_from < SPIN_SLICE;
-                worked_from = self.n;
+                let spun = self.n - self.yielded < SPIN_SLICE;
+                self.yielded = self.n;
                 looked = if spun { looked + 1 } else { 0 };
+                if spun {
+                    self.stop_idling();
+                }
+                self.idle = Some(Instant::now());
                 if !self.spinning && !alone {
                     round.busy.fetch_sub(1, Relaxed);
                 }
@@ -659,6 +709,7 @@ impl Slice<'_> {
         self.worked = true;
         if std::mem::take(&mut self.spinning) {
             free.awake.fetch_add(1, Relaxed);
+            self.stop_idling();
         }
     }
 
@@ -691,6 +742,7 @@ impl Slice<'_> {
                 // By then it has seen what the others did before this round.
                 } else if !self.spinning && looked > self.waits.seen.len() as u32 {
                     self.spinning = true;
+                    self.idle = Some(Instant::now());
                     if free.awake.fetch_sub(1, Relaxed) == 1 && !free.drawing.load(Relaxed) {
                         return;
                     }
@@ -785,6 +837,7 @@ impl Machine {
             self.parallel = false;
             return None;
         }
+        let began = Instant::now();
         if self.icount.abs_diff(self.stage_at) >= STAGE_EVERY {
             self.stage_at = self.icount;
             self.note_stage(self.cur);
@@ -824,6 +877,8 @@ impl Machine {
             busy: AtomicUsize::new(0),
             left: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
+            waited: AtomicU64::new(0),
+            commands: AtomicU64::new(0),
             free,
         };
         let mut slices = Vec::with_capacity(THREADS);
@@ -841,6 +896,10 @@ impl Machine {
                 halt: None,
                 hooked: false,
                 wanted: Vec::new(),
+                took: Duration::ZERO,
+                idled: Duration::ZERO,
+                idle: None,
+                yielded: 0,
             };
             // Most threads that spin will go on doing so, which is not worth
             // a host thread. An interrupt gives them something to do.
@@ -863,6 +922,7 @@ impl Machine {
             f.drawing.store(beside, Relaxed);
         }
         let drew = beside;
+        let started = Instant::now();
         for part in work.chunks(state.pool.hosts()) {
             round.busy.store(part.len(), Relaxed);
             round.left.store(part.len(), Relaxed);
@@ -875,6 +935,9 @@ impl Machine {
             });
         }
         drop(work);
+        let together = started.elapsed();
+        self.load.devices += *round.waited.get_mut();
+        self.load.commands += *round.commands.get_mut();
         let free = round.free.take();
         drop(round);
         self.soc.gpu.renderer.end_beside(&self.soc.ram);
@@ -895,6 +958,7 @@ impl Machine {
             longest = longest.max(s.n);
             self.icount += s.retired;
             runs += s.runs;
+            self.load.busy[s.id] += nanos(s.took.saturating_sub(s.idled));
             outcomes.push(Outcome { id: s.id, halt: s.halt, hooked: s.hooked, wanted: s.wanted });
         }
         self.entered += runs;
@@ -912,7 +976,9 @@ impl Machine {
         // With all threads waiting there is nothing to go beside, and what
         // they wait for may be this.
         let beside = room && !idle && self.soc.gpu.can_go_beside();
+        let commands = Instant::now();
         self.soc.gpu_catch_up(beside);
+        self.load.commands += nanos(commands.elapsed());
         let mut stop = None;
         for o in outcomes {
             self.cur = o.id;
@@ -945,6 +1011,7 @@ impl Machine {
         if idle && !news && stop.is_none() && !self.cpus.iter().any(|c| c.running && c.interrupt_due()) {
             self.skip_ahead();
         }
+        self.load.stopped += nanos(began.elapsed().saturating_sub(together));
         stop
     }
 
