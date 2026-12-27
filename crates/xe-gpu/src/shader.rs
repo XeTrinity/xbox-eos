@@ -314,6 +314,7 @@ pub struct State {
     pred: Mask,
     a0: [i32; LANES],
     lanes: [Lane; LANES],
+    pub(crate) vertex: V,
     pub(crate) lod: V,
     pub(crate) grad: [Reg; 2],
 }
@@ -334,6 +335,7 @@ impl Default for State {
             pred: 0,
             a0: [0; LANES],
             lanes: Default::default(),
+            vertex: [0.0; LANES],
             lod: [0.0; LANES],
             grad: [ZERO; 2],
         }
