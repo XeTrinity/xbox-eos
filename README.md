@@ -18,7 +18,7 @@ code and no games**, and does not say where to download any.
 | Call of Duty 4 | First mission | 60 | Multiplayer matches were too slow when last tried |
 | Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 26 to 40 | Dips to about 20 |
 | Halo: Reach | First mission, on foot | 30, its limit | Green bands in dark areas for a moment after some cuts |
-| Halo 4 | First mission, on foot | About 16 | Too slow, dim light is a little off, a few patches of floor stay dark |
+| Halo 4 | First mission, on foot | About 16 | Too slow, and a few patches of floor stay dark |
 | Skate 3 | In the open world | 59 | Its sound was not checked |
 
 Measured over 12 seconds in one place in each game, on a GeForce RTX 2080.
