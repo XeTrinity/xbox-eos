@@ -194,6 +194,29 @@ fn a_textured_quad_comes_back_exactly() {
 }
 
 #[test]
+fn components_a_texture_lacks_repeat_its_last_one() {
+    both(|new| {
+        let cases = [
+            (2, 0x4040_4040, 0x4040_4040),
+            (59, 0x4040, 0x4040_4040),
+            (10, 0x8040_8040, 0x8080_8040),
+            (4, 0xF800_F800, 0xFFFF_0000),
+            (6, 0x4433_2211, 0x4433_2211),
+        ];
+        for (format, texel, want) in cases {
+            let mut s = new(8, 8);
+            let words = if format == 59 { [texel, 0].repeat(0x200) } else { vec![texel; 0x400] };
+            s.write(TEX, &words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect::<Vec<u8>>());
+            let k = [1 << 31 | 1 << 22 | 2, TEX | format, 7 << 13 | 7, 0o3210 << 1, 0, 1 << 9];
+            s.regs[0x4806..0x480C].copy_from_slice(&k);
+            s.ps = [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat();
+            s.draw(6, &quad(8.0, 8.0));
+            assert_eq!(s.resolve(8, 8)[0], want, "format {format}, software {}", s.software);
+        }
+    });
+}
+
+#[test]
 fn draws_keep_what_memory_held_when_they_were_made() {
     both(|new| {
         let mut s = new(24, 8);

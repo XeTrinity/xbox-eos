@@ -155,7 +155,7 @@ impl Textures {
         let volume = t.dimension == 2;
         let format = image.texture.format();
         let (layout, pipeline) = self.decoders.entry((format, volume)).or_insert_with(|| decoder(&f.card.device, format, volume));
-        let widths = format::widths(t.format);
+        let widths = format::texture_widths(t.format);
         let b = t.block;
         image.ranges.iter().for_each(|&(at, len)| f.using(at, len));
         let late = shared || image.ranges.iter().any(|&(at, len)| f.resolved.iter().any(|r| r.start < at + len && at < r.end));
@@ -172,7 +172,7 @@ impl Textures {
             w.extend([b.w.ilog2(), b.h.ilog2(), b.bytes.ilog2(), t.endian as u32]);
             w.extend(t.signs.map(|s| s as u32));
             w.extend(widths);
-            w.extend([t.integer as u32, t.no_zero as u32, 0, 0]);
+            w.extend([t.integer as u32, t.no_zero as u32, format::components(t.format) as u32, 0]);
             let at = f.uniform(&w);
             let level = image.texture.create_view(&TextureViewDescriptor {
                 dimension: Some(if volume { TextureViewDimension::D3 } else { TextureViewDimension::D2Array }),

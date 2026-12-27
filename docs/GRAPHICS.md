@@ -46,6 +46,8 @@ pipelines where about 500 do, and used up the computer's memory.
 - A position with a w of 0 lies as far out as coordinates go, except where it is 0 itself. Halo: Reach
   fills a surface with a rectangle like that. This follows from what the game expects, not from a
   description of the hardware.
+- A texture format with fewer than four components repeats its last one in those it lacks. This comes
+  from Xenia's tables of formats.
 - **Counting samples.** The driver fills a place in memory with 0xFFFF_FFED, names it in register
   0x2325, and sends packet 0x5B before and after the draws. It then waits without end for the first
   number to change. There are eight, little endian: total, failed depth, passed, failed stencil, each

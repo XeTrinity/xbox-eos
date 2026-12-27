@@ -482,6 +482,7 @@ impl Texture {
         let (left, top) = (x0 + tail.0, y0 + tail.1);
         let (right, bottom) = (left + TILE.min(size[0] - x0), top + TILE.min(size[1] - y0));
         let mut texels = [[0.0; 4]; 16];
+        let last = format::components(self.format) - 1;
         for by in top / b.h..bottom.div_ceil(b.h) {
             for bx in left / b.w..right.div_ceil(b.w) {
                 let at = if !self.tiled {
@@ -509,6 +510,7 @@ impl Texture {
                 for y in (by * b.h).max(top)..(by * b.h + b.h).min(bottom) {
                     for x in (bx * b.w).max(left)..(bx * b.w + b.w).min(right) {
                         let texel = texels[(y % b.h * b.w + x % b.w) as usize];
+                        let texel = std::array::from_fn(|c| texel[c.min(last)]);
                         out[((y - top) * TILE + x - left) as usize] = self.convert(texel);
                     }
                 }
@@ -546,7 +548,7 @@ impl Texture {
         if self.signs == [0; 4] && !self.integer {
             return v;
         }
-        let widths = format::widths(self.format);
+        let widths = format::texture_widths(self.format);
         std::array::from_fn(|c| {
             let n = widths[c];
             if n == 0 {
