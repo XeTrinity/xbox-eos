@@ -17,7 +17,11 @@ But that needs ordered access between pixels, which wgpu does not offer.
 
 Depth is the exception. The card has it in 32 bits and EDRAM in 24, and a game that draws a surface
 again to add light wants exactly the depth it left. So a second buffer keeps the card's own value for
-each word. It counts only while it still rounds to the 24 bits in EDRAM.
+each word. It counts only while it still rounds to the 24 bits in EDRAM. A clear sets it aside, because
+Halo 4 clears depth and then draws its own copy back as colour: once other bits are in the word, it
+counts again. Where something else was drawn in between, only the bits are left. Float depth then
+comes back as the end of what rounds to them that makes the draw's test come out as on the console,
+and again from the bits when a draw compares the other way.
 
 ## Memory
 
@@ -58,6 +62,10 @@ pipelines where about 500 do, and used up the computer's memory.
   different. This is nearly all of what can be seen.
 - The lowest bits of depth and of half floats differ. Where a game copies depth as a colour, the
   report counts them as large differences.
+- Two surfaces that lie in the same place can have depths that are equal in 24 bits and not on the
+  card. In the first room of Halo 4, a patch of the floor stays dark where the software renderer
+  lights it. Rounding in the pixel shader would fix it, but then the card could not skip hidden
+  pixels before running it.
 - The card's texture filter has 8 bits of fraction: gradients differ by 1.
 - Colours exactly between two steps may round the other way.
 - 10:10:10:2 float targets keep more range and precision, alpha included, until the tile is stored.

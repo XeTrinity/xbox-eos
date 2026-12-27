@@ -500,6 +500,114 @@ fn a_cleared_surface_has_no_depth_from_before() {
 }
 
 #[test]
+fn depth_that_is_put_back_after_a_clear_is_the_same() {
+    both(|new| {
+        for float in 0..2 {
+            let mut s = new(80, 32);
+            s.z = true;
+            s.regs[0x2002] = 0x100 | float << 16;
+            let slope = quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.3 + x / 173.0 + y / 311.0, 1.0]);
+            s.regs[0x2104] = 0;
+            s.regs[0x2200] = 7 << 4 | 6;
+            s.draw(6, &slope);
+            // Halo 4 copies depth to memory with a clear, uses the place for
+            // something else, and draws the copy back as colour.
+            s.store(80, 32, 1 << 20 | 1 << 9 | 4, 22);
+            let k = [1 << 31 | 3 << 22 | 2, DEST | 6, 31 << 13 | 79, 0o3210 << 1 | 2 << 23, 0, 1 << 9];
+            s.regs[0x4806..0x480C].copy_from_slice(&k);
+            let plain = std::mem::replace(&mut s.ps, [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat());
+            s.z = false;
+            s.regs[0x2001] = 0x100;
+            s.regs[0x2104] = 15;
+            s.regs[0x2200] = 0;
+            // The halves of a tile are the other way around in depth.
+            s.draw(6, &quad(80.0, 32.0).map(|[x, y, u, v]| [x, y, u + 0.5, v]));
+            s.ps = plain;
+            s.z = true;
+            s.regs[0x2001] = 0;
+            s.regs[0x2200] = 6 << 4 | 2;
+            s.draw(6, &slope);
+            let lost = s.resolve(80, 32).iter().filter(|&&v| v == 0).count();
+            assert_eq!(lost, 0, "float {float}, software {}", s.software);
+        }
+    });
+}
+
+#[test]
+fn depth_that_was_somewhere_else_in_between_is_the_same() {
+    both(|new| {
+        for (test, side) in [(6, 1.0), (3, -1.0)] {
+            let mut s = new(80, 32);
+            s.z = true;
+            s.regs[0x2002] = 0x100 | 1 << 16;
+            let slope = |far: f32| quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.3 + x / 173.0 + y / 311.0 - far, 1.0]);
+            s.regs[0x2104] = 0;
+            s.regs[0x2200] = 7 << 4 | 6;
+            s.draw(6, &slope(0.0));
+            s.store(80, 32, 1 << 20 | 1 << 9 | 4, 22);
+            // Halo 4 draws the last rows of a picture where the first ones
+            // were, before it puts the depth of all of them back.
+            s.draw(6, &slope(0.2));
+            let k = [1 << 31 | 3 << 22 | 2, DEST | 6, 31 << 13 | 79, 0o3210 << 1 | 2 << 23, 0, 1 << 9];
+            s.regs[0x4806..0x480C].copy_from_slice(&k);
+            let plain = std::mem::replace(&mut s.ps, [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat());
+            s.z = false;
+            s.regs[0x2001] = 0x100;
+            s.regs[0x2104] = 15;
+            s.regs[0x2200] = 0;
+            s.draw(6, &quad(80.0, 32.0).map(|[x, y, u, v]| [x, y, u + 0.5, v]));
+            s.ps = plain;
+            s.z = true;
+            s.regs[0x2001] = 0;
+            s.regs[0x2200] = test << 4 | 2;
+            // A little behind it, then in the same place.
+            s.draw(6, &slope(side * 1e-4));
+            let shown = s.resolve(80, 32).iter().filter(|&&v| v != 0).count();
+            assert_eq!(shown, 0, "test {test}, software {}", s.software);
+            s.draw(6, &slope(0.0));
+            let lost = s.resolve(80, 32).iter().filter(|&&v| v == 0).count();
+            assert_eq!(lost, 0, "test {test}, software {}", s.software);
+        }
+    });
+}
+
+#[test]
+fn draws_that_compare_depth_either_way_find_the_same_surface() {
+    both(|new| {
+        for cleared in [false, true] {
+            let mut s = new(80, 32);
+            s.z = true;
+            s.regs[0x2002] = 0x100 | 1 << 16;
+            s.regs[0x2104] = 0;
+            if cleared {
+                // 0.75 where depth was 0 so far.
+                s.regs[0x231D] = 0xE8_0000 << 8;
+                s.store(80, 32, 1 << 20 | 1 << 9 | 4, 22);
+            } else {
+                s.z = false;
+                s.regs[0x2001] = 0x100;
+                s.regs[0x2104] = 15;
+                s.regs[0x2200] = 0;
+                s.ps = [cf(exec_end(1, 1, 0), 0), alu(2, 0, 15, true, 0, [0, 0, 0])].concat();
+                s.regs[0x4400..0x4404].copy_from_slice(&[0f32, 0.0, 0.0, 232.0 / 255.0].map(f32::to_bits));
+                s.draw(6, &quad(80.0, 32.0));
+                s.ps = [cf(exec_end(1, 1, 0), 0), mov(0, 0)].concat();
+                s.z = true;
+                s.regs[0x2001] = 0;
+            }
+            for (n, test) in [6, 3, 6, 3].into_iter().enumerate() {
+                s.regs[0x2104] = 0;
+                s.regs[0x2200] = test << 4 | 2;
+                let before = passed(&mut s);
+                s.draw(6, &quad(80.0, 32.0).map(|[x, y, ..]| [x, y, 0.75, 1.0]));
+                let count = passed(&mut s) - before;
+                assert_eq!(count, 80 * 32, "draw {n}, cleared {cleared}, software {}", s.software);
+            }
+        }
+    });
+}
+
+#[test]
 fn a_copy_to_an_unknown_format_still_clears() {
     both(|new| {
         let mut s = new(32, 32);

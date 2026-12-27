@@ -72,6 +72,8 @@ pub enum Work {
     Fill {
         key: target::Key,
         rows: (u32, u32),
+        /// These rows over all their width.
+        across: bool,
         words: Range<usize>,
         groups: (u32, u32),
     },
@@ -130,6 +132,9 @@ pub struct Draw {
     pub shape: Shape,
     pub colors: [Option<target::Key>; 4],
     pub depth: Option<target::Key>,
+    /// Which depth to test against where only its bits are left, see
+    /// [`Targets::acquire`].
+    pub high_depth: Option<bool>,
     /// Left, top, right, bottom in pixels.
     pub clip: [u32; 4],
     pub constant: Color,
@@ -157,8 +162,8 @@ pub(crate) struct Core {
     pub mem: Buffer,
     pub edram: Buffer,
     /// For each word of EDRAM the depth that was last stored there, as exact
-    /// as the host had it. Out of date where it is negative or does not round
-    /// to that word.
+    /// as the host had it. Out of date where it does not round to that word,
+    /// and set aside where it is negative: that word was cleared since.
     pub depths: Buffer,
     uniforms: Buffer,
     indices: Buffer,
@@ -587,9 +592,9 @@ impl Back {
                 f.dispatch(&self.resolve, &b.words[words], Some(mem.as_entire_binding()), groups);
                 f.writing(to);
             }
-            Work::Fill { key, rows, words, groups } => {
+            Work::Fill { key, rows, across, words, groups } => {
                 f.room(0);
-                self.targets.replace(f, key, rows);
+                self.targets.replace(f, key, rows, across);
                 let depths = f.depths.clone();
                 f.dispatch(&self.fill, &b.words[words], Some(depths.as_entire_binding()), groups);
             }
@@ -644,7 +649,7 @@ impl Back {
             }
             #[cfg(test)]
             Work::Touch(key, rows) => {
-                self.targets.acquire(f, key, rows);
+                self.targets.acquire(f, key, rows, None);
             }
         }
     }
@@ -691,9 +696,9 @@ impl Back {
         let rows = (d.clip[1], d.clip[3]);
         let open = f.pass.as_ref().map(|p| p.0);
         for (to, key) in attachments.0.iter_mut().zip(&d.colors) {
-            *to = key.map(|key| self.targets.acquire(f, key, rows));
+            *to = key.map(|key| self.targets.acquire(f, key, rows, None));
         }
-        attachments.1 = d.depth.map(|key| self.targets.acquire(f, key, rows));
+        attachments.1 = d.depth.map(|key| self.targets.acquire(f, key, rows, d.high_depth));
 
         let Ok(pipe) = &self.pipelines[d.pipeline] else { unreachable!() };
         if std::mem::take(&mut self.textures.dropped) || self.groups.len() > 4096 {
