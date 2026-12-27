@@ -11,13 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, FontId, Stroke, pos2, vec2};
 use xe_gpu::host::Timings;
 
 /// Time base ticks a millisecond.
 const TICKS: f32 = 50e3;
-/// How far back the panel looks.
-const SPAN: Duration = Duration::from_secs(10);
 const KEPT: usize = 200_000;
 
 /// What the emulator did over some time.
@@ -31,12 +28,132 @@ pub struct Work {
     pub shader_ms: f32,
     /// Waiting for the drawing thread.
     pub blocked_ms: f32,
-    /// What the drawing thread and the graphics card worked. They do so beside
-    /// everything else, so whichever is nearly as long as a frame holds it up.
+    /// What the threads that draw and submit and the graphics card worked. They
+    /// do so beside everything else, so whichever is nearly as long as a frame
+    /// holds it up.
     pub drawing_ms: f32,
+    pub submitting_ms: f32,
     pub card_ms: f32,
+    /// Running the drives' commands, which reads their files.
+    pub files_ms: f32,
     /// Pieces of program code recompiled.
     pub compiled: u32,
+    /// Draws left out because their shaders were not there yet.
+    pub left_out: u32,
+}
+
+/// What works on a frame. All but the files do so side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Console,
+    Files,
+    Drawing,
+    Submitting,
+    Card,
+}
+
+impl Part {
+    pub const ALL: [Part; 5] = [Part::Console, Part::Files, Part::Drawing, Part::Submitting, Part::Card];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Console => "Console",
+            Part::Files => "Drive files",
+            Part::Drawing => "Drawing",
+            Part::Submitting => "Submitting",
+            Part::Card => "Graphics card",
+        }
+    }
+}
+
+impl Work {
+    pub fn of(&self, part: Part) -> f32 {
+        match part {
+            Part::Console => (self.ran - self.blocked_ms - self.files_ms).max(0.0),
+            Part::Files => self.files_ms,
+            Part::Drawing => self.drawing_ms,
+            Part::Submitting => self.submitting_ms,
+            Part::Card => self.card_ms,
+        }
+    }
+
+    pub fn busiest(&self) -> Part {
+        Part::ALL.into_iter().max_by(|&a, &b| self.of(a).total_cmp(&self.of(b))).unwrap()
+    }
+
+    pub fn mean<'a>(frames: impl Iterator<Item = &'a Frame>) -> Work {
+        let (mut n, mut s) = (0u32, Work::default());
+        for f in frames {
+            let w = &f.work;
+            n += 1;
+            for (to, from) in [
+                (&mut s.ran, w.ran),
+                (&mut s.waited, w.waited),
+                (&mut s.shader_ms, w.shader_ms),
+                (&mut s.blocked_ms, w.blocked_ms),
+                (&mut s.drawing_ms, w.drawing_ms),
+                (&mut s.submitting_ms, w.submitting_ms),
+                (&mut s.card_ms, w.card_ms),
+                (&mut s.files_ms, w.files_ms),
+            ] {
+                *to += from;
+            }
+        }
+        let k = 1.0 / n.max(1) as f32;
+        Work {
+            ran: k * s.ran,
+            waited: k * s.waited,
+            shader_ms: k * s.shader_ms,
+            blocked_ms: k * s.blocked_ms,
+            drawing_ms: k * s.drawing_ms,
+            submitting_ms: k * s.submitting_ms,
+            card_ms: k * s.card_ms,
+            files_ms: k * s.files_ms,
+            ..s
+        }
+    }
+}
+
+/// What decides how many frames there are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Verdict {
+    /// Too few frames to tell.
+    Unknown,
+    /// As many as the display takes, or an even part of them.
+    Steady(u32),
+    /// This works for nearly all of a frame.
+    Limit(Part),
+    /// The console waits for the drawing, though none of the parts is busy all
+    /// the time: they take turns.
+    Turns,
+    /// Nothing measured here. The game may want no more.
+    Game,
+}
+
+impl Verdict {
+    /// `speed` is the console's, or 0 if that is not known.
+    pub fn of(shown: &Summary, w: &Work, speed: f32) -> Verdict {
+        if shown.frames < 10 {
+            return Verdict::Unknown;
+        }
+        let refreshes = (shown.median * 60.0 / 1000.0).round().clamp(1.0, 4.0);
+        let rate = 60.0 / refreshes;
+        let near = |fps: f32| (fps / rate - 1.0).abs() < 0.05;
+        // A slow console can happen to make 30 pictures a second as well.
+        let slow = speed > 0.0 && speed < 0.95;
+        if !slow && near(fps(shown.median)) && near(shown.fps) {
+            return Verdict::Steady(rate as u32);
+        }
+        let frame = 1000.0 / shown.fps;
+        let busiest = w.busiest();
+        if w.of(busiest) >= 0.9 * frame {
+            Verdict::Limit(busiest)
+        } else if w.blocked_ms >= 0.25 * frame {
+            Verdict::Turns
+        } else {
+            Verdict::Game
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +185,7 @@ pub struct Meter {
     pub sound: VecDeque<(Instant, SoundState)>,
     work: Work,
     last: Option<Instant>,
-    seen: [u64; 5],
+    seen: [u64; 7],
     timings: Option<Arc<Timings>>,
 }
 
@@ -90,7 +207,7 @@ pub fn fps(ms: f32) -> f32 {
 }
 
 /// A frame that a player notices: much longer than the usual one.
-fn hitch(ms: f32, median: f32) -> bool {
+pub fn hitch(ms: f32, median: f32) -> bool {
     ms > 1.5 * median && ms > median + 4.0
 }
 
@@ -128,8 +245,16 @@ impl Meter {
         *self = Meter { timings: self.timings.take(), seen: self.seen, ..Default::default() };
     }
 
-    pub fn ran(&mut self, ran: Duration, compiled: u64) {
+    /// The time it stood still belongs to no picture.
+    pub fn resumed(&mut self) {
+        self.last = None;
+        self.made.clear();
+    }
+
+    /// `files` is the part of it that ran the drives' commands.
+    pub fn ran(&mut self, ran: Duration, files: Duration, compiled: u64) {
         self.work.ran += millis(ran);
+        self.work.files_ms += millis(files);
         self.work.compiled += compiled as u32;
     }
 
@@ -154,26 +279,29 @@ impl Meter {
         let now = Instant::now();
         let mut work = std::mem::take(&mut self.work);
         if let Some(t) = &self.timings {
-            let new = [&t.pipelines, &t.pipeline_nanos, &t.blocked_nanos, &t.drawing_nanos, &t.card_nanos].map(|n| n.load(Relaxed));
-            let d: [u64; 5] = std::array::from_fn(|i| new[i].saturating_sub(self.seen[i]));
+            let new =
+                [&t.pipelines, &t.left_out, &t.pipeline_nanos, &t.blocked_nanos, &t.drawing_nanos, &t.submitting_nanos, &t.card_nanos]
+                    .map(|n| n.load(Relaxed));
+            let [shaders, left_out, nanos @ ..]: [u64; 7] = std::array::from_fn(|i| new[i].saturating_sub(self.seen[i]));
             self.seen = new;
-            work.shaders = d[0] as u32;
-            [work.shader_ms, work.blocked_ms, work.drawing_ms, work.card_ms] = [d[1], d[2], d[3], d[4]].map(|n| n as f32 / 1e6);
+            (work.shaders, work.left_out) = (shaders as u32, left_out as u32);
+            [work.shader_ms, work.blocked_ms, work.drawing_ms, work.submitting_ms, work.card_ms] = nanos.map(|n| n as f32 / 1e6);
         }
         if let Some(last) = self.last.replace(now) {
             push(&mut self.shown, Frame { at: now, ms: millis(now - last), work });
         }
     }
 
+    /// The time between the pictures that were shown.
+    pub fn summary(&self, from: Instant) -> Summary {
+        Summary::of(self.shown.iter().rev().take_while(|f| f.at >= from).map(|f| f.ms))
+    }
+
     /// The time between pictures: shown, made, and by the console's clock.
-    pub fn summaries(&self, from: Instant) -> [Summary; 3] {
+    fn summaries(&self, from: Instant) -> [Summary; 3] {
         let made: Vec<Made> = self.made.iter().filter(|m| m.at >= from).copied().collect();
         let gaps = |f: &dyn Fn(&Made, &Made) -> f32| Summary::of(made.windows(2).map(|w| f(&w[0], &w[1])));
-        [
-            Summary::of(self.shown.iter().filter(|f| f.at >= from).map(|f| f.ms)),
-            gaps(&|a, b| millis(b.at - a.at)),
-            gaps(&|a, b| (b.console - a.console) as f32 / TICKS),
-        ]
+        [self.summary(from), gaps(&|a, b| millis(b.at - a.at)), gaps(&|a, b| (b.console - a.console) as f32 / TICKS)]
     }
 
     /// The console's time over real time.
@@ -218,31 +346,47 @@ impl Meter {
             delays.p99,
             delays.worst
         );
-        let mean = |f: &dyn Fn(&Work) -> f32| self.shown.iter().map(|x| f(&x.work)).sum::<f32>() / self.shown.len() as f32;
+        let w = Work::mean(self.shown.iter());
         let _ = writeln!(
             s,
-            "a frame: console {:.1} ms, of it {:.1} behind the drawing thread; drawing thread {:.1} ms, graphics card {:.1} ms",
-            mean(&|w| w.ran),
-            mean(&|w| w.blocked_ms),
-            mean(&|w| w.drawing_ms),
-            mean(&|w| w.card_ms)
+            "a frame: console {:.1} ms, of it {:.1} behind the drawing thread and {:.1} for the drives' files; drawing thread {:.1} ms, submitting thread {:.1} ms, graphics card {:.1} ms",
+            w.ran, w.blocked_ms, w.files_ms, w.drawing_ms, w.submitting_ms, w.card_ms
         );
+        let _ = writeln!(s, "{}", self.verdict(&all[0], &w, self.speed(from)));
+        let (missing, shaders) = self.shown.iter().fold((0, 0), |n, f| (n.0 + f.work.left_out, n.1 + f.work.shaders));
+        if shaders > 0 || missing > 0 {
+            let _ = writeln!(s, "{shaders} new shaders, {missing} draws left out while theirs were built");
+        }
         let mut late: Vec<&Frame> = self.shown.iter().filter(|f| hitch(f.ms, all[0].median)).collect();
         late.sort_by(|a, b| b.ms.total_cmp(&a.ms));
         for f in late.iter().take(12) {
-            let _ = writeln!(s, "  {:.1} ms at {:.2} s: {}", f.ms, (f.at - from).as_secs_f32(), cause(f));
+            let at = (f.at - from).as_secs_f32();
+            let _ = writeln!(s, "  {:.1} ms at {at:.2} s: {}: {}", f.ms, f.cause(all[0].median), f.details());
         }
         s
     }
 
+    fn verdict(&self, shown: &Summary, w: &Work, speed: f32) -> String {
+        match Verdict::of(shown, w, speed) {
+            Verdict::Unknown => "too few frames to tell what the limit is".into(),
+            Verdict::Steady(rate) => format!("holds {rate} fps; the busiest part is: {}", w.busiest().name()),
+            Verdict::Limit(part) => format!("the limit is: {}", part.name()),
+            Verdict::Turns => "the console and the drawing wait for each other".into(),
+            Verdict::Game => "nothing measured here is the limit".into(),
+        }
+    }
+
     pub fn csv(&self) -> String {
-        let mut s = String::from("series,seconds,ms,ran,waited,shaders,shader_ms,blocked_ms,compiled,drawing_ms,card_ms\n");
+        let mut s = String::from(
+            "series,seconds,ms,ran,waited,shaders,shader_ms,blocked_ms,compiled,drawing_ms,card_ms,submitting_ms,files_ms,left_out\n",
+        );
+        let none = ",".repeat(11);
         let Some(from) = self.shown.front().map(|f| f.at) else { return s };
         for f in &self.shown {
             let w = &f.work;
             let _ = writeln!(
                 s,
-                "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{},{:.2},{:.2}",
+                "shown,{:.4},{:.2},{:.2},{:.2},{},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{}",
                 (f.at - from).as_secs_f32(),
                 f.ms,
                 w.ran,
@@ -252,20 +396,23 @@ impl Meter {
                 w.blocked_ms,
                 w.compiled,
                 w.drawing_ms,
-                w.card_ms
+                w.card_ms,
+                w.submitting_ms,
+                w.files_ms,
+                w.left_out
             );
         }
         for (a, b) in self.made.iter().zip(self.made.iter().skip(1)) {
-            let _ = writeln!(s, "made,{:.4},{:.2},,,,,,,,", b.at.saturating_duration_since(from).as_secs_f32(), millis(b.at - a.at));
+            let _ = writeln!(s, "made,{:.4},{:.2}{none}", b.at.saturating_duration_since(from).as_secs_f32(), millis(b.at - a.at));
             let _ = writeln!(
                 s,
-                "console,{:.4},{:.2},,,,,,,,",
+                "console,{:.4},{:.2}{none}",
                 b.at.saturating_duration_since(from).as_secs_f32(),
                 (b.console - a.console) as f32 / TICKS
             );
         }
         for (at, x) in &self.sound {
-            let _ = writeln!(s, "sound,{:.4},{:.1},,,,,,,,", at.saturating_duration_since(from).as_secs_f32(), x.delay);
+            let _ = writeln!(s, "sound,{:.4},{:.1}{none}", at.saturating_duration_since(from).as_secs_f32(), x.delay);
         }
         s
     }
@@ -278,19 +425,52 @@ fn push<T>(q: &mut VecDeque<T>, x: T) {
     q.push_back(x);
 }
 
-fn cause(f: &Frame) -> String {
-    let w = &f.work;
-    let mut s = format!("ran {:.0} ms, waited {:.0} ms", w.ran, w.waited);
-    if w.shaders > 0 {
-        let _ = write!(s, ", {} shaders in {:.0} ms", w.shaders, w.shader_ms);
+impl Frame {
+    /// Why it took so much longer than the usual `median`.
+    pub fn cause(&self, median: f32) -> String {
+        let w = &self.work;
+        let much = 0.4 * (self.ms - median);
+        // These two hold up all the others, which then look busy or idle.
+        if w.shader_ms >= much {
+            let s = if w.shaders == 1 { "" } else { "s" };
+            return format!("Waited {:.0} ms for {} new shader{s}", w.shader_ms, w.shaders);
+        }
+        if w.files_ms >= much {
+            return format!("The drives' files took {:.0} ms", w.files_ms);
+        }
+        let part = w.busiest();
+        let ms = w.of(part);
+        if ms < 0.6 * self.ms {
+            return if w.waited >= much {
+                format!("The console had nothing to do for {:.0} ms", w.waited)
+            } else {
+                "No single part took that long".into()
+            };
+        }
+        match part {
+            Part::Console if w.compiled >= 100 => format!("The console took {ms:.0} ms, with {} new pieces of code", w.compiled),
+            _ => format!("{} took {ms:.0} ms", part.name()),
+        }
     }
-    if w.blocked_ms > 1.0 {
-        let _ = write!(s, ", {:.0} ms behind the graphics card", w.blocked_ms);
+
+    fn details(&self) -> String {
+        let w = &self.work;
+        let mut s = format!("ran {:.0} ms, waited {:.0} ms", w.ran, w.waited);
+        let _ = write!(s, ", drew {:.0} ms, submitted {:.0} ms, card {:.0} ms", w.drawing_ms, w.submitting_ms, w.card_ms);
+        if w.shaders > 0 {
+            let _ = write!(s, ", {} shaders in {:.0} ms", w.shaders, w.shader_ms);
+        }
+        if w.blocked_ms > 1.0 {
+            let _ = write!(s, ", {:.0} ms behind the graphics card", w.blocked_ms);
+        }
+        if w.files_ms > 1.0 {
+            let _ = write!(s, ", {:.0} ms for the drives' files", w.files_ms);
+        }
+        if w.compiled > 0 {
+            let _ = write!(s, ", {} pieces of code recompiled", w.compiled);
+        }
+        s
     }
-    if w.compiled > 0 {
-        let _ = write!(s, ", {} pieces of code recompiled", w.compiled);
-    }
-    s
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -311,108 +491,64 @@ impl Panel {
     }
 }
 
-const GOOD: Color32 = Color32::from_rgb(0x4f, 0xc3, 0xb5);
-const FAIR: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
-const BAD: Color32 = Color32::from_rgb(0xe0, 0x5d, 0x4f);
-const TEXT: Color32 = Color32::from_rgb(0xe4, 0xe1, 0xda);
-const DIM: Color32 = Color32::from_rgb(0x9a, 0x98, 0x92);
-
-fn rate(ok: bool, fair: bool) -> Color32 {
-    if ok {
-        GOOD
-    } else if fair {
-        FAIR
-    } else {
-        BAD
-    }
-}
-
-/// Draw the panel at the top right of `area`.
-pub fn draw(p: &egui::Painter, area: egui::Rect, panel: Panel, meter: &Meter) {
-    if panel == Panel::Off {
-        return;
-    }
-    let from = Instant::now().checked_sub(SPAN).unwrap_or_else(Instant::now);
-    let [shown, _, console] = meter.summaries(from);
-    let speed = 100.0 * meter.speed(from);
-    let sound = meter.sound.back().map(|x| x.1).unwrap_or_default();
-    let full = panel == Panel::Full;
-    let size = if full { vec2(330.0, 262.0) } else { vec2(330.0, 50.0) };
-    let r = egui::Rect::from_min_size(pos2(area.right() - size.x - 10.0, area.top() + 10.0), size);
-    p.rect_filled(r, 6.0, Color32::from_black_alpha(205));
-    let label = |x: f32, y: f32, name: &str, value: String, col: Color32| {
-        let at = r.left_top() + vec2(x, y);
-        p.text(at, Align2::LEFT_TOP, name, FontId::proportional(10.0), DIM);
-        p.text(at + vec2(0.0, 12.0), Align2::LEFT_TOP, value, FontId::monospace(16.0), col);
-    };
-    let low = |ms: f32| rate(ms < 1.5 * shown.median, ms < 2.5 * shown.median);
-    label(12.0, 9.0, "FPS", format!("{:.0}", shown.fps), TEXT);
-    label(68.0, 9.0, "1% low", format!("{:.0}", fps(shown.p99)), low(shown.p99));
-    label(126.0, 9.0, "Frame", format!("{:.1} ms", shown.median), TEXT);
-    label(206.0, 9.0, "Speed", format!("{speed:.0}%"), rate(speed > 98.0, speed > 90.0));
-    label(262.0, 9.0, "Sound", format!("{:.0} ms", sound.delay), rate(sound.delay < 80.0, sound.delay < 160.0));
-    if !full {
-        return;
-    }
-    let graph = egui::Rect::from_min_size(r.left_top() + vec2(12.0, 58.0), vec2(306.0, 90.0));
-    p.rect_filled(graph, 3.0, Color32::from_white_alpha(10));
-    let top = (3.0 * shown.median).clamp(20.0, 120.0);
-    let y = |ms: f32| graph.bottom() - (ms / top).min(1.0) * graph.height();
-    for ms in [1000.0 / 60.0, 1000.0 / 30.0] {
-        if ms < top {
-            p.hline(graph.x_range(), y(ms), Stroke::new(1.0, Color32::from_white_alpha(40)));
-            p.text(pos2(graph.right() - 2.0, y(ms)), Align2::RIGHT_BOTTOM, format!("{:.0}", 1000.0 / ms), FontId::proportional(9.0), DIM);
-        }
-    }
-    let bars = 153usize;
-    let start = meter.shown.len().saturating_sub(bars);
-    for (i, f) in meter.shown.iter().skip(start).enumerate() {
-        let x = graph.left() + 2.0 * i as f32 + 1.0;
-        let col = if hitch(f.ms, shown.median) {
-            BAD
-        } else if f.ms > 1.25 * shown.median {
-            FAIR
-        } else {
-            GOOD
-        };
-        p.vline(x, y(f.ms)..=graph.bottom(), Stroke::new(1.5, col));
-    }
-    let recent: Vec<&Frame> = meter.shown.iter().filter(|f| f.at >= from).collect();
-    let n = recent.len().max(1) as f32;
-    let sum = |f: &dyn Fn(&Work) -> f32| recent.iter().map(|x| f(&x.work)).sum::<f32>();
-    let (ran, waited) = (sum(&|w| w.ran), sum(&|w| w.waited));
-    let worst = recent.iter().max_by(|a, b| a.ms.total_cmp(&b.ms));
-    let lines = [
-        format!("0.1% low {:.0}   worst {:.0} ms   hitches {} in 10 s", fps(shown.p999), shown.worst, shown.hitches),
-        format!("Game's own rate {:.0} fps, 1% low {:.0}", console.fps, fps(console.p99)),
-        format!("Emulator {:.1} ms a frame, {:.0}% busy", ran / n, 100.0 * ran / (ran + waited).max(0.1)),
-        format!(
-            "Shaders made {:.0} in {:.0} ms   code {:.0}",
-            sum(&|w| w.shaders as f32),
-            sum(&|w| w.shader_ms),
-            sum(&|w| w.compiled as f32)
-        ),
-        format!(
-            "Drawing {:.1} ms, card {:.1} ms, behind it {:.1} ms",
-            sum(&|w| w.drawing_ms) / n,
-            sum(&|w| w.card_ms) / n,
-            sum(&|w| w.blocked_ms) / n
-        ),
-        format!("Sound ran out {} times", sound.gaps),
-    ];
-    let mut y = graph.bottom() + 8.0;
-    for l in lines {
-        p.text(pos2(graph.left(), y), Align2::LEFT_TOP, l, FontId::monospace(11.0), TEXT);
-        y += 14.0;
-    }
-    if let Some(f) = worst.filter(|f| hitch(f.ms, shown.median)) {
-        p.text(pos2(graph.left(), y), Align2::LEFT_TOP, format!("Worst: {}", cause(f)), FontId::proportional(10.0), FAIR);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verdict(times: &[f32], work: Work) -> Verdict {
+        Verdict::of(&Summary::of(times.iter().copied()), &work, 1.0)
+    }
+
+    #[test]
+    fn a_console_that_is_too_slow_does_not_keep_step() {
+        let work = Work { ran: 33.0, ..Default::default() };
+        let half = Verdict::of(&Summary::of([33.3; 100].into_iter()), &work, 0.5);
+        assert_eq!(half, Verdict::Limit(Part::Console));
+    }
+
+    #[test]
+    fn a_pause_is_not_a_long_picture() {
+        let mut m = Meter::default();
+        m.show();
+        m.show();
+        m.resumed();
+        m.show();
+        assert_eq!(m.shown.len(), 1);
+        m.show();
+        assert_eq!(m.shown.len(), 2);
+    }
+
+    #[test]
+    fn the_limit_is_what_works_for_all_of_a_frame() {
+        let card = Work { ran: 12.0, card_ms: 21.0, ..Default::default() };
+        assert_eq!(verdict(&[22.0; 100], card), Verdict::Limit(Part::Card));
+        // The console's time holds its waits for the others.
+        let waits = Work { ran: 22.0, blocked_ms: 10.0, drawing_ms: 9.0, card_ms: 11.0, ..Default::default() };
+        assert_eq!(verdict(&[22.0; 100], waits), Verdict::Turns);
+        assert_eq!(verdict(&[22.0; 100], Work { ran: 8.0, ..Default::default() }), Verdict::Game);
+        assert_eq!(verdict(&[22.0; 5], card), Verdict::Unknown);
+    }
+
+    #[test]
+    fn a_game_that_keeps_step_with_the_display_has_no_limit() {
+        let busy = Work { ran: 33.0, ..Default::default() };
+        assert_eq!(verdict(&[33.3; 100], busy), Verdict::Steady(30));
+        assert_eq!(verdict(&[16.6; 100], busy), Verdict::Steady(60));
+        let hitches: Vec<f32> = (0..100).map(|i| if i == 50 { 90.0 } else { 33.3 }).collect();
+        assert_eq!(verdict(&hitches, busy), Verdict::Steady(30));
+        let uneven: Vec<f32> = (0..100).map(|i| if i % 4 == 0 { 50.0 } else { 33.3 }).collect();
+        assert_eq!(verdict(&uneven, Work { ran: 37.0, ..Default::default() }), Verdict::Limit(Part::Console));
+    }
+
+    #[test]
+    fn a_hitch_is_put_down_to_what_the_others_waited_for() {
+        let cause = |work| Frame { at: Instant::now(), ms: 50.0, work }.cause(16.0);
+        let shaders = Work { ran: 48.0, blocked_ms: 30.0, shaders: 3, shader_ms: 28.0, drawing_ms: 45.0, ..Default::default() };
+        assert_eq!(cause(shaders), "Waited 28 ms for 3 new shaders");
+        assert_eq!(cause(Work { ran: 48.0, files_ms: 30.0, ..Default::default() }), "The drives' files took 30 ms");
+        assert_eq!(cause(Work { ran: 48.0, ..Default::default() }), "Console took 48 ms");
+        assert_eq!(cause(Work { ran: 5.0, waited: 45.0, ..Default::default() }), "The console had nothing to do for 45 ms");
+    }
 
     #[test]
     fn lows_come_from_the_slowest_frames() {

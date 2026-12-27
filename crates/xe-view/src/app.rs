@@ -19,6 +19,7 @@ use crate::bar;
 use crate::console::{Console, Launch};
 use crate::input::{Controls, Input};
 use crate::job::{self, Picked};
+use crate::overlay::Overlay;
 use crate::remote::{Order, Remote};
 use crate::sound::Sound;
 use crate::step::Step;
@@ -82,6 +83,7 @@ pub struct App {
     toast: Option<Toast>,
     /// The last message of the emulator that was shown.
     told: Arc<str>,
+    overlay: Overlay,
     developer: bool,
     machine_inside: bool,
     /// Whether the bar stays over the picture.
@@ -128,6 +130,7 @@ impl App {
             by_eject: options.eject,
             toast: None,
             told: Arc::default(),
+            overlay: Overlay::default(),
             developer: options.developer,
             machine_inside: false,
             menu: false,
@@ -440,7 +443,7 @@ impl App {
         if self.console.cover.is_none()
             && let Some(m) = self.console.meter()
         {
-            crate::perf::draw(ui.painter(), rect.with_min_y(rect.top() + covered), self.options.stats, &m);
+            self.overlay.show(ui.painter(), rect.with_min_y(rect.top() + covered), self.options.stats, &m);
         }
         if self.console.shown_at.is_none() {
             self.starting(ui, rect);

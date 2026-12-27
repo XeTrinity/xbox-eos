@@ -638,7 +638,10 @@ impl Back {
         if let Err(coming) = pipe {
             let t = Instant::now();
             let built = match coming.try_recv() {
-                Err(TryRecvError::Empty) if d.optional => return,
+                Err(TryRecvError::Empty) if d.optional => {
+                    f.card.timings.left_out.fetch_add(1, Relaxed);
+                    return;
+                }
                 Err(TryRecvError::Empty) => coming.recv().ok(),
                 r => r.ok(),
             };
@@ -824,6 +827,7 @@ impl Submitter {
     }
 
     fn submit(&mut self, s: &mut Submission) {
+        let began = Instant::now();
         for (to, at, data) in s.writes.drain(..) {
             self.card.queue.write_buffer(&to, at as u64, &s.bytes[data]);
         }
@@ -855,6 +859,8 @@ impl Submitter {
         if let Some(done) = s.done.take() {
             done();
         }
+        // From here on it only waits for the card.
+        self.card.timings.submitting_nanos.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
         // A submission takes a little even without passes.
         self.unfinished.push_back((submission, s.passes + 1));
         let mut left: usize = self.unfinished.iter().map(|u| u.1).sum();

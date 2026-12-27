@@ -408,7 +408,12 @@ fn run(
         if let Some(c) = cmd {
             dirty = true;
             match c {
-                Cmd::Run => running = true,
+                Cmd::Run => {
+                    if !running {
+                        meter.lock().unwrap().resumed();
+                    }
+                    running = true;
+                }
                 Cmd::Pause => running = false,
                 Cmd::Step(n) => {
                     running = false;
@@ -482,7 +487,9 @@ fn run(
             };
             {
                 let mut m = meter.lock().unwrap();
-                m.ran(t0.elapsed(), s.m.jit.as_ref().map_or(0, |j| j.stats.compiled) - compiled);
+                let files = std::mem::take(&mut s.m.soc.hdd.host_nanos) + std::mem::take(&mut s.m.soc.dvd.host_nanos);
+                let compiled = s.m.jit.as_ref().map_or(0, |j| j.stats.compiled) - compiled;
+                m.ran(t0.elapsed(), Duration::from_nanos(files), compiled);
                 m.sound(heard);
                 for (at, console) in s.m.soc.gpu.flips.take().unwrap_or_default() {
                     m.made(Made { at, console });

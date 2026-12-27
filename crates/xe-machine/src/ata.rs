@@ -10,6 +10,8 @@
 //! interrupts (0x4 and 0x8, written back to clear) with their enables (0x10
 //! while nothing is connected, 0x20 while a drive is).
 
+use std::time::Instant;
+
 use crate::dma::Dma;
 use xe_state::State;
 
@@ -140,6 +142,9 @@ pub struct Port<U> {
     pub commands: u64,
     pub read_bytes: u64,
     pub written_bytes: u64,
+    /// Host time the commands took, which is mostly reading the file behind
+    /// the drive. Whoever wants to know takes it from here.
+    pub host_nanos: u64,
 }
 
 impl<U: Unit> Port<U> {
@@ -163,9 +168,17 @@ impl<U: Unit> Port<U> {
             commands: 0,
             read_bytes: 0,
             written_bytes: 0,
+            host_nanos: 0,
         };
         p.reset();
         p
+    }
+
+    fn timed<T>(&mut self, work: impl FnOnce(&mut U, &mut Task) -> T) -> T {
+        let began = Instant::now();
+        let done = work(&mut self.unit, &mut self.task);
+        self.host_nanos += began.elapsed().as_nanos() as u64;
+        done
     }
 
     fn reset(&mut self) {
@@ -286,7 +299,7 @@ impl<U: Unit> Port<U> {
             return self.reset();
         }
         self.task.error = 0;
-        let (reply, ticks) = self.unit.command(code, &mut self.task);
+        let (reply, ticks) = self.timed(|unit, task| unit.command(code, task));
         self.answer(reply, ticks);
     }
 
@@ -369,7 +382,7 @@ impl<U: Unit> Port<U> {
         self.status &= !DRQ;
         if self.phase == Phase::Packet {
             let cdb = self.data[..].try_into().unwrap();
-            let (reply, ticks) = self.unit.packet(&cdb, &mut self.task);
+            let (reply, ticks) = self.timed(|unit, task| unit.packet(&cdb, task));
             return self.answer(reply, ticks);
         }
         if self.pos < self.data.len() {
@@ -391,7 +404,7 @@ impl<U: Unit> Port<U> {
     fn arrived(&mut self) {
         self.written_bytes += self.data.len() as u64;
         let data = std::mem::take(&mut self.data);
-        let (reply, ticks) = self.unit.written(&data);
+        let (reply, ticks) = self.timed(|unit, _| unit.written(&data));
         self.answer(reply, ticks);
     }
 
@@ -505,6 +518,7 @@ impl<U: Unit> State for Port<U> {
             commands,
             read_bytes,
             written_bytes,
+            host_nanos: _,
         } = self;
         unit.save(w)?;
         task.save(w)?;
