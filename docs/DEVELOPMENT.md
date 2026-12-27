@@ -89,7 +89,9 @@ was. The start of the file has all options and tells how to describe a scene.
 - **Wrong picture:** `--renderers` tells which draws differ between the two renderers. If both draw the
   fault, it is not the graphics card's part. [GRAPHICS.md](GRAPHICS.md) has harmless differences.
 - **Slow, or sound that stutters:** `--speed` measures it in a window, and names what takes the time.
-  `--against DIR` measures another checkout in turn. The other runs say nothing about speed.
+  `--against DIR` measures another checkout in turn, and tells what got worse by more than chance.
+  "Same, give or take 5%" means that it cannot see less: add `--rounds`. The same code built in
+  another folder can differ by 2%. The other runs say nothing about speed.
 - A change to timing moves what is in the pictures and the sound without being wrong. Look at both,
   then approve the new ones with `--keep`.
 - It runs `target/release/xeos`, and `xe-view` for `--speed`: build them first.

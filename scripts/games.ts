@@ -7,7 +7,10 @@
 //   --keep       compare with what it is like now from here on
 //   --speed      measure frame times and sound in a window instead, one game at a time and as fast
 //                as the console was. Leave the computer alone meanwhile
-//   --against DIR  and those of another checkout in turn, for before and after
+//   --against DIR  and those of another checkout in turn, for before and after, and tell what got
+//                worse. That fails too
+//   --rounds N   with --against, how often to measure each, by default 4. More tell smaller
+//                differences apart
 //   --renderers  draw the first moment in software too, and tell which draws differ
 //   --fast       use more threads for one game. No run is like another then, so nothing is
 //                compared and no scene is made: only for a look
@@ -36,6 +39,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { deflateSync, inflateSync } from "node:zlib";
 import { $ } from "bun";
+import { compare } from "./speed";
 
 type Scene = { disc: string; way: string; start: number; press?: string; length: number; wrong?: string };
 type Picture = { width: number; height: number; rgba: Uint8Array };
@@ -47,6 +51,7 @@ const { values: options, positionals } = parseArgs({
     keep: { type: "boolean" },
     speed: { type: "boolean" },
     against: { type: "string" },
+    rounds: { type: "string", default: "4" },
     renderers: { type: "boolean" },
     fast: { type: "boolean" },
     make: { type: "boolean" },
@@ -57,6 +62,8 @@ const { values: options, positionals } = parseArgs({
 const speed = options.speed || options.against !== undefined;
 const jobs = Number(options.jobs);
 if (!Number.isInteger(jobs) || jobs < 1) fail("--jobs needs a number.");
+const rounds = options.against === undefined ? 1 : Number(options.rounds);
+if (!Number.isInteger(rounds) || (options.against !== undefined && rounds < 2)) fail("--rounds needs a number from 2.");
 if (options.fast && (options.keep || options.make)) fail("--fast goes with neither --keep nor --make: no other run would be like it.");
 if (speed && (options.keep || options.renderers || options.fast)) fail("--speed goes with none of --keep, --renderers and --fast.");
 if (options.renderers && options.keep) fail("--renderers does not play a whole scene, so there is nothing to keep.");
@@ -203,7 +210,9 @@ async function measure(name: string, lines: string[]) {
     const view = Bun.spawn(all, { cwd: dirname(user), stdout: "ignore", stderr: "pipe", timeout: 90_000 });
     const [code, error] = [await view.exited, (await new Response(view.stderr).text()).trim()];
     if (code || !existsSync(report)) throw new Error(error || `the window ended with ${view.signalCode ?? code}`);
-    return (await Bun.file(report).text()).trimEnd().split("\n");
+    const text = (await Bun.file(report).text()).trimEnd();
+    if (!/^shown +\d/m.test(text)) throw new Error(`it showed no pictures, see ${report}`);
+    return text.split("\n");
   };
   const report = (n: number, round: number) =>
     join(out, checkouts.length > 1 ? `${name}-speed-${n ? "other" : "this"}-${round}.txt` : `${name}-speed.txt`);
@@ -217,13 +226,21 @@ async function measure(name: string, lines: string[]) {
     await run(n, report(n, 1));
     await Bun.write(seen, which);
   }
+  const reports: string[][] = checkouts.map(() => []);
+  for (let round = 1; round <= rounds; round++) {
+    // Not always the same one first: a computer gets slower as it gets warm.
+    const order = [...checkouts.keys()];
+    for (const n of round % 2 ? order : order.reverse()) reports[n].push((await run(n, report(n, round))).join("\n"));
+  }
+  if (checkouts.length > 1) {
+    const { lines: changes, slower } = compare(reports[1], reports[0]);
+    if (slower) bad++;
+    lines.push(`${slower ? "SLOWER" : "not slower"} than ${checkouts[1]}, by ${rounds} runs of each`, ...changes);
+  }
   lines.push("fps of the pictures that were shown, that the game made, and by the console's own clock");
-  for (let round = 1; round <= (checkouts.length > 1 ? 2 : 1); round++) {
-    for (const [n, checkout] of checkouts.entries()) {
-      const file = report(n, round);
-      const text = await run(n, file);
-      lines.push(`${checkouts.length > 1 ? `${checkout}: ` : ""}${file}`, ...text.filter((l) => !/^ +[\d.]+ ms at/.test(l)));
-    }
+  for (const [n, checkout] of checkouts.entries()) {
+    const text = reports[n][0].split("\n").filter((l) => !/^ +[\d.]+ ms at/.test(l));
+    lines.push(`${checkouts.length > 1 ? `${checkout}: ` : ""}${report(n, 1)}`, ...text);
   }
 }
 
