@@ -6,6 +6,8 @@ use gilrs::{Axis, Button, Gilrs};
 use xe_boot::controls::{CONTROLS, Control, Does};
 use xe_boot::settings::Settings;
 
+use crate::guide;
+
 /// Everything the controller's report holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Controls {
@@ -58,6 +60,7 @@ pub struct Input {
     /// The gamepad used last.
     active: Option<gilrs::GamepadId>,
     bindings: Vec<Binding>,
+    guide: Box<dyn FnMut(f64) -> bool>,
 }
 
 impl Input {
@@ -68,7 +71,7 @@ impl Input {
             button: c.button(s).and_then(button),
             tapped: f64::NEG_INFINITY,
         };
-        Input { pads: Gilrs::new().ok(), active: None, bindings: CONTROLS.iter().map(bind).collect() }
+        Input { pads: Gilrs::new().ok(), active: None, bindings: CONTROLS.iter().map(bind).collect(), guide: guide::reader() }
     }
 
     /// The gamepad in use, or the first that is there.
@@ -81,8 +84,10 @@ impl Input {
     pub fn read(&mut self, ctx: &Context) -> Controls {
         let mut c = ctx.input(|i| {
             let mut c = Controls::default();
+            // Windows tells of this button to programs in the background too.
+            let guide = i.focused && (self.guide)(i.time);
             for b in &mut self.bindings {
-                if b.keys.iter().any(|&k| i.key_pressed(k)) {
+                if b.keys.iter().any(|&k| i.key_pressed(k)) || guide && b.button == Some(Button::Mode) {
                     b.tapped = i.time;
                 }
                 if i.time - b.tapped >= TAP && !b.keys.iter().any(|&k| i.key_down(k)) {
@@ -120,6 +125,9 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use eframe::egui;
     use xe_boot::controls;
 
@@ -129,7 +137,9 @@ mod tests {
     fn a_short_tap_lasts_long_enough_for_the_console() {
         let key = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
         let ctx = Context::default();
-        let mut input = Input { pads: None, ..Input::new(&Settings::default()) };
+        let guide = Rc::new(Cell::new(false));
+        let down = guide.clone();
+        let mut input = Input { pads: None, guide: Box::new(move |_| down.get()), ..Input::new(&Settings::default()) };
         let mut buttons = |time, events| {
             let mut read = 0;
             let raw = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
@@ -140,6 +150,36 @@ mod tests {
         assert_eq!(buttons(1.0, vec![key(true), key(false)]), a);
         assert_eq!(buttons(1.02, vec![]), a);
         assert_eq!(buttons(1.5, vec![]), 0);
+        guide.set(true);
+        assert_eq!(buttons(2.0, vec![]), xe_machine::pad::GUIDE);
+        guide.set(false);
+        assert_eq!(buttons(2.02, vec![]), xe_machine::pad::GUIDE);
+        assert_eq!(buttons(2.5, vec![]), 0);
+    }
+
+    fn with_guide_down(s: &Settings, focused: bool) -> Controls {
+        let mut input = Input { pads: None, guide: Box::new(|_| true), ..Input::new(s) };
+        let mut read = Controls::default();
+        let raw = egui::RawInput { focused, ..Default::default() };
+        let _ = Context::default().run_ui(raw, |ui| read = input.read(ui.ctx()));
+        read
+    }
+
+    #[test]
+    fn the_guide_button_reaches_the_console_only_while_its_window_is_in_front() {
+        let s = Settings::default();
+        assert_eq!(with_guide_down(&s, true), Controls { buttons: xe_machine::pad::GUIDE, ..Default::default() });
+        assert_eq!(with_guide_down(&s, false), Controls::default());
+    }
+
+    #[test]
+    fn the_guide_button_can_stand_for_another_control() {
+        let mut s = Settings::default();
+        Control::by_id("a").unwrap().set_button(&mut s, "Mode").unwrap();
+        assert_eq!(with_guide_down(&s, true).buttons, xe_machine::pad::A);
+        let mut s = Settings::default();
+        Control::by_id("rt").unwrap().set_button(&mut s, "Mode").unwrap();
+        assert_eq!(with_guide_down(&s, true), Controls { triggers: [0, 255], ..Default::default() });
     }
 
     #[test]

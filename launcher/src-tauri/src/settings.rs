@@ -123,6 +123,11 @@ pub fn open_home(home: State<'_, Home>) {
     shelf::open(&home.0);
 }
 
+#[tauri::command]
+pub fn open_game_bar_settings() {
+    shelf::open(Path::new("ms-settings:gaming-gamebar"));
+}
+
 /// A key or button: its name in the settings, and what to call it.
 #[derive(Serialize)]
 struct Named {
@@ -148,6 +153,7 @@ pub struct Controls {
     keys: BTreeMap<String, String>,
     /// The names of a gamepad's buttons in the order web pages have them.
     buttons: Vec<&'static str>,
+    game_bar: bool,
 }
 
 impl Controls {
@@ -165,6 +171,7 @@ impl Controls {
             changed: !(s.keys.is_empty() && s.buttons.is_empty()),
             keys: controls::keys().collect(),
             buttons: BUTTONS.iter().map(|b| b.0).collect(),
+            game_bar: cfg!(windows),
         }
     }
 }
