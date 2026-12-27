@@ -145,6 +145,8 @@ pub struct Port<U> {
     /// Host time the commands took, which is mostly reading the file behind
     /// the drive. Whoever wants to know takes it from here.
     pub host_nanos: u64,
+    /// The same for the longest of them.
+    pub host_longest: u64,
 }
 
 impl<U: Unit> Port<U> {
@@ -169,6 +171,7 @@ impl<U: Unit> Port<U> {
             read_bytes: 0,
             written_bytes: 0,
             host_nanos: 0,
+            host_longest: 0,
         };
         p.reset();
         p
@@ -177,7 +180,9 @@ impl<U: Unit> Port<U> {
     fn timed<T>(&mut self, work: impl FnOnce(&mut U, &mut Task) -> T) -> T {
         let began = Instant::now();
         let done = work(&mut self.unit, &mut self.task);
-        self.host_nanos += began.elapsed().as_nanos() as u64;
+        let took = began.elapsed().as_nanos() as u64;
+        self.host_nanos += took;
+        self.host_longest = self.host_longest.max(took);
         done
     }
 
@@ -519,6 +524,7 @@ impl<U: Unit> State for Port<U> {
             read_bytes,
             written_bytes,
             host_nanos: _,
+            host_longest: _,
         } = self;
         unit.save(w)?;
         task.save(w)?;

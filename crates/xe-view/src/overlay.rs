@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{Align2, Color32, FontId, Painter, Rect, Shape, Stroke, pos2, vec2};
 
+use crate::memory::Memory;
 use crate::perf::{Frame, Meter, Panel, Part, Summary, Verdict, Work, fps, hitch};
 use crate::theme::{BAD, CORNER, INK, LINE, WARN, bold, paint_text, title};
 
@@ -35,7 +36,13 @@ struct Figures {
     work: Work,
     left_out: u32,
     sound_delay: f32,
-    gaps: u32,
+    gaps: usize,
+    /// Most of them came as the console stood still, not as it was too slow.
+    stood_still: bool,
+    /// Megabytes a second from the drives, and their longest command.
+    reading: f32,
+    longest_file: f32,
+    memory: Memory,
     verdict: Verdict,
     hitch: Option<(Frame, String)>,
 }
@@ -47,6 +54,9 @@ impl Figures {
         let shown = meter.summary(from);
         let recent = || meter.shown.iter().rev().take_while(move |f| f.at >= from);
         let sound = meter.sound.iter().rev().take_while(|s| s.0 >= from);
+        let gaps = meter.gaps.iter().rev().take_while(|g| g.0 >= from);
+        let of_all = gaps.clone().count();
+        let seconds = recent().map(|f| f.ms).sum::<f32>() / 1e3;
         let (work, speed) = (Work::mean(recent()), meter.speed(from));
         let long = meter.shown.iter().rev().take_while(|f| f.at >= since(HITCH)).find(|f| hitch(f.ms, shown.median));
         Figures {
@@ -54,8 +64,12 @@ impl Figures {
             fps: meter.summary(since(Duration::from_secs(1))).fps,
             speed,
             left_out: recent().map(|f| f.work.left_out).sum(),
-            sound_delay: sound.clone().map(|s| s.1.delay).sum::<f32>() / sound.clone().count().max(1) as f32,
-            gaps: sound.clone().next().map_or(0, |s| s.1.gaps) - sound.last().map_or(0, |s| s.1.gaps),
+            sound_delay: sound.clone().map(|s| s.1.delay).sum::<f32>() / sound.count().max(1) as f32,
+            gaps: of_all,
+            stood_still: 2 * gaps.filter(|g| g.1).count() > of_all,
+            reading: if seconds > 0.0 { recent().map(|f| f.work.read_mb).sum::<f32>() / seconds } else { 0.0 },
+            longest_file: recent().map(|f| f.work.longest_file_ms).fold(0.0, f32::max),
+            memory: meter.memory,
             verdict: Verdict::of(&shown, &work, speed),
             hitch: long.map(|f| (*f, f.cause(shown.median))),
             shown,
@@ -66,7 +80,11 @@ impl Figures {
     /// The verdict in a word or two, a sentence, and what it rests on.
     fn verdict(&self) -> (String, String, String, Color32) {
         let part = self.work.busiest();
-        let share = format!("{} works {:.1} of the {:.1} ms", part.name(), self.work.of(part), 1000.0 / self.shown.fps);
+        let (name, ms) = match self.work.busiest_thread() {
+            Some((t, ms)) if part == Part::Console => (format!("CPU thread {t}"), ms),
+            _ => (part.name().into(), self.work.of(part)),
+        };
+        let share = format!("{name} works {ms:.1} of the {:.1} ms", 1000.0 / self.shown.fps);
         match self.verdict {
             Verdict::Unknown => ("Measuring".into(), "Measuring".into(), "There are too few frames so far".into(), DIM),
             Verdict::Steady(rate) => (format!("Holds {rate}"), format!("Holds {rate} FPS"), share, INK),
@@ -106,6 +124,10 @@ impl Overlay {
         if f.hitch.is_some() {
             sections.push((64.0, Box::new(|p, r| last_hitch(p, r, f, now))));
         }
+        if f.work.busiest_thread().is_some() {
+            sections.push((84.0, Box::new(|p, r| threads(p, r, &f.work))));
+        }
+        sections.push((124.0, Box::new(|p, r| amounts(p, r, f))));
         columns(p, area, &sections);
     }
 }
@@ -226,13 +248,45 @@ fn parts(p: &Painter, r: Rect, f: &Figures) {
 fn faults(p: &Painter, r: Rect, f: &Figures) {
     let color = if f.left_out > 0 { WARN } else { INK };
     row(p, r, r.top(), "Left out, 10 s", &format!("{} draws without shaders", f.left_out), color);
+    let why = if f.stood_still { "console stood still" } else { "console too slow" };
     let gaps = match f.gaps {
         0 => "no gaps".into(),
-        1 => "1 gap".into(),
-        n => format!("{n} gaps"),
+        1 => format!("1 gap: {why}"),
+        n => format!("{n} gaps: {why}"),
     };
     let color = if f.gaps > 0 { WARN } else { INK };
     row(p, r, r.top() + ROW, "Sound", &format!("{:.0} ms late, {gaps}", f.sound_delay), color);
+}
+
+fn threads(p: &Painter, r: Rect, w: &Work) {
+    const GAP: f32 = 8.0;
+    p.text(r.left_top(), Align2::LEFT_TOP, "CPU threads, ms", plain(13.0), DIM);
+    let commands = format!("graphics commands {:.1}", w.commands_ms);
+    p.text(r.right_top(), Align2::RIGHT_TOP, commands, plain(13.0), DIM);
+    let width = (r.width() + GAP) / w.threads.len() as f32;
+    for (n, ms) in w.threads.into_iter().enumerate() {
+        let left = r.left() + width * n as f32;
+        let track = Rect::from_min_size(pos2(left, r.top() + 26.0), vec2(width - GAP, 6.0));
+        p.rect_filled(track, 0.0, TRACK);
+        let share = (ms / (w.ran + w.waited).max(1.0)).min(1.0);
+        p.rect_filled(track.with_max_x(left + track.width() * share), 0.0, INK);
+        p.text(pos2(track.center().x, r.top() + 38.0), Align2::CENTER_TOP, format!("{ms:.1}"), bold(13.0), INK);
+    }
+}
+
+fn amounts(p: &Painter, r: Rect, f: &Figures) {
+    let size = |bytes: u64| if bytes == 0 { "–".into() } else { format!("{:.1} GB", bytes as f32 / (1u64 << 30) as f32) };
+    let (w, m) = (&f.work, &f.memory);
+    let rows = [
+        ("Drawn in a frame", format!("{:.0} draws, {:.0} passes", w.draws, w.passes)),
+        ("Sent to the card", format!("{:.1} MB a frame", w.sent_mb)),
+        ("Drives", format!("{:.1} MB/s, longest command {:.1} ms", f.reading, f.longest_file)),
+        ("Memory", size(m.program)),
+        ("Graphics memory", format!("{}, textures {}", size(m.card), size(m.textures))),
+    ];
+    for (n, (name, value)) in rows.iter().enumerate() {
+        row(p, r, r.top() + ROW * n as f32, name, value, INK);
+    }
 }
 
 fn last_hitch(p: &Painter, r: Rect, f: &Figures, now: Instant) {

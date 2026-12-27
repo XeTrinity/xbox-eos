@@ -53,6 +53,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use flate2::{CrcReader, CrcWriter};
 use pace::Pace;
 
+pub use parallel::Load;
 pub use soc::{Soc, Watch, phys};
 pub use xe_state::State;
 
@@ -167,6 +168,7 @@ pub struct Machine {
     pub ticks: u64,
     /// [`Machine::run`] also stops when `ticks` gets here.
     pub until: u64,
+    pub load: Load,
 }
 
 /// One recorded call.
@@ -331,6 +333,7 @@ impl Machine {
             stage_at: 0,
             ticks: 0,
             until: u64::MAX,
+            load: Load::default(),
         };
         for core in 0..THREADS / 2 {
             m.update_ctrl(core);
@@ -1103,4 +1106,4 @@ pub fn post_name(code: u8) -> &'static str {
 xe_state::state!(Machine {
     cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
-} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, code_cache, parallel, in_parallel, real_time, pace, entered, jit, jit_for, jit_stops, stage_at, ticks, until });
+} skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, code_cache, parallel, in_parallel, real_time, pace, entered, jit, jit_for, jit_stops, stage_at, ticks, until, load });

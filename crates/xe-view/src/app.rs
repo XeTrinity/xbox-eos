@@ -19,6 +19,7 @@ use crate::bar;
 use crate::console::{Console, Launch};
 use crate::input::{Controls, Input};
 use crate::job::{self, Picked};
+use crate::memory::Memory;
 use crate::overlay::Overlay;
 use crate::remote::{Order, Remote};
 use crate::sound::Sound;
@@ -84,6 +85,7 @@ pub struct App {
     /// The last message of the emulator that was shown.
     told: Arc<str>,
     overlay: Overlay,
+    measured: Instant,
     developer: bool,
     machine_inside: bool,
     /// Whether the bar stays over the picture.
@@ -131,6 +133,7 @@ impl App {
             toast: None,
             told: Arc::default(),
             overlay: Overlay::default(),
+            measured: Instant::now(),
             developer: options.developer,
             machine_inside: false,
             menu: false,
@@ -713,9 +716,16 @@ impl eframe::App for App {
         self.console.update(ctx, frame, &self.sound.queue);
         self.obey(ctx);
         self.sound.update();
+        let watched = self.options.bench.is_some() || self.options.stats != crate::perf::Panel::Off;
         if let Some(c) = &self.card {
-            let watched = self.options.bench.is_some() || self.options.stats != crate::perf::Panel::Off;
             c.timings.measure.store(watched, std::sync::atomic::Ordering::Relaxed);
+        }
+        if watched && self.measured.elapsed() > Duration::from_millis(500) {
+            self.measured = Instant::now();
+            let memory = Memory::now(self.card.as_ref());
+            if let Some(mut m) = self.console.meter() {
+                m.memory = memory;
+            }
         }
         if let (Some(b), Some(mut m)) = (&mut self.options.bench, self.console.meter()) {
             b.update(ctx, self.t0, &mut m);
