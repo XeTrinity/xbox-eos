@@ -25,6 +25,9 @@ pub enum Shape {
     Rectangle,
     Point,
     Line,
+    /// Nothing is drawn: a compute shader does what the vertices write to
+    /// memory.
+    Stream,
 }
 
 /// A pixel shader and what the state adds to it.
@@ -68,8 +71,13 @@ pub struct Depth {
     pub write_mask: u32,
 }
 
+pub enum Stages {
+    Draw(RenderPipeline),
+    Stream(ComputePipeline),
+}
+
 pub struct Pipeline {
-    pub pipeline: RenderPipeline,
+    pub stages: Stages,
     /// The layout of the textures and samplers.
     pub textures: BindGroupLayout,
 }
@@ -95,7 +103,7 @@ impl Builders {
         let shared = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 8);
         for n in 0..threads {
-            let (shared, d, common) = (shared.clone(), d.clone(), common_layout(d));
+            let (shared, d, common) = (shared.clone(), d.clone(), common_layouts(d));
             let work = move || {
                 loop {
                     let (key, vs, ps, done) = {
@@ -153,15 +161,14 @@ impl Drop for Builders {
 }
 
 /// What guest shaders reach through group 0: memory, the uniforms and the
-/// index list.
-pub fn common_layout(d: &Device) -> BindGroupLayout {
-    d.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("guest"),
-        entries: &[
-            storage_entry(0, ShaderStages::VERTEX, true),
-            uniform_entry(1, ShaderStages::VERTEX_FRAGMENT),
-            storage_entry(2, ShaderStages::VERTEX, true),
-        ],
+/// index list. First for draws, then for [`Shape::Stream`].
+pub fn common_layouts(d: &Device) -> [BindGroupLayout; 2] {
+    let (v, c) = (ShaderStages::VERTEX, ShaderStages::COMPUTE);
+    [(v, ShaderStages::VERTEX_FRAGMENT, true), (c, c, false)].map(|(first, all, read_only)| {
+        d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("guest"),
+            entries: &[storage_entry(0, first, read_only), uniform_entry(1, all), storage_entry(2, first, true)],
+        })
     })
 }
 
@@ -170,7 +177,8 @@ fn section(name: &str) -> &'static str {
 }
 
 pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -> String {
-    let mut s = String::from("enable clip_distances;\n");
+    let streams = key.shape == Shape::Stream;
+    let mut s = String::from(if streams { "" } else { "enable clip_distances;\n" });
     s += include_str!("formats.wgsl");
     s += include_str!("shader.wgsl");
     let arrays = [("vf", "vec4u", vs.vertex_fetches.len()), ("vt", "Texture", vs.textures.len()), ("pt", "Texture", ps.textures.len())];
@@ -179,8 +187,13 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     for (name, kind, n) in arrays.into_iter().chain([("vk", "vec4f", vs.constants.len()), ("pk", "vec4f", ps.constants.len())]) {
         let _ = writeln!(s, "{name}: array<{kind}, {}>,", n.max(1));
     }
-    s += "}\n@group(0) @binding(0) var<storage, read> mem: array<u32>;\n@group(0) @binding(1) var<uniform> u: Uniforms;\n\
-          @group(0) @binding(2) var<storage, read> list: array<u32>;\n";
+    s += "}\n@group(0) @binding(1) var<uniform> u: Uniforms;\n@group(0) @binding(2) var<storage, read> list: array<u32>;\n";
+    s += if streams {
+        "@group(0) @binding(0) var<storage, read_write> mem: array<atomic<u32>>;\nfn word(n: u32) -> u32 { return atomicLoad(&mem[n]); }\n"
+    } else {
+        "@group(0) @binding(0) var<storage, read> mem: array<u32>;\nfn word(n: u32) -> u32 { return mem[n]; }\nfn send() {}\n"
+    };
+    s += "var<private> m_at: vec4f; var<private> m_data: array<vec4f, 5>; var<private> m_has: u32;\n";
     let mut binding = 0;
     for (k, code, volumes) in [('v', vs, key.volumes[0]), ('p', ps, key.volumes[1])] {
         for (n, slot) in code.textures.iter().enumerate() {
@@ -194,17 +207,27 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
         }
     }
 
+    s += "var<private> v_index: f32; var<private> v_position: vec4f; var<private> v_misc: vec4f; var<private> killed: bool; var<private> p_depth: vec4f;\n";
+    for n in 0..16 {
+        let _ = writeln!(s, "var<private> vo{n}: vec4f; var<private> pi{n}: vec4f;");
+    }
+    s += "var<private> po0: vec4f; var<private> po1: vec4f; var<private> po2: vec4f; var<private> po3: vec4f;\n";
+    s += &vs.text;
+    s += "fn run(n: u32) {\nv_position = vec4f(0.0, 0.0, 0.0, 1.0); v_misc = vec4f();\n";
+    for n in 0..16 {
+        let _ = write!(s, "vo{n} = vec4f(); ");
+    }
+    s += "\nv_index = f32((n + u.index_offset) & 0xFFFFFFu);\nguest_v();\n}\n";
+    if streams {
+        return s + include_str!("encode.wgsl") + include_str!("stream.wgsl");
+    }
+
     let interps = key.pixels.map_or(0, |p| p.interps);
     let flat = key.pixels.map_or(0, |p| p.flat);
     let varyings: String = (0..interps)
         .map(|n| format!("@location({n}) {}i{n}: vec4f,\n", if flat >> n & 1 != 0 { "@interpolate(flat, first) " } else { "" }))
         .collect();
     let st = format!("@location({interps}) st: vec2f,\n");
-    s += "var<private> v_index: f32; var<private> v_position: vec4f; var<private> v_misc: vec4f; var<private> killed: bool; var<private> p_depth: vec4f;\n";
-    for n in 0..16 {
-        let _ = writeln!(s, "var<private> vo{n}: vec4f; var<private> pi{n}: vec4f;");
-    }
-    s += "var<private> po0: vec4f; var<private> po1: vec4f; var<private> po2: vec4f; var<private> po3: vec4f;\n";
     let each = |f: &dyn Fn(u32) -> String| (0..interps).map(f).collect::<String>();
     let _ = writeln!(
         s,
@@ -220,12 +243,6 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
         each(&|n| format!("a.i{n} * x + b.i{n} * y + c.i{n} * z, "))
     );
     let _ = writeln!(s, "const HAS_SIZE = {};", vs_exports >> export::POINT_SIZE & 1 != 0);
-    s += &vs.text;
-    s += "fn run(n: u32) {\nv_position = vec4f(0.0, 0.0, 0.0, 1.0); v_misc = vec4f();\n";
-    for n in 0..16 {
-        let _ = write!(s, "vo{n} = vec4f(); ");
-    }
-    s += "\nv_index = f32((n + u.index_offset) & 0xFFFFFFu);\nguest_v();\n}\n";
     s += include_str!("draw.wgsl").split("//#").next().unwrap();
     s += section(match key.shape {
         Shape::Polygon => "polygon",
@@ -233,6 +250,7 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
         Shape::Rectangle => "rectangle",
         Shape::Point => "point",
         Shape::Line => "line",
+        Shape::Stream => unreachable!(),
     });
     let Some(p) = key.pixels else { return s };
 
@@ -291,10 +309,12 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     s + if some { "return o;\n}\n" } else { "}\n" }
 }
 
-fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
+fn build(d: &Device, common: &[BindGroupLayout; 2], key: &Key, vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> Pipeline {
     let module = module(d, &text(key, &vs.0, &ps.0, vs.1, ps.1));
+    let streams = key.shape == Shape::Stream;
+    let first = if streams { ShaderStages::COMPUTE } else { ShaderStages::VERTEX };
     let mut entries = Vec::new();
-    for (visibility, code, volumes) in [(ShaderStages::VERTEX, &vs.0, key.volumes[0]), (ShaderStages::FRAGMENT, &ps.0, key.volumes[1])] {
+    for (visibility, code, volumes) in [(first, &vs.0, key.volumes[0]), (ShaderStages::FRAGMENT, &ps.0, key.volumes[1])] {
         let mut add = |ty| {
             entries.push(BindGroupLayoutEntry { binding: entries.len() as u32, visibility, ty, count: None });
         };
@@ -312,9 +332,20 @@ fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), 
     let textures = d.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &entries });
     let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[Some(common), Some(&textures)],
+        bind_group_layouts: &[Some(&common[streams as usize]), Some(&textures)],
         immediate_size: 0,
     });
+    if streams {
+        let pipeline = d.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("stream"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("stream"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        return Pipeline { stages: Stages::Stream(pipeline), textures };
+    }
     let targets = key.targets.map(|t| t.map(|(format, blend, write_mask)| ColorTargetState { format, blend, write_mask }));
     let count = targets.iter().rposition(|t| t.is_some()).map_or(0, |n| n + 1);
     let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
@@ -344,5 +375,5 @@ fn build(d: &Device, common: &BindGroupLayout, key: &Key, vs: (Arc<Code>, u64), 
         multiview_mask: None,
         cache: None,
     });
-    Pipeline { pipeline, textures }
+    Pipeline { stages: Stages::Draw(pipeline), textures }
 }

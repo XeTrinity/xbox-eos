@@ -828,6 +828,38 @@ fn loops_predicates_and_relative_constants() {
 }
 
 #[test]
+fn pixels_that_jump_apart_meet_again() {
+    both(|new| {
+        // Four times, r1 += c0 where u is zero and c1 elsewhere. Then a
+        // subroutine adds c2.
+        let exec = |at: u64| 1 << 44 | 1 << 12 | at;
+        let jump = 11u64 << 44;
+        let flow = [
+            cf(exec(6), 7 << 44 | 8),
+            cf(exec(7), jump | 1 << 14 | 6),
+            cf(exec(8), jump | 1 << 13 | 7),
+            cf(exec(9), 8 << 44 | 2),
+            cf(9 << 44 | 1 << 13 | 10, exec_end(11, 1, 0)),
+            cf(exec(10), 10 << 44),
+        ];
+        let zero = alu(1, 1, 15, false, 0b100, [0, 3, 0]);
+        let pred = [27 << 26 | 1 << 20 | 3 << 8, 1 << 6, TEMP << 29];
+        let add = |c| alu(0, 1, 15, false, 0b101, [1, c, 0]);
+        let mut s = new(32, 32);
+        s.ps = [&flow[..], &[zero, pred, add(0), add(1), add(2), mov(0, 1)]].concat().concat();
+        s.regs[0x4908] = 4;
+        for (n, c) in [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, 0.2, 1.0f32]].into_iter().enumerate() {
+            s.regs[0x4400 + 4 * n..][..4].copy_from_slice(&c.map(f32::to_bits));
+        }
+        let strip = |u: f32, x: f32| [[x - 0.5, -0.5, u, 1.0], [x + 14.5, -0.5, u, 1.0], [x + 14.5, 31.5, u, 1.0]];
+        s.draw(8, &strip(0.0, 0.0));
+        s.draw(8, &strip(0.25, 15.0));
+        let out = s.resolve(32, 32);
+        assert_eq!([out[0], out[14], out[15], out[29]], [0xFF33_0066, 0xFF33_0066, 0xFF33_6600, 0xFF33_6600], "software {}", s.software);
+    });
+}
+
+#[test]
 fn negating_a_constant_with_register_operation_negates_both() {
     both(|new| {
         // -c1.x - -r0.x, with c1.x = 0.2 and r0.x = 0.6, into every channel.
@@ -902,6 +934,334 @@ fn a_mini_fetch_reads_the_vertex_of_the_full_fetch_before_it() {
         s.r.draw(&s.regs, &[vs, s.ps.clone()], 6, Indices::Auto(4), &mut s.ram);
         let bare = s.resolve(32, 32).iter().filter(|&&v| v == 0).count();
         assert_eq!(bare, 0, "software {}", s.software);
+    });
+}
+
+const STREAM: u32 = 0x8_0000;
+
+/// Draw a point for each of `values`, with a shader that writes it to memory
+/// as element n of a stream and nothing else.
+fn export(s: &mut Scene, values: &[[f32; 4]], room: u32, format: u32, number: u32, endian: u32) {
+    s.vertices(values);
+    export_again(s, values.len() as u32, room, format, number, endian);
+}
+
+fn export_again(s: &mut Scene, count: u32, room: u32, format: u32, number: u32, endian: u32) {
+    export_to(s, STREAM, count, room, format, number, endian);
+}
+
+fn export_to(s: &mut Scene, at: u32, count: u32, room: u32, format: u32, number: u32, endian: u32) {
+    let stream = [1 << 30 | at >> 2, 0x4B00_0000, 0x4B0 << 20 | number << 16 | format << 8 | endian, 0x4B00_0000 | room];
+    s.regs[0x4000..0x4004].copy_from_slice(&stream);
+    s.regs[0x4004..0x4008].copy_from_slice(&[0f32, 1.0, 0.0, 0.0].map(f32::to_bits));
+    // Address 32 is constant 0 with the number of the vertex added to y.
+    let mut address = alu(11, 32, 15, true, 0b100, [0, 1, 0]);
+    address[1] = 0b01_10_11_00 << 16;
+    let position = alu(2, 62, 15, true, 0, [1, 1, 0]);
+    let vs = [
+        cf(12 << 44 | 3 << 41, exec_end(2, 5, 0b0101)),
+        cf(0, 0),
+        vfetch2(1, 4, 0, 0b111_111_001_000),
+        vfetch2(1, 4, 2, 0b001_000_111_111),
+        address,
+        mov(33, 1),
+        position,
+    ];
+    let (mask, mode) = (std::mem::take(&mut s.regs[0x2104]), std::mem::replace(&mut s.regs[0x2208], 4));
+    s.r.draw(&s.regs, &[vs.concat(), s.ps.clone()], 1, Indices::Auto(count), &mut s.ram);
+    (s.regs[0x2104], s.regs[0x2208]) = (mask, mode);
+}
+
+fn exported(s: &mut Scene, len: usize) -> Vec<u8> {
+    s.r.before_read(STREAM as usize, len, &mut s.ram);
+    s.ram[STREAM as usize..][..len].to_vec()
+}
+
+#[test]
+fn a_later_draw_reads_what_a_vertex_shader_wrote_to_memory() {
+    both(|new| {
+        let mut s = new(32, 32);
+        let corners = quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]);
+        export(&mut s, &corners, 4, 38, 7, 2);
+        s.regs[0x4800] = STREAM | 3;
+        s.regs[0x2208] = 4;
+        s.draw_again(6, 4);
+        s.regs[0x4800] = VERTS | 3;
+        let bare = s.resolve(32, 32).iter().filter(|&&v| v == 0).count();
+        assert_eq!(bare, 0, "software {}", s.software);
+        let want: Vec<u8> = corners.iter().flatten().flat_map(|v| v.to_be_bytes()).collect();
+        assert_eq!(exported(&mut s, 64), want, "software {}", s.software);
+    });
+}
+
+#[test]
+fn draws_that_write_to_memory_one_after_the_other_also_count_their_samples() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.regs[0x2104] = 0;
+        s.regs[0x2208] = 4;
+        s.regs[0x2200] = 2 | 7 << 4;
+        s.regs[0x2280] = 0x20_0020;
+        s.regs[0x4004..0x4008].copy_from_slice(&[0f32, 1.0, 0.0, 0.0].map(f32::to_bits));
+        s.vertices(&[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]);
+        let mut address = alu(11, 32, 15, true, 0b100, [0, 1, 0]);
+        address[1] = 0b01_10_11_00 << 16;
+        // -|r1| > c2, which is 0.
+        let mut position = alu(5, 62, 15, true, 0b100, [0x81, 2, 0]);
+        position[1] |= 1 << 26;
+        let vs = [
+            cf(12 << 44 | 3 << 41, exec_end(2, 5, 0b0101)),
+            cf(0, 0),
+            vfetch2(1, 4, 0, 0b111_111_001_000),
+            vfetch2(1, 4, 2, 0b001_000_111_111),
+            address,
+            alu(0, 33, 15, true, TEMP, [1, 1, 0]),
+            position,
+        ];
+        let start = passed(&mut s);
+        // Each doubles what the last one wrote.
+        for (from, to) in [(VERTS, STREAM), (STREAM, STREAM + 0x4000), (STREAM + 0x4000, STREAM + 0x8000)] {
+            s.regs[0x4800] = from | 3;
+            s.regs[0x4000..0x4004].copy_from_slice(&[1 << 30 | to >> 2, 0x4B00_0000, 0x4B07_2602, 0x4B00_0002]);
+            s.r.draw(&s.regs, &[vs.concat(), s.ps.clone()], 1, Indices::Auto(2), &mut s.ram);
+        }
+        let count = passed(&mut s).wrapping_sub(start);
+        // Two points of 4 by 4 pixels in a corner each time, of which a
+        // quarter shows.
+        assert_eq!(count, 3 * 2 * 4, "software {}", s.software);
+        let at = STREAM as usize + 0x8000;
+        s.r.before_read(at, 32, &mut s.ram);
+        let got: Vec<f32> = s.ram[at..at + 32].chunks(4).map(|b| f32::from_be_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(got, [8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0], "software {}", s.software);
+    });
+}
+
+/// The card may do such writes earlier, but not before a draw that reads what
+/// was there.
+#[test]
+fn a_draw_reads_memory_as_it_was_before_a_later_one_wrote_there() {
+    both(|new| {
+        let mut s = new(32, 32);
+        // Vertices to draw, or the first texel.
+        let corners = quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 0.0, 0.0]);
+        s.vertices(&[corners, [[1.0; 4]; 4], [[2.0; 4]; 4]].concat());
+        let k = [1 << 31 | 1 << 22 | 2, STREAM | 2 << 6 | 6, 7 << 13 | 7, 0o3210 << 1 | 2 << 23, 0, 1 << 9];
+        s.regs[0x4806..0x480C].copy_from_slice(&k);
+        s.ps = [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat();
+        let write = |s: &mut Scene, values: u32| {
+            s.regs[0x4800] = (VERTS + 64 * values) | 3;
+            export_again(s, 4, 4, 38, 7, 2);
+            s.regs[0x4800] = VERTS | 3;
+        };
+        // The first time its shaders and data go to the card in between.
+        for _ in 0..2 {
+            write(&mut s, 1);
+            s.draw_again(6, 4);
+            write(&mut s, 2);
+            assert_eq!(s.resolve(32, 32), [1f32.to_bits(); 32 * 32], "texture, software {}", s.software);
+            s.vertices(&corners);
+        }
+        s.regs[0x4807] = TEX | 2 << 6 | 6;
+        s.write(TEX, &[7; 0x100]);
+        for _ in 0..2 {
+            s.vertices(&corners);
+            write(&mut s, 0);
+            s.regs[0x4800] = STREAM | 3;
+            s.draw_again(6, 4);
+            write(&mut s, 2);
+            assert_eq!(s.resolve(32, 32), [0x0707_0707; 32 * 32], "vertices, software {}", s.software);
+        }
+    });
+}
+
+/// It is copied back ahead of time once the console has done that, and what
+/// another draw wrote in the meantime counts, not the copy.
+#[test]
+fn the_console_may_write_again_and_again_to_what_a_draw_has_written() {
+    both(|new| {
+        let mut s = new(32, 32);
+        for n in 0..4 {
+            let v = |k: u32| (10 * n + k) as f32;
+            export(&mut s, &[[v(1); 4], [v(2); 4]], 2, 38, 7, 2);
+            s.regs[0x2208] = 4;
+            s.draw(6, &quad(32.0, 32.0));
+            if n % 2 == 1 {
+                export(&mut s, &[[v(3); 4], [v(4); 4]], 2, 38, 7, 2);
+                s.draw(6, &quad(32.0, 32.0));
+            }
+            s.write(STREAM, &v(5).to_be_bytes());
+            let k = if n % 2 == 1 { 3 } else { 1 };
+            let want = [[v(5), v(k), v(k), v(k)], [v(k + 1); 4]];
+            let want: Vec<u8> = want.iter().flatten().flat_map(|v| v.to_be_bytes()).collect();
+            assert_eq!(exported(&mut s, 32), want, "round {n}, software {}", s.software);
+        }
+    });
+}
+
+/// Copies that nobody asks for make room for others at some point. One that
+/// has become too old by then does not count.
+#[test]
+fn an_old_copy_does_not_replace_what_a_later_draw_wrote() {
+    both(|new| {
+        for others in 253..=257 {
+            let mut s = new(32, 32);
+            s.ram = vec![0; 0x20_0000];
+            // The console wants to see this one, and writes where draws did.
+            s.resolve(32, 32);
+            export(&mut s, &[[1.0; 4]], 1, 38, 7, 2);
+            s.write(STREAM, &[0; 4]);
+
+            export_again(&mut s, 1, 1, 38, 7, 2);
+            for n in 1..=others {
+                export_to(&mut s, STREAM + 0x1000 * n, 1, 1, 38, 7, 2);
+            }
+            s.draw(6, &quad(32.0, 32.0));
+            export(&mut s, &[[2.0; 4]], 1, 38, 7, 2);
+            s.store(32, 32, 1 << 20 | 6 << 4, 6);
+            export_to(&mut s, STREAM + 0x1000, 1, 1, 38, 7, 2);
+            assert_eq!(exported(&mut s, 16), 2f32.to_be_bytes().repeat(4), "{others} others, software {}", s.software);
+        }
+    });
+}
+
+/// Particles are moved like this. Each is moved once, and is drawn where it
+/// was if it is drawn at the same time.
+#[test]
+fn vertices_may_be_written_over_what_they_were_read_from() {
+    both(|new| {
+        let mut s = new(32, 32);
+        let corners = quad(8.0, 8.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]);
+        s.vertices(&corners);
+        let stream = [1 << 30 | VERTS >> 2, 0x4B00_0000, 0x4B07_2602, 0x4B00_0004];
+        s.regs[0x4000..0x4004].copy_from_slice(&stream);
+        s.regs[0x4004..0x4008].copy_from_slice(&[0f32, 1.0, 0.0, 0.0].map(f32::to_bits));
+        let mut address = alu(11, 32, 15, true, 0b100, [0, 1, 0]);
+        address[1] = 0b01_10_11_00 << 16;
+        let vs = [
+            cf(exec_end(2, 6, 0b0101) & !(3 << 44) | 1 << 44, 12 << 44 | 3 << 41),
+            cf(exec_end(8, 1, 0), 0),
+            vfetch2(1, 4, 0, 0b101_100_001_000),
+            vfetch2(2, 4, 0, 0b111_111_001_000),
+            mov(62, 1),
+            mov(0, 1),
+            address,
+            alu(0, 33, 15, true, TEMP, [2, 2, 0]),
+            mov(0, 1),
+        ];
+        s.regs[0x2208] = 4;
+        s.r.draw(&s.regs, &[vs.concat(), s.ps.clone()], 6, Indices::Auto(4), &mut s.ram);
+        s.r.before_read(VERTS as usize, 64, &mut s.ram);
+        let got: Vec<f32> = s.ram[VERTS as usize..][..64].as_chunks::<4>().0.iter().map(|b| f32::from_be_bytes(*b)).collect();
+        for (n, [x, y, ..]) in corners.iter().enumerate() {
+            assert_eq!(got[4 * n..][..2], [2.0 * x, 2.0 * y], "vertex {n}, software {}", s.software);
+        }
+        let drawn = s.resolve(32, 32).iter().filter(|&&v| v != 0).count();
+        assert_eq!(drawn, 64, "software {}", s.software);
+    });
+}
+
+/// Two corners come from a draw, two from the console, which writes them to
+/// the same page afterwards.
+#[test]
+fn a_page_may_hold_vertices_from_a_shader_and_from_the_console() {
+    both(|new| {
+        let mut s = new(32, 32);
+        let corners = quad(32.0, 32.0).map(|[x, y, ..]| [x, y, 1.0, 1.0]);
+        export(&mut s, &corners[..2], 2, 38, 7, 2);
+        let bytes = |v: &[[f32; 4]]| -> Vec<u8> { v.iter().flatten().flat_map(|v| v.to_be_bytes()).collect() };
+        s.r.before_write(STREAM as usize + 32, 32, &mut s.ram);
+        s.ram[STREAM as usize + 32..][..32].copy_from_slice(&bytes(&corners[2..]));
+        s.regs[0x4800] = STREAM | 3;
+        s.regs[0x2208] = 4;
+        s.draw_again(6, 4);
+        s.regs[0x4800] = VERTS | 3;
+        let bare = s.resolve(32, 32).iter().filter(|&&v| v == 0).count();
+        assert_eq!(bare, 0, "software {}", s.software);
+        assert_eq!(exported(&mut s, 64), bytes(&corners), "software {}", s.software);
+    });
+}
+
+#[test]
+fn values_go_to_memory_in_the_format_of_the_stream() {
+    both(|new| {
+        let v = [[1.0, -1.0, 0.5, -2.0], [0.0, 0.25, -0.5, 1.0]];
+        let cases: [(u32, u32, u32, &[u8]); 8] = [
+            // Four half floats, bytes swapped in pairs.
+            (32, 7, 1, &[0x3C, 0, 0xBC, 0, 0x38, 0, 0xC0, 0, 0, 0, 0x34, 0, 0xB8, 0, 0x3C, 0]),
+            // The same as fractions of 32767.
+            (26, 1, 1, &[0x7F, 0xFF, 0x80, 1, 0x40, 0, 0x80, 1, 0, 0, 0x20, 0, 0xC0, 0, 0x7F, 0xFF]),
+            // Fractions of 65535: no sign.
+            (26, 0, 1, &[0xFF, 0xFF, 0, 0, 0x80, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0xFF, 0xFF]),
+            // Whole numbers.
+            (26, 3, 1, &[0, 1, 0xFF, 0xFF, 0, 1, 0xFF, 0xFE, 0, 0, 0, 0, 0xFF, 0xFF, 0, 1]),
+            (6, 0, 2, &[0, 0x80, 0, 0xFF, 0xFF, 0, 0x40, 0]),
+            (7, 1, 2, &[0xD0, 0x08, 0x05, 0xFF, 0x70, 0x02, 0x00, 0x00]),
+            // Two elements in a word.
+            (10, 0, 0, &[0xFF, 0, 0, 0x40]),
+            (37, 7, 4, &[0xBF, 0x80, 0, 0, 0x3F, 0x80, 0, 0, 0x3E, 0x80, 0, 0, 0, 0, 0, 0]),
+        ];
+        for (format, number, endian, want) in cases {
+            let mut s = new(32, 32);
+            export(&mut s, &v, 2, format, number, endian);
+            let got = exported(&mut s, want.len() + 4);
+            assert_eq!(got, [want, &[0; 4]].concat(), "format {format}, number {number}, software {}", s.software);
+        }
+    });
+}
+
+#[test]
+fn a_vertex_may_write_to_several_streams() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.regs[0x2104] = 0;
+        s.regs[0x2208] = 4;
+        for (c, at) in [(0, STREAM), (2, STREAM + 0x4000)] {
+            let stream = [1 << 30 | at >> 2, 0x4B00_0000, 0x4B07_2600, 0x4B00_0004];
+            s.regs[0x4000 + 4 * c..][..4].copy_from_slice(&stream);
+        }
+        for (c, each) in [(1, 1.0f32), (3, 2.0)] {
+            s.regs[0x4001 + 4 * c] = each.to_bits();
+        }
+        let address = |each, stream| {
+            let mut w = alu(11, 32, 15, true, 0b100, [0, each, stream]);
+            w[1] = 0b01_10_11_00 << 16;
+            w
+        };
+        let memory = 12 << 44 | 3 << 41;
+        let vs = [
+            cf(memory, 1 << 44 | 2 << 12 | 2),
+            cf(memory, exec_end(4, 3, 0)),
+            // Element n is the number of the vertex.
+            address(1, 0),
+            mov(33, 0),
+            // Element 2n is constant 1, and the one after it the number.
+            address(3, 2),
+            alu(2, 33, 15, true, 0, [1, 1, 0]),
+            mov(34, 0),
+        ];
+        s.r.draw(&s.regs, &[vs.concat(), s.ps.clone()], 1, Indices::Auto(2), &mut s.ram);
+        for (at, want) in [(0, &[[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]][..]), (0x4000, &[[0.0, 1.0], [0.0, 0.0], [0.0, 1.0], [1.0, 0.0]])] {
+            for (n, want) in want.iter().enumerate() {
+                let at = STREAM as usize + at + 16 * n;
+                s.r.before_read(at, 8, &mut s.ram);
+                let got = [0, 4].map(|c| f32::from_le_bytes(s.ram[at + c..][..4].try_into().unwrap()));
+                assert_eq!(got, *want, "element {n} at {at:#x}, software {}", s.software);
+            }
+        }
+    });
+}
+
+#[test]
+fn nothing_is_written_past_the_end_of_a_stream() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.write(STREAM, &[0x55; 64]);
+        export(&mut s, &[[1.0; 4]; 4], 2, 38, 7, 0);
+        assert_eq!(exported(&mut s, 64)[32..], [0x55; 32], "software {}", s.software);
+        // Memory the card has newest is not lost where a processor writes.
+        s.write(STREAM + 8, &[7; 4]);
+        let got = exported(&mut s, 32);
+        assert_eq!((&got[..4], &got[8..12]), (&1f32.to_le_bytes()[..], &[7; 4][..]), "software {}", s.software);
     });
 }
 

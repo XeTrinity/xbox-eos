@@ -97,6 +97,10 @@ impl Graphics {
                 self.sync(ram);
                 t.start(ram, &self.soft.edram);
             }
+            if let Some(h) = &mut self.host {
+                // It records whole pages.
+                h.settle_parts(ram);
+            }
             t.draw(regs, code, prim, &indices, ram);
             self.trace = Some(t);
         }
@@ -107,7 +111,7 @@ impl Graphics {
             self.enter_software(ram);
             self.soft.draw(regs, code, prim, indices, ram);
             if let Some(t) = &mut self.trace {
-                t.drawn(regs, code, ram);
+                t.drawn(regs, code, &self.soft.stored, ram);
             }
             return;
         }
@@ -165,7 +169,7 @@ impl Graphics {
     pub fn before_read(&mut self, at: usize, len: usize, ram: &mut [u8]) {
         if let Some(h) = &mut self.host {
             h.collect(at, len, ram);
-            if h.pages().pending(at, len) {
+            if h.pages().lacking(at, len) {
                 h.settle_range(at, len, ram);
             }
         }
@@ -178,8 +182,8 @@ impl Graphics {
             && h.pages().watched(at, len)
         {
             h.collect(at, len, ram);
-            if h.pages().pending(at, len) {
-                h.settle(ram);
+            if h.pages().lacking(at, len) {
+                h.reclaim(at, len, ram);
             }
             h.pages_mut().written(at, len);
         }

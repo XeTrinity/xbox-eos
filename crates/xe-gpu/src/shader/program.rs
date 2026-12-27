@@ -291,6 +291,7 @@ impl Builder {
         let simple = a.src.iter().all(|s| s.rel == Rel::None)
             && !a.vdst_rel
             && !a.sdst_rel
+            && !(a.export && export::MEMORY.contains(&(a.vdst as usize)))
             && matches!(a.vop, 0..=17 | 19 | 28)
             && matches!(a.sop, 0..=3 | 5..=22 | 25 | 26 | 40 | 42..=50);
         if !simple {
