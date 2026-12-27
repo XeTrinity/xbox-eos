@@ -60,7 +60,10 @@ pub fn identity(w: &[u32; 6]) -> [u32; 6] {
 fn host_format(t: &Texture) -> TextureFormat {
     let widths = format::widths(t.format);
     let small = widths[0] != 0 && widths.iter().all(|&n| n <= 8) || matches!(t.format, 0 | 1 | 15 | 58 | 61);
-    if t.signs == [0; 4] && !t.integer && small {
+    // DXN and DXT5A have values between two of 8 bits. The other compressed
+    // formats do too, but get rounded to take half the memory.
+    let between = matches!(t.format, 49 | 59);
+    if t.signs == [0; 4] && !t.integer && small && !between {
         return TextureFormat::Rgba8Unorm;
     }
     if matches!(t.format, 22 | 23 | 33..=38) || widths.iter().any(|&n| n > 11) {

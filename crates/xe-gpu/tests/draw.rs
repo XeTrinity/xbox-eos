@@ -216,6 +216,26 @@ fn components_a_texture_lacks_repeat_its_last_one() {
     });
 }
 
+/// Halo 4 keeps dim light like this and makes it brighter in the shader.
+#[test]
+fn compressed_channels_have_values_between_those_of_8_bits() {
+    both(|new| {
+        for format in [59, 49] {
+            let mut s = new(8, 8);
+            // From 1 to 0, with every texel four sevenths of the way up.
+            let block = 1u64 | 0o4_444_444_444_444_444 << 16;
+            s.write(TEX, &block.to_le_bytes().repeat(0x200));
+            let k = [1 << 31 | 1 << 22 | 2, TEX | format, 7 << 13 | 7, 0o3210 << 1, 0, 1 << 9];
+            s.regs[0x4806..0x480C].copy_from_slice(&k);
+            s.regs[0x2001] = 7 << 16;
+            s.ps = [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat();
+            s.draw(6, &quad(8.0, 8.0));
+            let got = half(s.copy(8, 8, 1 << 20, 31)[0]) * 255.0;
+            assert!((got - 4.0 / 7.0).abs() < 0.01, "format {format} gave {got}, software {}", s.software);
+        }
+    });
+}
+
 #[test]
 fn draws_keep_what_memory_held_when_they_were_made() {
     both(|new| {
