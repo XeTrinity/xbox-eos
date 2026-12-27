@@ -47,6 +47,7 @@ use crate::format::{Endian, target as rt};
 use crate::scanout::Front;
 use crate::shader::wgsl::Code;
 use crate::shader::{Env, Kind, Shader};
+use crate::stream::Stream;
 use back::{Back, Batch, Coming, Slot, What, Work};
 use history::{History, Line};
 use pipeline::{Builders, Pixels, Queue, Shape};
@@ -59,6 +60,8 @@ const WAITING: usize = 16;
 /// How often a page is copied back in vain before that stops. Games may write
 /// one several times a frame, and take turns between a few.
 const PATIENCE: u8 = 16;
+/// How many copies may lie around: several frames of them.
+const COPIES: usize = 256;
 
 struct Program {
     shader: Arc<Shader>,
@@ -163,6 +166,13 @@ impl Earlier {
     }
 }
 
+/// What the shaders of a draw read, by ranges of the batch.
+struct Inputs {
+    vertices: Range<usize>,
+    slots: Range<usize>,
+    textures: [Option<Texture>; 32],
+}
+
 /// Where a texture is in memory.
 struct Source {
     ranges: Vec<(usize, usize)>,
@@ -195,6 +205,10 @@ pub struct Host {
     wanted: FxHashMap<usize, u8>,
     /// Copies of such pages on their way, each of the last resolve there.
     copies: Vec<(Range<usize>, Receiver<Coming>)>,
+    /// What draws have just written to memory. Many do in a row, to the same
+    /// place, so copies of such pages wait for the last one.
+    streamed: Vec<Range<usize>>,
+    reclaims: bool,
     /// What was copied since [`Host::begin_beside`], and as what.
     beside: Option<(Vec<Range<usize>>, Vec<u8>)>,
     batch: Batch,
@@ -247,6 +261,8 @@ impl Host {
             reports: Vec::new(),
             wanted: Default::default(),
             copies: Vec::new(),
+            streamed: Vec::new(),
+            reclaims: false,
             beside: None,
             batch: Batch::default(),
             submitted: true,
@@ -292,6 +308,10 @@ impl Host {
 
     fn push(&mut self, w: Work) {
         self.batch.work.push(w);
+        self.send_full();
+    }
+
+    fn send_full(&mut self) {
         if self.batch.work.len() >= 256 || self.batch.bytes.len() >= 4 << 20 || self.batch.words.len() >= 1 << 20 {
             self.send();
         }
@@ -346,9 +366,13 @@ impl Host {
     /// unnoticed until now. Such a copy does not count.
     pub fn end_beside(&mut self, ram: &[u8]) {
         let Some((ranges, bytes)) = self.beside.take() else { return };
-        for (at, copy) in ranges.into_iter().flat_map(|r| r.step_by(pages::PAGE)).zip(bytes.chunks(pages::PAGE)) {
-            if ram[at..at + pages::PAGE] != *copy {
-                self.pages.outdated(at);
+        let mut bytes = &bytes[..];
+        for r in ranges {
+            let copy = bytes.split_off(..r.len()).unwrap();
+            for (at, copy) in r.step_by(pages::PAGE).zip(copy.chunks(pages::PAGE)) {
+                if ram[at..at + copy.len()] != *copy {
+                    self.pages.outdated(at);
+                }
             }
         }
     }
@@ -379,6 +403,11 @@ impl Host {
         self.fetch(self.pages.all_pending(), ram);
     }
 
+    /// Get what `ram` lacks of pages that it has the rest of.
+    pub fn settle_parts(&mut self, ram: &mut [u8]) {
+        self.fetch(self.pages.all_partly(), ram);
+    }
+
     /// Get what resolves wrote to this range, and right beside it unless
     /// copies of the range are on their way.
     pub fn settle_range(&mut self, at: usize, len: usize, ram: &mut [u8]) {
@@ -387,15 +416,31 @@ impl Host {
                 self.wanted.insert(page, PATIENCE);
             }
         }
-        let (now, later) = std::mem::take(&mut self.copies).into_iter().partition(|c| c.0.start < at + len && at < c.0.end);
-        self.copies = later;
-        self.take(now, ram);
+        self.take_copies(at, len, ram);
         if !self.pages.pending(at, len) {
             return;
         }
         let mut ranges = self.pages.all_pending();
         ranges.retain(|r| r.start < at + len && at < r.end);
         self.fetch(ranges, ram);
+    }
+
+    /// Get what is in the way of a write to this range. Games use the memory
+    /// of vertices again some frames later, each time somewhere else, so once
+    /// one does, all that draws write is copied back ahead of time.
+    pub fn reclaim(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        self.take_copies(at, len, ram);
+        if self.pages.lacking(at, len) {
+            self.reclaims = true;
+            self.settle(ram);
+        }
+    }
+
+    fn take_copies(&mut self, at: usize, len: usize, ram: &mut [u8]) {
+        self.copy_streamed();
+        let (now, later) = std::mem::take(&mut self.copies).into_iter().partition(|c| c.0.start < at + len && at < c.0.end);
+        self.copies = later;
+        self.take(now, ram);
     }
 
     fn take(&mut self, copies: Vec<(Range<usize>, Receiver<Coming>)>, ram: &mut [u8]) {
@@ -406,13 +451,7 @@ impl Host {
         for (range, copy) in copies {
             let c = self.arrive(copy);
             let data = c.buffer.get_mapped_range(..).expect("reading back from the graphics card");
-            for (at, page) in range.step_by(pages::PAGE).zip(data.chunks(pages::PAGE)) {
-                if self.pages.pending(at, 1) {
-                    let to = at..at + pages::PAGE;
-                    ram[to.clone()].copy_from_slice(page);
-                    self.pages.settled(std::slice::from_ref(&to));
-                }
-            }
+            self.pages.settle(range.start, &data, ram);
         }
     }
 
@@ -421,7 +460,15 @@ impl Host {
         Coming::arrive(&self.card, coming)
     }
 
-    fn copy_wanted(&mut self, r: Range<usize>) {
+    fn copy_streamed(&mut self) {
+        for r in std::mem::take(&mut self.streamed) {
+            self.copy_wanted(r, self.reclaims);
+        }
+    }
+
+    /// Start to copy back what the card has written, or the pages of it that
+    /// the console is likely to want.
+    fn copy_wanted(&mut self, r: Range<usize>, all: bool) {
         let wanted = &mut self.wanted;
         self.copies.retain(|(old, _)| {
             let replaced = old.start < r.end && r.start < old.end;
@@ -434,11 +481,11 @@ impl Host {
             }
             !replaced
         });
-        if wanted.is_empty() {
+        if wanted.is_empty() && !all {
             return;
         }
         let mut runs: Vec<Range<usize>> = Vec::new();
-        for at in r.step_by(pages::PAGE).filter(|at| wanted.contains_key(&(at / pages::PAGE))) {
+        for at in r.step_by(pages::PAGE).filter(|at| all || wanted.contains_key(&(at / pages::PAGE))) {
             match runs.last_mut() {
                 Some(run) if run.end == at => run.end += pages::PAGE,
                 _ => runs.push(at..at + pages::PAGE),
@@ -458,10 +505,9 @@ impl Host {
         let data = self.ask(|reply| Work::Read(What::Memory(ranges.clone()), reply));
         let mut at = 0;
         for r in &ranges {
-            ram[r.clone()].copy_from_slice(&data[at..at + r.len()]);
+            self.pages.settle(r.start, &data[at..at + r.len()], ram);
             at += r.len();
         }
-        self.pages.settled(&ranges);
     }
 
     /// Get the content of EDRAM.
@@ -536,6 +582,7 @@ impl Host {
     pub fn forget_memory(&mut self) {
         self.reports.clear();
         self.copies.clear();
+        self.streamed.clear();
         self.pages.reset();
     }
 
@@ -569,7 +616,8 @@ impl Host {
     pub fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: &Indices, ram: &mut [u8]) -> Result<(), Unable> {
         let mode = regs[reg::MODECONTROL] & 7;
         let writes = mode == 4 && regs[reg::COLOR_MASK] & 0xFFFF != 0 || regs[reg::DEPTHCONTROL] & 3 != 0;
-        if !(4..=6).contains(&mode) || mode != 6 && !writes {
+        let stores = matches!(mode, 4 | 5) && crate::shader::stores(&code[0]);
+        if !(4..=6).contains(&mode) || mode != 6 && !writes && !stores {
             return Ok(());
         }
         self.prepare();
@@ -584,6 +632,9 @@ impl Host {
             return self.resolve(regs, &vs, ram);
         }
         let pixel = self.program(Kind::Pixel, &code[1]);
+        let exports = [vertex, pixel].map(|n| self.programs[n].shader.exports);
+        // If the software renderer has to do the draw, it writes to memory too.
+        let drawing = if writes { Drawing::new(regs, prim, exports[1])? } else { None };
         let auto: Vec<u32>;
         let list = match indices {
             Indices::Auto(n) => {
@@ -593,48 +644,30 @@ impl Host {
             Indices::List(l) => l,
         };
         let reset = (regs[reg::SC_MODE_CNTL] >> 21 & 1 != 0).then_some(regs[reg::RESET_INDX]);
-        let Some(prims) = draw::assemble(prim, list, reset) else {
-            self.note(format!("primitive type {prim}"));
-            return Ok(());
-        };
-        if prims.is_empty() {
-            return Ok(());
+        if !stores {
+            self.copy_streamed();
         }
-        let exports = [vertex, pixel].map(|n| self.programs[n].shader.exports);
-        let Some(d) = Drawing::new(regs, prim, exports[1])? else { return Ok(()) };
+        // Its vertices are what they were before it writes to memory.
+        match (drawing, draw::assemble(prim, list, reset)) {
+            (Some(_), None) => self.note(format!("primitive type {prim}")),
+            (Some(d), Some(prims)) if !prims.is_empty() => self.pixels(regs, code, d, [vertex, pixel], &prims, ram),
+            _ => (),
+        }
+        if stores {
+            self.stream(regs, code, vertex, &draw::distinct(list, reset).0, ram);
+        }
+        Ok(())
+    }
 
-        let colors = mode == 4;
+    fn pixels(&mut self, regs: &[u32], code: &[Vec<u32>; 2], d: Drawing, [vertex, pixel]: [usize; 2], prims: &[[u32; 3]], ram: &[u8]) {
+        let exports = [vertex, pixel].map(|n| self.programs[n].shader.exports);
+        let colors = regs[reg::MODECONTROL] & 7 == 4;
         let (used, volumes) = self.programs[vertex].uses(regs);
         let (pixel_used, pixel_volumes) = if colors { self.programs[pixel].uses(regs) } else { (0, 0) };
         let volumes = [volumes, pixel_volumes];
         let vs = self.programs[vertex].code(volumes[0]);
         let ps = if colors { self.programs[pixel].code(volumes[1]) } else { Default::default() };
-
-        let spans = self.batch.spans.len();
-        for &c in &vs.vertex_fetches {
-            let (at, len) = texture::vertex_range(regs, c);
-            self.upload(at, len, ram);
-            self.batch.spans.push((at, len));
-        }
-        let mut textures: [Option<Texture>; 32] = [const { None }; 32];
-        for t in (0..32).filter(|t| (used | pixel_used) >> t & 1 != 0) {
-            let constant = constant(regs, t);
-            if let Some(texture) = Texture::new(constant) {
-                self.upload_texture(constant, &texture, ram);
-                textures[t as usize] = Some(texture);
-            }
-        }
-
-        let slots = self.batch.slots.len();
-        for (code, volumes) in [(&vs, volumes[0]), (&ps, volumes[1])] {
-            let of = |slot: u8| &textures[slot as usize];
-            self.batch.slots.extend(code.textures.iter().map(|&n| match of(n) {
-                Some(_) => Slot::Texture(*constant(regs, n as u32)),
-                None => Slot::Blank(volumes >> n & 1 != 0),
-            }));
-            let key = |s: &crate::shader::wgsl::Sampler| of(s.slot).as_ref().map_or(texture::NO_TEXTURE, |t| texture::sampler_key(t, *s));
-            self.batch.slots.extend(code.samplers.iter().map(|s| Slot::Sampler(key(s))));
-        }
+        let inputs = self.inputs(regs, [&vs, &ps], volumes, used | pixel_used, ram);
 
         let key = pipeline::Key {
             vertex: vertex as u32,
@@ -651,34 +684,31 @@ impl Host {
             shape: d.shape,
             ..d.key
         };
-        let next = self.pipelines.len();
-        let pipeline = *self.pipelines.entry(key).or_insert(next);
-        if pipeline == next {
-            let coming = match self.ahead.remove(&key) {
-                Some(p) => p,
-                None => {
-                    if let Some(h) = &mut self.history {
-                        // Without it the next run is slower, no more.
-                        let _ = h.add(key, [&code[0], &code[1]]);
-                    }
-                    self.builders.start(key, (vs.clone(), exports[0]), (ps.clone(), exports[1]))
-                }
-            };
-            self.builders.hurry(&key);
-            self.batch.work.push(Work::Pipeline(coming));
-        }
+        let pipeline = self.pipeline(key, code, (vs.clone(), exports[0]), (ps.clone(), exports[1]));
 
         // Without a clear, an effect or part of a menu the whole picture is
         // wrong, and it may be kept. None of those look at depth.
         let solid = matches!(d.shape, Shape::Polygon | Shape::Sloped) && d.key.depth.is_some_and(|k| k.compare != CompareFunction::Always);
+        // Only its depth test and the count of samples are left.
+        use crate::shader::export;
+        let any_sample = exports[1] >> export::DEPTH & 1 == 0
+            && !self.programs[pixel].shader.kills
+            && d.alpha.is_none()
+            && regs[reg::COLORCONTROL] & 16 == 0
+            && regs[reg::COLOR_MASK] & 0xFFFF == 0;
+        let constant_result = self.programs[vertex].shader.stores
+            && (!colors || any_sample)
+            && exports[0] >> export::POINT_SIZE & 1 == 0
+            && self.programs[vertex].shader.stays_at_origin(regs);
         let b = &mut self.batch;
         let from = b.words.len();
         b.words.extend_from_slice(prims.as_flattened());
         let indices = from..b.words.len();
-        d.uniforms(regs, [&vs, &ps], &textures, &mut b.words);
+        d.uniforms(regs, [&vs, &ps], &inputs.textures, &mut b.words);
         let work = back::Draw {
             pipeline,
             optional: self.hasty && solid,
+            constant_result,
             shape: d.shape,
             colors: d.colors,
             depth: d.depth,
@@ -693,11 +723,177 @@ impl Host {
             stencil: regs[reg::STENCIL] & 0xFF,
             uniforms: indices.end..b.words.len(),
             indices,
-            vertices: spans..b.spans.len(),
-            slots: slots..b.slots.len(),
+            vertices: inputs.vertices,
+            streams: 0..0,
+            slots: inputs.slots,
         };
         self.push(Work::Draw(Box::new(work)));
-        Ok(())
+    }
+
+    /// Bring over what shaders read; `used` has a bit for each texture
+    /// constant, and `volumes` too, for each of the shaders.
+    fn inputs(&mut self, regs: &[u32], codes: [&Code; 2], volumes: [u32; 2], used: u32, ram: &[u8]) -> Inputs {
+        let spans = self.batch.spans.len();
+        for &c in &codes[0].vertex_fetches {
+            let (at, len) = texture::vertex_range(regs, c);
+            self.upload(at, len, ram);
+            self.batch.spans.push((at, len));
+        }
+        let mut textures: [Option<Texture>; 32] = [const { None }; 32];
+        for t in (0..32).filter(|t| used >> t & 1 != 0) {
+            let constant = constant(regs, t);
+            if let Some(texture) = Texture::new(constant) {
+                self.upload_texture(constant, &texture, ram);
+                textures[t as usize] = Some(texture);
+            }
+        }
+
+        let slots = self.batch.slots.len();
+        for (code, volumes) in codes.into_iter().zip(volumes) {
+            let of = |slot: u8| &textures[slot as usize];
+            self.batch.slots.extend(code.textures.iter().map(|&n| match of(n) {
+                Some(_) => Slot::Texture(*constant(regs, n as u32)),
+                None => Slot::Blank(volumes >> n & 1 != 0),
+            }));
+            let key = |s: &crate::shader::wgsl::Sampler| of(s.slot).as_ref().map_or(texture::NO_TEXTURE, |t| texture::sampler_key(t, *s));
+            self.batch.slots.extend(code.samplers.iter().map(|s| Slot::Sampler(key(s))));
+        }
+        Inputs { vertices: spans..self.batch.spans.len(), slots: slots..self.batch.slots.len(), textures }
+    }
+
+    /// The number of a pipeline, which it gets when it is first used. Its
+    /// shaders come with their exports.
+    fn pipeline(&mut self, key: pipeline::Key, code: &[Vec<u32>; 2], vs: (Arc<Code>, u64), ps: (Arc<Code>, u64)) -> usize {
+        let next = self.pipelines.len();
+        let pipeline = *self.pipelines.entry(key).or_insert(next);
+        if pipeline == next {
+            let coming = match self.ahead.remove(&key) {
+                Some(p) => p,
+                None => {
+                    if let Some(h) = &mut self.history {
+                        // Without it the next run is slower, no more.
+                        let _ = h.add(key, [&code[0], &code[1]]);
+                    }
+                    self.builders.start(key, vs, ps)
+                }
+            };
+            self.builders.hurry(&key);
+            self.batch.work.push(Work::Pipeline(coming));
+        }
+        pipeline
+    }
+
+    fn stream(&mut self, regs: &[u32], code: &[Vec<u32>; 2], vertex: usize, numbers: &[u32], ram: &mut [u8]) {
+        if numbers.is_empty() {
+            return;
+        }
+        let (used, volumes) = self.programs[vertex].uses(regs);
+        let vs = self.programs[vertex].code(volumes);
+
+        // Where it writes is up to the shader, but games keep the streams in
+        // constants.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut written: Vec<(usize, usize)> = Vec::new();
+        for &n in &vs.constants {
+            let at = float_constant(regs[0x2307], n);
+            let Some(stream) = Stream::new(*regs[at..].first_chunk().unwrap()) else { continue };
+            let (start, len) = stream.range();
+            // A swap for another endianness moves bytes within 16.
+            let exact = (start & !15, (start + len).next_multiple_of(16).min(ram.len()));
+            if exact.0 < exact.1 && !written.contains(&exact) {
+                written.push(exact);
+            }
+            let end = (start + len).next_multiple_of(pages::PAGE).min(ram.len());
+            let start = start & !(pages::PAGE - 1);
+            if start < end && !ranges.contains(&(start, end - start)) {
+                ranges.push((start, end - start));
+            }
+        }
+        for &(at, len) in &ranges {
+            self.collect(at, len, ram);
+        }
+        // The console may never get to the memory that was copied back.
+        if self.copies.len() > COPIES {
+            // Those of what was written again since are of no use.
+            self.copy_streamed();
+            let old = self.copies.drain(..COPIES / 2).collect();
+            self.take(old, ram);
+        }
+        ranges.iter().for_each(|&(at, len)| self.upload(at, len, ram));
+        let inputs = self.inputs(regs, [&vs, &Code::default()], [volumes, 0], used, ram);
+        written.iter().for_each(|&(from, to)| self.pages.resolved(from, to - from));
+
+        let key = pipeline::Key {
+            vertex: vertex as u32,
+            pixels: None,
+            volumes: [volumes, 0],
+            shape: Shape::Stream,
+            cull: None,
+            cw_front: false,
+            samples: 1,
+            targets: [None; 4],
+            depth: None,
+        };
+        let pipeline = self.pipeline(key, code, (vs.clone(), 0), Default::default());
+        let indices = self.words(numbers);
+        let b = &mut self.batch;
+        let mut head = [0; 48];
+        head[16] = numbers.len() as u32;
+        head[18] = regs[reg::INDX_OFFSET];
+        b.words.extend(head);
+        shader_uniforms(regs, [&vs, &Code::default()], &inputs.textures, &mut b.words);
+        let streams = b.spans.len()..b.spans.len() + ranges.len();
+        b.spans.extend_from_slice(&ranges);
+        let work = back::Draw {
+            pipeline,
+            optional: false,
+            constant_result: false,
+            shape: Shape::Stream,
+            colors: [None; 4],
+            depth: None,
+            high_depth: None,
+            clip: [0; 4],
+            constant: Color::TRANSPARENT,
+            stencil: 0,
+            uniforms: indices.end..b.words.len(),
+            indices,
+            vertices: inputs.vertices,
+            streams,
+            slots: inputs.slots,
+        };
+        // Many such draws in a row each write to memory and then draw or count
+        // samples. Going back and forth between the two is slow for the card,
+        // so this goes before draws that do not notice, with what it needs.
+        let mut work = vec![Work::Draw(Box::new(work))];
+        while let Some(w) = self.batch.work.pop_if(|w| matches!(w, Work::Write { .. } | Work::Pipeline(_))) {
+            if let Work::Write { at, data } = &w {
+                written.push((*at, at + data.len()));
+            }
+            work.push(w);
+        }
+        let stays = |w: &Work| match w {
+            Work::Draw(d) => d.shape == Shape::Stream || !d.constant_result && self.reads(d, &written),
+            _ => true,
+        };
+        let before = self.batch.work.iter().rposition(stays).map_or(0, |n| n + 1);
+        self.batch.work.splice(before..before, work.into_iter().rev());
+        for r in ranges.into_iter().map(|(at, len)| at..at + len) {
+            if !self.streamed.contains(&r) {
+                self.streamed.push(r);
+            }
+        }
+        self.send_full();
+    }
+
+    /// Whether a draw of this batch reads any of these stretches of memory,
+    /// each from its first byte to the one after its last.
+    fn reads(&self, d: &back::Draw, stretches: &[(usize, usize)]) -> bool {
+        let hit = |&(at, len): &(usize, usize)| stretches.iter().any(|&(from, to)| from < at + len && at < to);
+        let texture = |s: &Slot| match s {
+            Slot::Texture(c) => self.sources.get(&texture::identity(c)).is_none_or(|s| s.ranges.iter().any(hit)),
+            _ => false,
+        };
+        self.batch.spans[d.vertices.clone()].iter().any(hit) || self.batch.slots[d.slots.clone()].iter().any(texture)
     }
 
     /// Copy a rectangle of EDRAM to memory and/or clear it.
@@ -761,7 +957,7 @@ impl Host {
             let words = self.words(&w);
             let groups = ((x1 - (x0 & !7)).div_ceil(8), (y1 - (y0 & !7)).div_ceil(8));
             self.push(Work::Resolve { from: key, rows: (y0, y1), to: at..end, words, groups });
-            self.copy_wanted(at..end);
+            self.copy_wanted(at..end, false);
         }
         let mut fill = |key: target::Key, value: [u32; 2]| {
             let mut w = target::surface_words(&key).to_vec();
@@ -997,28 +1193,38 @@ impl Drawing {
         out.extend([mode, 0, regs[reg::INDX_OFFSET], self.alpha.unwrap_or(7)]);
         out.extend([regs[reg::ALPHA_REF], 0, 0, 0]);
         out.extend(&regs[reg::USER_CLIP..reg::USER_CLIP + 24]);
-        out.extend(&regs[0x4900..0x4908]);
-        out.extend(&regs[0x4908..0x4928]);
-        for &c in &codes[0].vertex_fetches {
-            let k = reg::FETCH + 2 * c as usize;
-            out.extend([bits(regs[k], 2, 27), regs[k + 1] & 3, 0, 0]);
-        }
-        let blank = |n: usize, words: usize| if n == 0 { words } else { 0 };
-        out.resize(out.len() + blank(codes[0].vertex_fetches.len(), 4), 0);
-        for code in codes {
-            for &n in &code.textures {
-                out.extend(textures[n as usize].as_ref().map_or([0; 12], texture::words));
-            }
-            out.resize(out.len() + blank(code.textures.len(), 12), 0);
-        }
-        for (code, base) in [(codes[0], regs[0x2307]), (codes[1], regs[0x2308])] {
-            for &n in &code.constants {
-                let at = 0x4000 + 4 * ((base & 0x1FF) + n as u32 & 0x1FF) as usize;
-                out.extend(&regs[at..at + 4]);
-            }
-            out.resize(out.len() + blank(code.constants.len(), 4), 0);
-        }
+        shader_uniforms(regs, codes, textures, out);
     }
+}
+
+/// The part of `Uniforms` that translated shaders read.
+fn shader_uniforms(regs: &[u32], codes: [&Code; 2], textures: &[Option<Texture>; 32], out: &mut Vec<u32>) {
+    out.extend(&regs[0x4900..0x4908]);
+    out.extend(&regs[0x4908..0x4928]);
+    for &c in &codes[0].vertex_fetches {
+        let k = reg::FETCH + 2 * c as usize;
+        out.extend([bits(regs[k], 2, 27), regs[k + 1] & 3, 0, 0]);
+    }
+    let blank = |n: usize, words: usize| if n == 0 { words } else { 0 };
+    out.resize(out.len() + blank(codes[0].vertex_fetches.len(), 4), 0);
+    for code in codes {
+        for &n in &code.textures {
+            out.extend(textures[n as usize].as_ref().map_or([0; 12], texture::words));
+        }
+        out.resize(out.len() + blank(code.textures.len(), 12), 0);
+    }
+    for (code, base) in [(codes[0], regs[0x2307]), (codes[1], regs[0x2308])] {
+        for &n in &code.constants {
+            let at = float_constant(base, n);
+            out.extend(&regs[at..at + 4]);
+        }
+        out.resize(out.len() + blank(code.constants.len(), 4), 0);
+    }
+}
+
+/// The register of float constant `n` of a shader whose first one `base` says.
+fn float_constant(base: u32, n: u16) -> usize {
+    0x4000 + 4 * (((base & 0x1FF) + n as u32) & 0x1FF) as usize
 }
 
 /// Which kinds of constant blend factors a draw uses. The host has one

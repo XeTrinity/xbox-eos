@@ -9,6 +9,7 @@ use crate::fetch::Texture;
 use crate::format;
 use crate::host::{Card, Host};
 use crate::shader::{Env, Kind, Shader};
+use crate::stream::Store;
 
 const PAGE: usize = 4096;
 
@@ -129,9 +130,10 @@ impl Trace {
         self.events.push(Event::Draw(Box::new(d)));
     }
 
-    /// What a resolve wrote comes from playing it back, so it is not a change
-    /// to record. Call after the draw.
-    pub(crate) fn drawn(&mut self, regs: &[u32], code: &[Vec<u32>; 2], ram: &[u8]) {
+    /// What a resolve or the vertices (`stored`) wrote comes from playing it
+    /// back, so it is not a change to record. Call after the draw.
+    pub(crate) fn drawn(&mut self, regs: &[u32], code: &[Vec<u32>; 2], stored: &[Store], ram: &[u8]) {
+        stored.iter().for_each(|s| s.write(&mut self.shadow));
         if regs[reg::MODECONTROL] & 7 != 6 {
             return;
         }

@@ -15,6 +15,7 @@ use crate::format::{self, Endian, target};
 use crate::shader::{Env, Kind, LANES, Mask, QUAD, Reg, Shader, State, export, lanes};
 use crate::simd::quad::{Edge, Plane, Words};
 use crate::simd::{self, F};
+use crate::stream::Store;
 
 pub(crate) mod reg {
     pub const SCREEN_SCISSOR_TL: usize = 0x200E;
@@ -286,6 +287,7 @@ pub struct Renderer {
     surfaces: [u32; 6],
     /// Counts the times memory may have changed under the textures.
     epoch: u64,
+    pub(crate) stored: Vec<Store>,
     pool: rayon::ThreadPool,
     /// Hash of every pixel resolves read since it was last cleared.
     pub hash: u64,
@@ -308,6 +310,7 @@ impl Default for Renderer {
             spare: Vec::new(),
             surfaces: [0; 6],
             epoch: 0,
+            stored: Vec::new(),
             passed: AtomicU32::new(0),
             pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("render threads"),
             hash: 0,
@@ -559,12 +562,28 @@ impl Renderer {
     /// Carry out one draw. `code` holds the vertex and pixel microcode.
     /// Pixels may stay queued until a [`Renderer::flush`].
     pub fn draw(&mut self, regs: &[u32], code: &[Vec<u32>; 2], prim: u32, indices: Indices, ram: &mut [u8]) {
+        self.stored.clear();
         let mode = regs[reg::MODECONTROL] & 7;
         if !(4..=6).contains(&mode) {
             return;
         }
         let vs = self.shader(Kind::Vertex, &code[0]);
         let ps = self.shader(Kind::Pixel, &code[1]);
+        if !vs.stores || mode == 6 {
+            return self.pixels(regs, [vs, ps], prim, indices, ram);
+        }
+        let vtex = self.textures(regs, &vs, ram);
+        let env = Env { regs, ram, textures: &vtex };
+        let stores = self.pool.install(|| stores(&vs, &env, &indices.list(), reset(regs)));
+        self.pixels(regs, [vs, ps], prim, indices, ram);
+        // Draws that wait, this one too, read what is there now.
+        self.memory_changed(ram);
+        stores.iter().for_each(|s| s.write(ram));
+        self.stored = stores;
+    }
+
+    fn pixels(&mut self, regs: &[u32], [vs, ps]: [Arc<Shader>; 2], prim: u32, indices: Indices, ram: &mut [u8]) {
+        let mode = regs[reg::MODECONTROL] & 7;
         let color_only = mode == 4;
         let wants_pixels = mode == 6 || self.writes(regs, color_only);
         if !wants_pixels {
@@ -1220,21 +1239,13 @@ impl Dest {
     unsafe fn write(&self, ram: &Memory, x: u32, y: u32, value: u128, size: u32) {
         let at = self.at(x, y, size);
         let n = size as usize;
-        // The swap covers the whole dword a small pixel lies in.
         let (start, len) = (at & !3, n.max(4));
         if start + len > ram.1 {
             return;
         }
         // SAFETY: in bounds as just checked; exclusive by the contract.
         let mem = unsafe { std::slice::from_raw_parts_mut(ram.0.add(start), len) };
-        let b = value.to_le_bytes();
-        if n < 4 {
-            self.endian.apply(mem);
-            mem[at & 3..(at & 3) + n].copy_from_slice(&b[..n]);
-        } else {
-            mem.copy_from_slice(&b[..n]);
-        }
-        self.endian.apply(mem);
+        self.endian.put(mem, at & 3, &value.to_le_bytes()[..n]);
     }
 }
 
@@ -1313,8 +1324,31 @@ pub(crate) fn shade_vertices(vs: &Shader, env: &Env, list: &[u32], reset: Option
     Vertices::new(vs, env, list, reset, 0)
 }
 
+fn shade_group(s: &mut State, vs: &Shader, env: &Env, numbers: &[u32]) {
+    s.r = [Default::default(); 64];
+    s.out = Default::default();
+    s.position = [[0.0; LANES], [0.0; LANES], [0.0; LANES], [1.0; LANES]];
+    s.misc = Default::default();
+    for (i, &n) in numbers.iter().enumerate() {
+        s.r[0][0][i] = (n.wrapping_add(env.regs[reg::INDX_OFFSET]) & 0xFF_FFFF) as f32;
+    }
+    s.run(vs, env, ((1u32 << numbers.len()) - 1) as Mask);
+}
+
+fn stores(vs: &Shader, env: &Env, list: &[u32], reset: Option<u32>) -> Vec<Store> {
+    let numbers = distinct(list, reset).0;
+    let block = |numbers: &[u32]| {
+        let mut s = Box::<State>::default();
+        s.stores = Some(Vec::new());
+        s.prepare(vs, env);
+        numbers.chunks(LANES).for_each(|group| shade_group(&mut s, vs, env, group));
+        s.stores.take().unwrap()
+    };
+    numbers.par_chunks(32 * LANES).with_max_len(1).flat_map_iter(block).collect()
+}
+
 /// The distinct indices of a draw in order, and [`Vertices::places`].
-fn distinct(list: &[u32], reset: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn distinct(list: &[u32], reset: Option<u32>) -> (Vec<u32>, Vec<u32>) {
     let used = || list.iter().copied().filter(|&i| Some(i) != reset);
     let (Some(first), Some(last)) = (used().min(), used().max()) else { return Default::default() };
     let span = (last - first) as usize;
@@ -1342,7 +1376,6 @@ impl Vertices {
         const BLOCK: usize = 32 * LANES;
         /// Vertex numbers, and where their positions and values go.
         type Block<'a> = ((&'a [u32], &'a mut [Position]), &'a mut [[f32; 4]]);
-        let offset = env.regs[reg::INDX_OFFSET];
         let (numbers, places) = distinct(list, reset);
         let mut positions = vec![Position::default(); numbers.len()];
         // Never empty blocks, so that they pair up with the positions.
@@ -1353,14 +1386,7 @@ impl Vertices {
             s.prepare(vs, env);
             let groups = numbers.chunks(LANES).zip(positions.chunks_mut(LANES)).zip(values.chunks_mut(LANES * each));
             for ((group, positions), values) in groups {
-                s.r = [Default::default(); 64];
-                s.out = Default::default();
-                s.position = [[0.0; LANES], [0.0; LANES], [0.0; LANES], [1.0; LANES]];
-                s.misc = Default::default();
-                for (i, &n) in group.iter().enumerate() {
-                    s.r[0][0][i] = (n.wrapping_add(offset) & 0xFF_FFFF) as f32;
-                }
-                s.run(vs, env, ((1u32 << group.len()) - 1) as Mask);
+                shade_group(&mut s, vs, env, group);
                 for (i, p) in positions.iter_mut().enumerate() {
                     p.pos = std::array::from_fn(|c| s.position[c][i]);
                     p.size = if vs.exports >> export::POINT_SIZE & 1 != 0 { s.misc[0][i] } else { -1.0 };
@@ -1722,4 +1748,4 @@ fn bounds(v: &[Screen; 3], clip: &[i32; 4]) -> Option<[i32; 4]> {
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
-xe_state::state!(Renderer { edram, hash, passed } skip { shaders, images, queue, spare, surfaces, epoch, pool, notes });
+xe_state::state!(Renderer { edram, hash, passed } skip { shaders, images, queue, spare, surfaces, epoch, stored, pool, notes });

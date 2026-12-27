@@ -13,6 +13,7 @@ pub mod wgsl;
 use std::sync::Arc;
 
 use crate::fetch::{Image, TexFetch, VertexFetch};
+use crate::stream::{Store, Stream};
 
 pub const LANES: usize = 16;
 /// Lanes of a pixel quad: left to right, then top to bottom.
@@ -28,6 +29,8 @@ const ZERO: Reg = [[0.0; LANES]; 4];
 /// Export indices.
 pub mod export {
     pub const MEM_ADDR: usize = 32;
+    /// The address, and five elements to write from there on.
+    pub const MEMORY: std::ops::Range<usize> = MEM_ADDR..MEM_ADDR + 6;
     pub const DEPTH: usize = 61;
     pub const POSITION: usize = 62;
     pub const POINT_SIZE: usize = 63;
@@ -124,6 +127,7 @@ pub struct Shader {
     pub exports: u64,
     /// Whether it may discard pixels.
     pub kills: bool,
+    pub stores: bool,
     /// Features met that the interpreter does not carry out.
     pub unsupported: Vec<String>,
 }
@@ -132,17 +136,50 @@ fn bits(v: u64, at: u32, n: u32) -> u32 {
     ((v >> at) & ((1 << n) - 1)) as u32
 }
 
+fn pair(w: &[u32]) -> [u64; 2] {
+    [w[0] as u64 | (w[1] as u64 & 0xFFFF) << 32, (w[1] >> 16) as u64 | (w[2] as u64) << 16]
+}
+
+/// Whether a shader writes to memory: that takes an allocation, in the control
+/// flow. Quicker than decoding all of it.
+pub fn stores(words: &[u32]) -> bool {
+    let mut end = usize::MAX;
+    for (n, w) in words.as_chunks::<3>().0.iter().enumerate() {
+        if n >= end {
+            break;
+        }
+        for c in pair(w) {
+            match bits(c, 44, 4) {
+                12 if bits(c, 41, 2) == 3 => return true,
+                1..=6 | 13 | 14 => end = end.min((bits(c, 0, 12) as usize).max(n + 1)),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 impl Shader {
     pub fn new(kind: Kind, words: &[u32]) -> Shader {
-        let mut s = Shader { kind, program: None, cf: Vec::new(), code: Vec::new(), exports: 0, kills: false, unsupported: Vec::new() };
+        let mut s = Shader {
+            kind,
+            program: None,
+            cf: Vec::new(),
+            code: Vec::new(),
+            exports: 0,
+            kills: false,
+            stores: kind == Kind::Vertex && stores(words),
+            unsupported: Vec::new(),
+        };
+        if kind == Kind::Pixel && stores(words) {
+            s.unsupported.push("a pixel shader that writes to memory".into());
+        }
         s.code = vec![Instr::None; words.len() / 3];
         let mut end = words.len() / 3;
         let mut last_vfetch = None;
         let mut group = 0;
         while group < end {
-            let w = &words[group * 3..group * 3 + 3];
-            let pair = [w[0] as u64 | (w[1] as u64 & 0xFFFF) << 32, (w[1] >> 16) as u64 | (w[2] as u64) << 16];
-            for c in pair {
+            for c in pair(&words[group * 3..group * 3 + 3]) {
                 let cf = s.decode_cf(c);
                 if let Cf::Exec { addr, count, .. } = cf {
                     end = end.min((addr as usize).max(group + 1));
@@ -257,9 +294,6 @@ impl Shader {
         self.kills |= matches!(alu.vop, 24..=27) || matches!(alu.sop, 35..=39);
         if export {
             self.exports |= 1 << vdst;
-            if self.kind == Kind::Vertex && (export::MEM_ADDR..export::MEM_ADDR + 6).contains(&(vdst as usize)) {
-                self.unsupported.push("shader memory export".into());
-            }
         }
         Instr::Alu(alu)
     }
@@ -267,6 +301,32 @@ impl Shader {
     /// The first float constant of this kind of shader.
     fn constants(&self, env: &Env) -> u32 {
         env.regs[if self.kind == Kind::Vertex { sreg::SQ_VS_CONST } else { sreg::SQ_PS_CONST }] & 0x1FF
+    }
+
+    /// Whether the position is 0 for every vertex, whatever it reads. Vertex
+    /// shaders that are only there to write to memory get to that with
+    /// `-|x| > c`, as seen in Halo 4.
+    pub fn stays_at_origin(&self, regs: &[u32]) -> bool {
+        let base = regs[sreg::SQ_VS_CONST] as usize;
+        self.code.iter().all(|i| match i {
+            Instr::Alu(a) if a.export && a.vdst as usize == export::POSITION => {
+                let [x, c, _] = &a.src;
+                let positive = |comp: usize| {
+                    let at = sreg::ALU + ((base + c.index as usize) & 0x1FF) * 4 + c.swiz[comp] as usize;
+                    let v = f32::from_bits(regs[at]);
+                    let v = if c.abs { v.abs() } else { v };
+                    if c.neg { -v >= 0.0 } else { v >= 0.0 }
+                };
+                a.vop == 5
+                    && a.smask | a.ones == 0
+                    && x.abs
+                    && x.neg
+                    && !c.temp
+                    && c.rel == Rel::None
+                    && (0..4).all(|n| a.vmask >> n & 1 == 0 || positive(n))
+            }
+            _ => true,
+        })
     }
 
     /// Fetch constants (texture slots) this shader samples.
@@ -317,6 +377,11 @@ pub struct State {
     pub(crate) vertex: V,
     pub(crate) lod: V,
     pub(crate) grad: [Reg; 2],
+    /// The exports in [`export::MEMORY`], and which elements have been set.
+    memory: [Reg; 6],
+    set: [Mask; 5],
+    /// What goes to memory, if anybody wants to know.
+    pub(crate) stores: Option<Vec<Store>>,
 }
 
 impl Default for State {
@@ -338,6 +403,9 @@ impl Default for State {
             vertex: [0.0; LANES],
             lod: [0.0; LANES],
             grad: [ZERO; 2],
+            memory: [ZERO; 6],
+            set: [0; 5],
+            stores: None,
         }
     }
 }
@@ -437,10 +505,18 @@ impl State {
         self.ps = [0.0; LANES];
         self.lod = [0.0; LANES];
         self.lanes = Default::default();
-        if let Some(p) = &sh.program {
-            self.run_program(p, sh, env);
-            return;
+        if self.stores.is_some() {
+            self.memory = [ZERO; 6];
+            self.set = [0; 5];
         }
+        match &sh.program {
+            Some(p) => self.run_program(p, sh, env),
+            None => self.interpret(sh, env),
+        }
+        self.store();
+    }
+
+    fn interpret(&mut self, sh: &Shader, env: &Env) {
         for _ in 0..100_000 {
             if self.live == 0 {
                 return;
@@ -672,6 +748,9 @@ impl State {
                 }
             }
         }
+        if a.export && a.vdst as usize == export::MEM_ADDR {
+            self.store();
+        }
         for c in 0..4 {
             let bit = 1 << c;
             if a.export {
@@ -704,9 +783,29 @@ impl State {
             export::POSITION => &mut self.position[comp],
             export::POINT_SIZE => &mut self.misc[comp],
             export::DEPTH if comp == 0 => &mut self.depth,
+            _ if self.stores.is_some() && export::MEMORY.contains(&index) => {
+                if let Some(n) = index.checked_sub(export::MEM_ADDR + 1) {
+                    self.set[n] |= mask;
+                }
+                &mut self.memory[index - export::MEM_ADDR][comp]
+            }
             _ => return,
         };
         *dst = select(mask, v, *dst);
+    }
+
+    /// Carry out the writes to memory so far. A shader sets the address before
+    /// the elements, and again for the next ones.
+    fn store(&mut self) {
+        let set = std::mem::take(&mut self.set);
+        let Some(stores) = &mut self.stores else { return };
+        for i in (0..LANES).filter(|i| set.iter().any(|s| s >> i & 1 != 0)) {
+            let at = |r: &Reg| -> [f32; 4] { std::array::from_fn(|c| r[c][i]) };
+            let Some(stream) = Stream::new(at(&self.memory[0]).map(f32::to_bits)) else { continue };
+            for n in (0..5).filter(|&n| set[n] >> i & 1 != 0) {
+                stores.extend(stream.store(n as u32, at(&self.memory[n + 1])));
+            }
+        }
     }
 }
 

@@ -684,7 +684,11 @@ impl Gpu {
             1 => Next::Loud,
             2 => Next::Quiet,
             _ => match (h >> 8 & 0x7F) as u8 {
-                op::DRAW_INDX | op::DRAW_INDX_2 if self.regs[reg::RB_MODECONTROL as usize] & 7 != 6 => Next::Draw,
+                op::DRAW_INDX | op::DRAW_INDX_2
+                    if self.regs[reg::RB_MODECONTROL as usize] & 7 != 6 && !xe_gpu::shader::stores(&self.shaders[0]) =>
+                {
+                    Next::Draw
+                }
                 op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => quiet(word(1) & 0xFFFF, count - 1),
                 op::NOP
                 | op::INDIRECT_BUFFER
@@ -1178,6 +1182,17 @@ mod tests {
         g.catch_up(true, &mut ram);
         while g.step_beside(&mut ram) {}
         assert_eq!(g.draws, 5);
+
+        // Nor does a draw go beside them whose vertices write to memory: its
+        // shader has an allocation of type 3.
+        g.shaders[0] = vec![0, 12 << 12 | 3 << 9, 0];
+        g.catch_up(true, &mut ram);
+        assert_eq!(g.draws, 6);
+        let at = g.regs[reg::CP_RB_WPTR as usize];
+        submit(&mut g, &mut ram, at, &draw);
+        assert!(!g.step_beside(&mut ram));
+        g.catch_up(true, &mut ram);
+        assert_eq!(g.draws, 7);
     }
 
     #[test]

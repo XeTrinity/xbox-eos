@@ -46,6 +46,18 @@ impl Endian {
         };
         b.chunks_exact_mut(unit).for_each(|c| c.reverse());
     }
+
+    /// Write a value to `mem`, whole dwords. A small one goes `skip` bytes in:
+    /// the swap covers the whole dword it lies in.
+    pub fn put(self, mem: &mut [u8], skip: usize, value: &[u8]) {
+        if value.len() < 4 {
+            self.apply(mem);
+            mem[skip..skip + value.len()].copy_from_slice(value);
+        } else {
+            mem.copy_from_slice(value);
+        }
+        self.apply(mem);
+    }
 }
 
 /// The Xenos half float: exponent 31 is an ordinary exponent, there is no
@@ -363,6 +375,28 @@ pub fn encode(format: u8, v: [f32; 4]) -> Option<(u128, u32)> {
         _ => return None,
     };
     Some((bits as u128, bytes))
+}
+
+/// Encode what a shader writes to memory, like [`encode`]. `number` says what
+/// becomes of components that are not floats: 0 fractions, 1 the same with a
+/// sign, 2 and 3 whole numbers without and with one.
+pub fn export(format: u8, number: u32, v: [f32; 4]) -> Option<(u128, u32)> {
+    let encoded = encode(format, v)?;
+    let widths = widths(format);
+    if !(1..=3).contains(&number) || widths[0] == 0 {
+        return Some(encoded);
+    }
+    let (mut bits, mut at) = (0, 0);
+    for (v, n) in v.into_iter().zip(widths).filter(|c| c.1 != 0) {
+        let max = ((1u32 << (n - 1)) - 1) as f32;
+        bits |= match number {
+            1 => put_signed(v, 1.0, n),
+            2 => v.round().clamp(0.0, ((1u32 << n) - 1) as f32) as u64,
+            _ => v.round().clamp(-max - 1.0, max) as i64 as u64 & ((1 << n) - 1),
+        } << at;
+        at += n;
+    }
+    Some((bits as u128, encoded.1))
 }
 
 /// Render target formats in embedded DRAM.

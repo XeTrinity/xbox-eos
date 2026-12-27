@@ -181,10 +181,28 @@ impl Writer<'_> {
         let mut s = String::from(
             "var pc = 0u; var al = 0; var depth = 0u; var calls = 0u;\n\
              var counts: array<u32, 4>; var als: array<i32, 4>; var ret: array<u32, 4>;\n\
-             for (var step = 0u; step < 20000u; step++) {\nswitch pc {\n",
+             for (var step = 0u; step < 20000u;) {\n",
         );
+        // Whoever jumps ahead waits there for the others, in order: a card
+        // runs vertices and pixels in groups, and would otherwise go through
+        // the same instructions once for each of them.
+        let last = self.sh.cf.len();
+        let mut starts = vec![false; last + 1];
+        (starts[0], starts[last]) = (true, true);
         for (n, cf) in self.sh.cf.iter().enumerate() {
-            let _ = writeln!(s, "case {n}u {{ pc = {}u;", n + 1);
+            let to = match *cf {
+                Cf::Nop | Cf::Exec { .. } => continue,
+                Cf::LoopStart { exit: to, .. } | Cf::LoopEnd { body: to, .. } | Cf::Call { to, .. } | Cf::Jump { to, .. } => to as usize,
+                Cf::Return => last,
+            };
+            starts[n + 1] = true;
+            starts[to.min(last)] = true;
+        }
+        for (n, cf) in self.sh.cf.iter().enumerate() {
+            if starts[n] {
+                let next = (n + 1..).find(|&n| starts[n]).unwrap();
+                let _ = writeln!(s, "if pc == {n}u {{ pc = {next}u; step += {}u;", next - n);
+            }
             match *cf {
                 Cf::Nop => {}
                 Cf::Exec { addr, count, cond, end } => {
@@ -220,9 +238,12 @@ impl Writer<'_> {
                     let _ = writeln!(s, "if {c} {{ pc = {to}u; }}");
                 }
             }
-            s += "}\n";
+            if starts[n + 1] {
+                s += "}\n";
+            }
         }
-        s + "default { return; }\n}\n}\n"
+        let _ = writeln!(s, "if pc >= {last}u {{ return; }}\n}}");
+        s
     }
 
     fn cond(&self, c: Cond) -> Option<String> {
@@ -316,6 +337,11 @@ impl Writer<'_> {
         }
         if a.export {
             let Some(dst) = self.export(a.vdst) else { return s };
+            if self.sh.stores && a.vdst as usize == export::MEM_ADDR {
+                s += "send(); ";
+            } else if self.sh.stores && export::MEMORY.contains(&(a.vdst as usize)) && a.vmask | a.smask | a.ones | a.zeros != 0 {
+                let _ = write!(s, "m_has |= {}u; ", 1 << (a.vdst as usize - export::MEM_ADDR - 1));
+            }
             for (c, comp) in COMPS.iter().enumerate() {
                 let bit = 1 << c;
                 let value = if a.vmask & bit != 0 {
@@ -357,6 +383,8 @@ impl Writer<'_> {
             ('v', n @ 0..16) => format!("vo{n}"),
             ('v', export::POSITION) => "v_position".into(),
             ('v', export::POINT_SIZE) => "v_misc".into(),
+            ('v', export::MEM_ADDR) if self.sh.stores => "m_at".into(),
+            ('v', n) if self.sh.stores && export::MEMORY.contains(&n) => format!("m_data[{}]", n - export::MEM_ADDR - 1),
             ('p', n @ 0..4) => format!("po{n}"),
             ('p', export::DEPTH) => "p_depth".into(),
             _ => return None,
@@ -479,7 +507,7 @@ impl Writer<'_> {
         }
         let index = if v.round { "floor(vertex + 0.5)" } else { "floor(vertex)" };
         let _ = write!(s, "let f = u.vf[{n}]; let at = f.x + bitcast<u32>(i32({index}) * {} + {}); ", v.stride, v.offset);
-        let word = |n: u32| format!("swap(mem[(at + {n}u) & 0x7FFFFFFu], f.y)");
+        let word = |n: u32| format!("swap(word((at + {n}u) & 0x7FFFFFFu), f.y)");
         let words = match v.format {
             26 | 32 | 34 | 37 => 2,
             57 => 3,

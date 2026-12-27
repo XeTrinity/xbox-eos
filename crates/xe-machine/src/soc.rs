@@ -737,6 +737,10 @@ impl Bus for Soc {
         Some(match (at as usize).checked_sub(phys::RAM_SIZE as usize) {
             Some(o) => (self.sram[o..].as_mut_ptr(), !code),
             None => {
+                // The rest of the page can be used without waiting for the card.
+                if self.gpu.renderer.pages().is_some_and(|p| p.partly(at as usize)) {
+                    return None;
+                }
                 self.before_access(at as usize, 0x1000, write);
                 let pages = self.gpu.renderer.pages();
                 let writable = !code && pages.is_none_or(|p| !p.watched(at as usize, 0x1000));

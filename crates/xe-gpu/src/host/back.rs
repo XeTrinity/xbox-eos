@@ -16,7 +16,7 @@ use xe_probe::Track;
 
 use super::clock::Clock;
 use super::pages::Copies;
-use super::pipeline::{self, Pipeline, Shape};
+use super::pipeline::{self, Pipeline, Shape, Stages};
 use super::target::{self, Targets};
 use super::texture::Textures;
 use super::{Card, MEMORY};
@@ -39,6 +39,8 @@ const SUBMISSIONS: usize = 2;
 const PASSES: usize = 4096;
 /// Which of a draw's uniform words is the place of its first index.
 pub const FIRST: usize = 17;
+/// Vertices in a workgroup of `stream.wgsl`.
+const STREAMED: u32 = 64;
 
 /// A stretch of work, and the data it refers to by ranges.
 #[derive(Default)]
@@ -129,6 +131,8 @@ pub struct Draw {
     pub pipeline: usize,
     /// Leave it out if the pipeline is not built yet.
     pub optional: bool,
+    /// What is in memory makes no difference to it.
+    pub constant_result: bool,
     pub shape: Shape,
     pub colors: [Option<target::Key>; 4],
     pub depth: Option<target::Key>,
@@ -143,6 +147,7 @@ pub struct Draw {
     pub uniforms: Range<usize>,
     /// The memory its vertices are in.
     pub vertices: Range<usize>,
+    pub streams: Range<usize>,
     /// What to bind for its textures and samplers.
     pub slots: Range<usize>,
 }
@@ -270,7 +275,9 @@ impl Core {
     fn writing(&mut self, r: Range<usize>) {
         self.using(r.start, r.len());
         self.copies.change(r.start, r.len());
-        self.resolved.push(r);
+        if !self.resolved.contains(&r) {
+            self.resolved.push(r);
+        }
     }
 
     fn end_pass(&mut self) {
@@ -491,7 +498,7 @@ pub(crate) struct Back {
     targets: Targets,
     textures: Textures,
     pipelines: Vec<Result<Pipeline, Receiver<Pipeline>>>,
-    bind: BindGroup,
+    binds: [BindGroup; 2],
     /// Textures and samplers, by pipeline and their numbers.
     groups: FxHashMap<Vec<u64>, BindGroup>,
     /// The key of the group being looked for.
@@ -507,8 +514,8 @@ impl Back {
     pub fn new(card: Card) -> Back {
         let core = Core::new(card);
         let d = &core.card.device;
-        let common = pipeline::common_layout(d);
-        let bind = group(d, &common, &[core.mem.as_entire_binding(), core.window(), core.indices.as_entire_binding()]);
+        let binds = pipeline::common_layouts(d)
+            .map(|common| group(d, &common, &[core.mem.as_entire_binding(), core.window(), core.indices.as_entire_binding()]));
         let blank = [TextureDimension::D2, TextureDimension::D3].map(|dimension| {
             let t = d.create_texture(&TextureDescriptor {
                 label: Some("blank"),
@@ -532,7 +539,11 @@ impl Back {
             (layout, p)
         };
         Back {
-            resolve: program(&[storage_entry(0, c, true), uniform, storage_entry(2, c, false)], include_str!("resolve.wgsl"), "resolve"),
+            resolve: program(
+                &[storage_entry(0, c, true), uniform, storage_entry(2, c, false)],
+                concat!(include_str!("encode.wgsl"), include_str!("resolve.wgsl")),
+                "resolve",
+            ),
             fill: program(&[storage_entry(0, c, false), uniform, storage_entry(2, c, false)], include_str!("fill.wgsl"), "fill"),
             targets: Targets::new(d),
             textures: Textures::default(),
@@ -540,7 +551,7 @@ impl Back {
             groups: HashMap::default(),
             wanted: Vec::new(),
             scanout: None,
-            bind,
+            binds,
             blank,
             core,
         }
@@ -728,6 +739,19 @@ impl Back {
         uniforms[FIRST] = first;
         let at = f.uniform(uniforms);
 
+        let pipeline = match &pipe.stages {
+            Stages::Draw(p) => p,
+            Stages::Stream(p) => {
+                let mut pass = f.main().begin_compute_pass(&Default::default());
+                pass.set_pipeline(p);
+                pass.set_bind_group(0, &self.binds[1], &[at]);
+                pass.set_bind_group(1, binds, &[]);
+                pass.dispatch_workgroups((d.indices.len() as u32).div_ceil(STREAMED), 1, 1);
+                drop(pass);
+                b.spans[d.streams.clone()].iter().for_each(|&(at, len)| f.writing(at..at + len));
+                return;
+            }
+        };
         if open != Some(attachments) || f.pass.is_none() {
             let colors = attachments.0.map(|t| t.map(|t| self.targets.view(t)));
             let count = colors.iter().rposition(|t| t.is_some()).map_or(0, |n| n + 1);
@@ -744,8 +768,8 @@ impl Back {
         }
         f.drawn[0] += 1;
         let pass = &mut f.pass.as_mut().unwrap().1;
-        pass.set_pipeline(&pipe.pipeline);
-        pass.set_bind_group(0, &self.bind, &[at]);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.binds[0], &[at]);
         pass.set_bind_group(1, binds, &[]);
         let c = d.clip;
         pass.set_scissor_rect(c[0], c[1], c[2] - c[0], c[3] - c[1]);

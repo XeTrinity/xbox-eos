@@ -3,6 +3,7 @@
 //! [`Pages`] is for the side that has guest memory, [`Copies`] for the thread
 //! that has the card.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering::*};
@@ -25,6 +26,8 @@ pub struct Pages {
     pub clock: u32,
     /// Pages that memory does not have yet.
     pub pending: u32,
+    /// What the host GPU wrote of pending pages that it wrote only part of.
+    parts: HashMap<usize, Range<usize>>,
     claims: Claims,
     slots: Arc<Slots>,
 }
@@ -81,6 +84,7 @@ impl Pages {
             state: (0..memory >> SHIFT).map(|_| AtomicU8::new(0)).collect(),
             clock: 1,
             pending: 0,
+            parts: HashMap::new(),
             claims: Claims::default(),
             slots: Arc::new(Slots((0..memory >> SHIFT).map(|_| AtomicU16::new(0)).collect())),
         }
@@ -124,10 +128,23 @@ impl Pages {
         self.state[self.clip(at, len)].iter().any(|s| s.load(Relaxed) != 0)
     }
 
-    /// Whether memory lacks something in this range.
+    /// Whether memory lacks something in the pages of this range.
     #[inline]
     pub fn pending(&self, at: usize, len: usize) -> bool {
         self.pending != 0 && self.state[self.clip(at, len)].iter().any(|s| s.load(Relaxed) & PENDING != 0)
+    }
+
+    /// Whether memory lacks something in this range itself.
+    #[inline]
+    pub fn lacking(&self, at: usize, len: usize) -> bool {
+        self.pending(at, len)
+            && self.clip(at, len).any(|n| {
+                self.state[n].load(Relaxed) & PENDING != 0 && self.parts.get(&n).is_none_or(|part| part.start < at + len && at < part.end)
+            })
+    }
+
+    pub fn partly(&self, at: usize) -> bool {
+        self.parts.contains_key(&(at >> SHIFT))
     }
 
     /// Whether counts are on their way to somewhere in this range.
@@ -144,16 +161,22 @@ impl Pages {
         self.clock += 1;
     }
 
-    /// Memory has changed. Nothing in the range may be pending.
+    /// Memory has changed. It may not be lacking anything in the range.
     pub fn written(&mut self, at: usize, len: usize) {
-        let r = self.clip(at, len);
-        self.state[r].iter().for_each(|s| s.store(0, Release));
+        for n in self.clip(at, len) {
+            let left = if self.parts.contains_key(&n) { PENDING } else { 0 };
+            self.state[n].store(left, Release);
+        }
         self.clock += 1;
     }
 
     /// The copy of the page at `at` turned out not to be as new as memory.
     pub fn outdated(&mut self, at: usize) {
-        let _ = self.state[at >> SHIFT].compare_exchange(CURRENT, 0, Release, Relaxed);
+        if self.partly(at) {
+            self.state[at >> SHIFT].store(PENDING, Release);
+        } else {
+            let _ = self.state[at >> SHIFT].compare_exchange(CURRENT, 0, Release, Relaxed);
+        }
         self.clock += 1;
     }
 
@@ -166,8 +189,15 @@ impl Pages {
         }
         let mut n = r.start;
         while n < r.end {
+            if self.state[n].load(Relaxed) == PENDING {
+                // The host GPU's part of it stays.
+                let part = self.lacked(n);
+                let around = [n << SHIFT..part.start, part.end..(n + 1) << SHIFT];
+                around.into_iter().filter(|r| !r.is_empty()).for_each(&mut copy);
+                self.state[n].store(CURRENT | PENDING, Relaxed);
+            }
             let from = n;
-            while n < r.end && self.state[n].load(Relaxed) & CURRENT == 0 {
+            while n < r.end && self.state[n].load(Relaxed) & (CURRENT | PENDING) == 0 {
                 if self.state[n].load(Relaxed) == 0 {
                     self.state[n].store(CURRENT, Relaxed);
                     self.claims.pages.push(n as u32);
@@ -176,22 +206,37 @@ impl Pages {
             }
             if n > from {
                 copy(from << SHIFT..n << SHIFT);
+            } else {
+                n += 1;
             }
-            n += 1;
         }
+    }
+
+    /// What memory lacks of page `n`, which is pending.
+    fn lacked(&self, n: usize) -> Range<usize> {
+        self.parts.get(&n).cloned().unwrap_or(n << SHIFT..(n + 1) << SHIFT)
     }
 
     /// The host GPU is writing this range, whose copy is current.
     pub fn resolved(&mut self, at: usize, len: usize) {
         self.claims.reads = true;
         for n in self.clip(at, len) {
-            self.pending += (self.state[n].load(Relaxed) & PENDING == 0) as u32;
+            let page = n << SHIFT..(n + 1) << SHIFT;
+            let mut part = at.max(page.start)..(at + len).min(page.end);
+            if self.state[n].load(Relaxed) & PENDING == 0 {
+                self.pending += 1;
+            } else {
+                part = self.parts.remove(&n).map_or(page.clone(), |p| p.start.min(part.start)..p.end.max(part.end));
+            }
+            if part != page {
+                self.parts.insert(n, part);
+            }
             self.state[n].store(CURRENT | PENDING, Relaxed);
         }
     }
 
-    /// The pending ranges, as bytes. Call [`Pages::settled`] once memory has
-    /// them.
+    /// The pages of the pending ranges, as bytes. Give [`Pages::settle`] what
+    /// the host GPU has there.
     pub fn all_pending(&self) -> Vec<Range<usize>> {
         let mut out: Vec<Range<usize>> = Vec::new();
         if self.pending == 0 {
@@ -208,10 +253,21 @@ impl Pages {
         out
     }
 
-    pub fn settled(&mut self, ranges: &[Range<usize>]) {
-        for r in ranges {
-            self.state[r.start >> SHIFT..r.end >> SHIFT].iter().for_each(|s| s.store(CURRENT, Release));
-            self.pending -= (r.len() >> SHIFT) as u32;
+    pub fn all_partly(&self) -> Vec<Range<usize>> {
+        self.parts.keys().map(|n| n << SHIFT..(n + 1) << SHIFT).collect()
+    }
+
+    /// Put what memory lacks of the pages from `at` on into it.
+    pub fn settle(&mut self, at: usize, copy: &[u8], ram: &mut [u8]) {
+        for (n, page) in (at >> SHIFT..).zip(copy.chunks(PAGE)) {
+            let state = self.state[n].load(Relaxed);
+            if state & PENDING != 0 {
+                let part = self.lacked(n);
+                ram[part.clone()].copy_from_slice(&page[part.start - (n << SHIFT)..part.end - (n << SHIFT)]);
+                self.parts.remove(&n);
+                self.pending -= 1;
+                self.state[n].store(state & CURRENT, Release);
+            }
         }
     }
 
@@ -219,6 +275,7 @@ impl Pages {
     pub fn reset(&mut self) {
         self.state.iter().for_each(|s| s.store(0, Release));
         self.pending = 0;
+        self.parts.clear();
         self.clock += 1;
     }
 }
@@ -292,9 +349,46 @@ mod tests {
         assert!(p.pending(4 * PAGE + 9, 1) && !p.pending(PAGE, PAGE));
         let all = p.all_pending();
         assert_eq!(all, [2 * PAGE..5 * PAGE]);
-        p.settled(&all);
+        p.settle(2 * PAGE, &[0; 3 * PAGE], &mut [0; 16 * PAGE]);
         assert!(!p.pending(2 * PAGE, PAGE) && p.watched(2 * PAGE, 1));
         assert!(p.all_pending().is_empty());
+    }
+
+    #[test]
+    fn only_what_the_card_wrote_of_a_page_is_lacking() {
+        let mut p = Pages::new(16 * PAGE);
+        p.resolved(2 * PAGE + 0x800, PAGE);
+        assert!(p.lacking(2 * PAGE + 0x800, 4) && p.lacking(3 * PAGE + 0x7FC, 4) && p.lacking(2 * PAGE, PAGE));
+        assert!(!p.lacking(2 * PAGE + 0x7FC, 4) && !p.lacking(3 * PAGE + 0x800, 4));
+        assert!(p.pending(3 * PAGE + 0x800, 4) && p.partly(3 * PAGE + 0x800));
+        p.resolved(3 * PAGE + 0x400, 0x800);
+        assert!(p.lacking(3 * PAGE + 0x800, 4) && !p.lacking(3 * PAGE + 0xC00, 4));
+        p.resolved(2 * PAGE, PAGE);
+        assert!(p.lacking(2 * PAGE, 4) && !p.partly(2 * PAGE));
+        // Part of a page that lacked all of it.
+        p.resolved(2 * PAGE, 16);
+        assert!(p.lacking(2 * PAGE + 0x800, 4));
+        p.settle(2 * PAGE, &[0; 2 * PAGE], &mut [0; 16 * PAGE]);
+        assert!(!p.lacking(2 * PAGE, 2 * PAGE) && !p.partly(3 * PAGE) && p.pending == 0);
+    }
+
+    #[test]
+    fn the_rest_of_a_page_the_card_writes_belongs_to_memory() {
+        let mut p = Pages::new(16 * PAGE);
+        let (mut ram, card) = (vec![1; 16 * PAGE], vec![2; PAGE]);
+        p.resolved(2 * PAGE + 0x400, 0x800);
+        p.written(2 * PAGE, 4);
+        assert!(p.lacking(2 * PAGE + 0x400, 4));
+        let mut got = Vec::new();
+        p.stale(2 * PAGE, 2 * PAGE, |r| got.push(r));
+        assert_eq!(got, [2 * PAGE..2 * PAGE + 0x400, 2 * PAGE + 0xC00..3 * PAGE, 3 * PAGE..4 * PAGE]);
+        p.stale(2 * PAGE, 2 * PAGE, |_| panic!("nothing changed"));
+        p.written(2 * PAGE, 4);
+        p.settle(2 * PAGE, &card, &mut ram);
+        let want = |at: usize| if (0x400..0xC00).contains(&(at % PAGE)) { 2 } else { 1 };
+        assert!((2 * PAGE..3 * PAGE).all(|at| ram[at] == want(at)));
+        // The copy does not have what was written last.
+        assert!(!p.watched(2 * PAGE, PAGE));
     }
 
     #[test]
@@ -315,7 +409,7 @@ mod tests {
         let mut p = Pages::new(16 * PAGE);
         p.resolved(2 * PAGE, 2 * PAGE);
         p.resolved(8 * PAGE, PAGE);
-        p.settled(&[2 * PAGE..4 * PAGE]);
+        p.settle(2 * PAGE, &[0; 2 * PAGE], &mut [0; 16 * PAGE]);
         assert!(!p.pending(2 * PAGE, 2 * PAGE) && p.pending(8 * PAGE, 1));
         assert_eq!((p.pending, p.all_pending()), (1, vec![8 * PAGE..9 * PAGE]));
     }

@@ -12,6 +12,7 @@ pub mod host;
 pub mod scanout;
 pub mod shader;
 mod simd;
+mod stream;
 pub mod trace;
 
 pub use draw::{Indices, Renderer};

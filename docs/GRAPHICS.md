@@ -33,6 +33,27 @@ A read has to wait for everything drawn before it. Skate 3 looks in every frame 
 drew in the one before, and lost 5 to 10 ms to the draws in between. So a page that was read once is
 copied back right after each later resolve to it, until nobody has read it for some time.
 
+## Shaders that write to memory
+
+A vertex shader can write to memory (memory export). Halo 4 uses it for faces, skin and particles. The
+card runs such a shader in a compute pass, once for each vertex (`xe-gpu/src/host/stream.wgsl`), and
+then does the draw as usual. In pixel shaders this is not supported yet.
+
+- The game says in shader constants where it writes, so all of those ranges count as changed on the
+  card. Halo 4 has a buffer that begins and ends in the middle of a page, with variables of its own
+  around it that it uses in every frame. So for a page that was written in part it is known which
+  part, and the rest can be used without waiting for the card.
+- Halo 4 updates particles with more than 100 draws in a row that write to memory and otherwise only
+  count samples of a point that never moves. Changing between compute and render passes each time
+  took the card longer than the rest of the picture. So the writes of such draws go first.
+- Modern Warfare 3 does so for each of its many small groups of particles, and draws them with the
+  same draw. Such writes go before earlier draws that do not read what they change.
+- It also reuses the memory of old particles for something else some frames later. The console then had
+  to wait for the card each time. Once that has happened, everything such draws write is copied back
+  ahead of time.
+- Branches in shaders become a list of blocks that is gone through in order, and those that jump ahead
+  wait. As a `switch` in a loop, a card goes through the same instructions once for each vertex.
+
 ## Polygon offset
 
 The part that goes with a polygon's slope is worked out in the vertex shader. wgpu makes it part of
@@ -46,6 +67,12 @@ pipelines where about 500 do, and used up the computer's memory.
 - A position with a w of 0 lies as far out as coordinates go, except where it is 0 itself. Halo: Reach
   fills a surface with a rectangle like that. This follows from what the game expects, not from a
   description of the hardware.
+- **Streams.** A constant describes where a shader writes. Word 0 has the address in dwords and 1 in
+  the top two bits, word 1 the number of the first element, word 2 the endianness (bits 0 to 2),
+  format (8 to 13), kind of number (16 to 18) and whether red and blue change places (19), word 3 how
+  many elements there are. Export 32 takes the constant with the number of an element added to y,
+  exports 33 to 37 that element and the four after it. This comes from Xenia's description of memory
+  export.
 - A texture format with fewer than four components repeats its last one in those it lacks. This comes
   from Xenia's tables of formats.
 - **Counting samples.** The driver fills a place in memory with 0xFFFF_FFED, names it in register
