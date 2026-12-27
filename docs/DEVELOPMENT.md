@@ -4,7 +4,8 @@ The rules for changes are in [AGENTS.md](../AGENTS.md).
 
 ## Build
 
-Install [Rust](https://rustup.rs) and [Bun](https://bun.sh), then:
+Install [Rust](https://rustup.rs) and [Bun](https://bun.sh), then run `build.bat` on Windows or
+`./build.sh` on Linux. They do this:
 
 ```
 cd launcher
