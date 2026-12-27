@@ -9,6 +9,7 @@ mod guide;
 mod input;
 mod job;
 mod machine;
+mod overlay;
 mod perf;
 mod remote;
 mod sound;

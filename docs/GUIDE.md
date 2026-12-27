@@ -22,7 +22,7 @@ Windows settings, under Gaming > Game Bar. The controller part of the launcher's
 | F5, F9 | Quick save, quick load: one for each disc |
 | F8 | Pause |
 | F11 | Full screen |
-| F3 | Frame times |
+| F3 | How well the game runs, and what holds it up: a little, then all, then nothing |
 | F12 | Developer view |
 
 A quick save stops working once the console writes to the hard drive, for example because the game

@@ -73,7 +73,7 @@ fn tools(ui: &mut Ui, f: &Facts, sound: &mut Sound, wide: bool, acts: &mut Vec<A
     more(ui, f, acts);
     let (icon, name) = if f.fullscreen { (Icon::Minimize, "Leave full screen (F11)") } else { (Icon::Maximize, "Full screen (F11)") };
     tool(ui, acts, icon, name, true, Act::Fullscreen);
-    tool(ui, acts, Icon::Gauge, "Frame times (F3)", true, Act::Stats);
+    tool(ui, acts, Icon::Gauge, "Performance (F3)", true, Act::Stats);
     divide(ui);
     if wide {
         ui.add_space(4.0);

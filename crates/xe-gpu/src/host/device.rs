@@ -17,6 +17,10 @@ pub struct Timings {
     pub blocked_nanos: AtomicU64,
     /// Time the drawing thread has worked, without its waits for the card.
     pub drawing_nanos: AtomicU64,
+    /// The same for the submitting thread.
+    pub submitting_nanos: AtomicU64,
+    /// Draws left out because their pipeline was not built yet.
+    pub left_out: AtomicU64,
     /// Time the card has worked for the console, while `measure` is set.
     pub card_nanos: AtomicU64,
     pub measure: AtomicBool,
