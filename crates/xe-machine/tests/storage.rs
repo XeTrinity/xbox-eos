@@ -650,9 +650,9 @@ fn a_format_is_the_one_the_console_makes() {
     let mut d = DiskImage::open(&img.0, false).unwrap();
     // Left over from before.
     d.write((STORAGE + 0x2000) / 512, &[0xAA; 512]).unwrap();
-    assert!(!fatx::formatted(&mut d));
+    assert!(!fatx::formatted(&mut d).unwrap());
     fatx::format(&mut d).unwrap();
-    assert!(fatx::formatted(&mut d));
+    assert!(fatx::formatted(&mut d).unwrap());
     let mut page = |at: u64| {
         let mut p = vec![0; 0x1000];
         d.read(at / 512, &mut p).unwrap();
@@ -678,7 +678,7 @@ fn files_come_back_from_a_drive_as_they_went_in() {
     let mut d = DiskImage::open(&img.0, false).unwrap();
     fatx::format(&mut d).unwrap();
     let content = |n: usize| (0..n).map(|i| (i / 0x4000 * 7 + i % 253) as u8).collect::<Vec<u8>>();
-    let mut v = Volume::open(&mut d, STORAGE).unwrap();
+    let mut v = Volume::open(&mut d).unwrap();
     let before = v.free_bytes();
     // More names than one cluster has room for, so the directory's second
     // cluster comes between those of files.
@@ -689,7 +689,7 @@ fn files_come_back_from_a_drive_as_they_went_in() {
     v.add_file(dir, "large", &content(3_000_001), &fatx::SOME_DAY).unwrap();
     v.commit().unwrap();
 
-    let mut v = Volume::open(&mut d, STORAGE).unwrap();
+    let mut v = Volume::open(&mut d).unwrap();
     assert_eq!(before - v.free_bytes(), (300 + 184 + 1 + 2) * 0x4000);
     assert!(v.free_bytes() < v.bytes());
     let mut names = Vec::new();
@@ -708,4 +708,123 @@ fn files_come_back_from_a_drive_as_they_went_in() {
         names.push(i.name.as_str());
     }
     assert_eq!((names.len(), names[299], names[300]), (301, "file 299", "large"));
+}
+
+/// Sectors in a cluster of the FAT32 volume below, where its table and its
+/// clusters are, and what its files take.
+const FAT32_CLUSTER: u64 = 32;
+const FAT32_TABLE: u64 = 32;
+const FAT32_DATA: u64 = FAT32_TABLE + 4096;
+const TABLE_FILE: (u32, u32) = (4, 0x54000);
+const DATA_FILES: [(u32, u32); 2] = [(100, 0x4000_0000), (100 + 0x1_0000, 0x1000_0000)];
+
+fn fat32_entry(name: &str, folder: bool, (first, bytes): (u32, u32)) -> [u8; 64] {
+    let mut e = [0xFF; 64];
+    e[0] = 0x41;
+    (e[11], e[12], e[13]) = (0x0F, 0, 0);
+    e[26..28].fill(0);
+    let places = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    for (at, c) in places.into_iter().zip(name.encode_utf16().chain([0])) {
+        e[at..at + 2].copy_from_slice(&c.to_le_bytes());
+    }
+    e[32..].fill(0);
+    e[32..43].copy_from_slice(b"SHORT~1    ");
+    e[43] = if folder { 0x10 } else { 0x20 };
+    let [a, b, c, d] = first.to_le_bytes();
+    (e[58], e[59], e[52], e[53]) = (a, b, c, d);
+    e[60..].copy_from_slice(&if folder { 0 } else { bytes }.to_le_bytes());
+    e
+}
+
+fn fat32_link(d: &mut DiskImage, cluster: u32, to: u32) {
+    let (sector, at) = (FAT32_TABLE + cluster as u64 / 128, cluster as usize % 128 * 4);
+    let mut s = [0; 512];
+    d.read(sector, &mut s).unwrap();
+    s[at..at + 4].copy_from_slice(&to.to_le_bytes());
+    d.write(sector, &s).unwrap();
+}
+
+/// A USB drive laid out as the console does it, without what it signs.
+fn usb_drive(img: &Temp) -> DiskImage {
+    DiskImage::create_usb(&img.0, 8_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    let at = |cluster: u32| FAT32_DATA + (cluster as u64 - 2) * FAT32_CLUSTER;
+    let mut boot = [0; 512];
+    (boot[12], boot[13], boot[14], boot[16]) = (2, FAT32_CLUSTER as u8, FAT32_TABLE as u8, 1);
+    boot[36..40].copy_from_slice(&4096u32.to_le_bytes());
+    boot[44] = 2;
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    boot[510..].copy_from_slice(&[0x55, 0xAA]);
+    d.write(0, &boot).unwrap();
+    let mut folder = [0; 512];
+    folder[..64].copy_from_slice(&fat32_entry("Xbox360", true, (3, 0)));
+    d.write(at(2), &folder).unwrap();
+    let mut files = [0; 512];
+    for (i, (name, file)) in [("Data0001", TABLE_FILE), ("Data0002", DATA_FILES[0]), ("Data0003", DATA_FILES[1])].into_iter().enumerate() {
+        files[64 * i..][..64].copy_from_slice(&fat32_entry(name, false, file));
+        let (first, count) = (file.0, file.1.div_ceil(512 * FAT32_CLUSTER as u32));
+        let mut links = vec![0; ((first % 128 + count) as usize * 4).next_multiple_of(512)];
+        d.read(FAT32_TABLE + first as u64 / 128, &mut links).unwrap();
+        for n in 0..count {
+            let to = if n + 1 == count { 0x0FFF_FFFF } else { first + n + 1 };
+            links[(first % 128 + n) as usize * 4..][..4].copy_from_slice(&to.to_le_bytes());
+        }
+        d.write(FAT32_TABLE + first as u64 / 128, &links).unwrap();
+    }
+    d.write(at(3), &files).unwrap();
+    for folder in [2, 3] {
+        fat32_link(&mut d, folder, 0x0FFF_FFFF);
+    }
+
+    let mut header = [0xFF; 512];
+    header[..18].copy_from_slice(b"XTAF\0\0\0\x01\0\0\0\x20\0\0\0\x01\0\0");
+    d.write(at(TABLE_FILE.0), &header).unwrap();
+    let mut table = [0; 512];
+    table[..8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
+    d.write(at(TABLE_FILE.0) + 8, &table).unwrap();
+    d.write(at(DATA_FILES[0].0), &[0xFF; 0x4000]).unwrap();
+    d
+}
+
+#[test]
+fn files_go_on_a_usb_drive_that_the_console_has_formatted() {
+    let img = Temp::new("usb");
+    let mut d = usb_drive(&img);
+    let mut v = Volume::open(&mut d).unwrap();
+    assert_eq!(v.bytes(), 0x5000_0000);
+    assert_eq!(v.free_bytes(), 0x5000_0000 - 0x4000);
+    v.add_file(1, "hello", &[7; 0x5000], &fatx::SOME_DAY).unwrap();
+    v.commit().unwrap();
+    let mut v = Volume::open(&mut d).unwrap();
+    let root = v.root().unwrap();
+    let mut out = Vec::new();
+    v.copy(&root[0], u32::MAX, &mut out, |_| ()).unwrap();
+    assert!(out == [7; 0x5000]);
+}
+
+#[test]
+fn a_usb_drive_that_is_blank_or_damaged_is_told_apart() {
+    let img = Temp::new("usb-blank");
+    DiskImage::create_usb(&img.0, 8_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    assert!(!fatx::formatted(&mut d).unwrap());
+    assert!(fatx::format(&mut d).is_err(), "the console signs it");
+
+    let ends = 0x0FFF_FFFF;
+    let damages = [
+        ("a file in pieces", DATA_FILES[0].0 + 9, 5),
+        ("a file that is cut short", DATA_FILES[1].0 + 9, ends),
+        ("a link to nowhere", TABLE_FILE.0, 0x0EEE_EEEE),
+        ("a folder that goes on in nothing", 3, 1),
+    ];
+    for (n, (what, cluster, to)) in damages.into_iter().enumerate() {
+        let img = Temp::new(&format!("usb-damaged-{n}"));
+        let mut d = usb_drive(&img);
+        if cluster == 3 {
+            // Full, so that the folder's next cluster matters.
+            d.write(FAT32_DATA + FAT32_CLUSTER, &[0xE5; 0x4000]).unwrap();
+        }
+        fat32_link(&mut d, cluster, to);
+        assert!(fatx::formatted(&mut d).is_err(), "{what}");
+    }
 }

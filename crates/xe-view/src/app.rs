@@ -187,6 +187,7 @@ impl App {
         b.trace_len = 0;
         b.disc = self.tray.clone();
         b.hdd = self.drive();
+        b.usb = self.usb();
         b.hdd_scratch = o.hdd_scratch;
         b.fast_drives = o.fast_drives || self.settings.fast_drives;
         b.cache = Some(o.cache.clone().unwrap_or_else(|| self.home.join("cache")));
@@ -212,6 +213,11 @@ impl App {
 
     fn drive(&self) -> Option<PathBuf> {
         self.options.hdd.clone().or_else(|| self.settings.attached(&self.home))
+    }
+
+    fn usb(&self) -> Vec<PathBuf> {
+        let own = self.options.hdd.is_none() && self.options.usb.is_empty();
+        if own { self.settings.usb(&self.home) } else { self.options.usb.clone() }
     }
 
     fn start(&mut self, ctx: &egui::Context, resume: Option<PathBuf>) {
@@ -550,9 +556,10 @@ impl App {
     fn trouble(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let Some(why) = self.console.trouble().map(str::to_string) else { return };
         let boot = self.boot();
-        let missing = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| !p.exists());
         let no_files = [&boot.nand, &boot.keys, &boot.fuses].iter().any(|p| !p.exists());
-        let gone = [(no_files, Gone::Files), (missing(&boot.hdd), Gone::Drive), (missing(&boot.disc), Gone::Disc)];
+        let no_drive = boot.hdd.iter().chain(&boot.usb).any(|p| !p.exists());
+        let no_disc = boot.disc.is_some_and(|p| !p.exists());
+        let gone = [(no_files, Gone::Files), (no_drive, Gone::Drive), (no_disc, Gone::Disc)];
         let gone = gone.into_iter().find(|g| g.0).map(|g| g.1);
         let (title, text) = explain(&why, self.console.never_started(), gone);
         let ctx = ui.ctx().clone();
@@ -711,9 +718,9 @@ fn state_name(game: Option<&str>, disc: Option<[u8; 2]>) -> String {
 /// Why a quick save or a disc was turned down.
 fn plain(why: &str) -> String {
     let text = if why.contains("written to since") {
-        "This quick save does not fit any more. The console has written to its hard drive since, and going back would damage what is on it."
-    } else if why.contains("another hard drive") {
-        "This quick save was made with another hard drive in the console."
+        "This quick save does not fit any more. The console has written to its drives since, and going back would damage what is on them."
+    } else if ["made with another drive", "drive, and there is none now", "cannot resume with one"].iter().any(|s| why.contains(s)) {
+        "This quick save was made with other drives connected to the console."
     } else {
         return why.into();
     };
@@ -726,13 +733,13 @@ fn explain(why: &str, never_started: bool, gone: Option<Gone>) -> (&'static str,
     let has = |s: &str| why.contains(s);
     if never_started {
         let text = if has("in use by another emulator") {
-            "Its hard drive is in use by another window of xbox-eos. Turn that console off first, or attach another drive."
+            "One of its drives is in use by another window of xbox-eos. Turn that console off first, or connect another drive."
         } else if has("onebl_key") || has("CB is not decrypted") {
             "The 1BL key is missing or wrong, so the first bootloader stays closed."
         } else if let Some(gone) = gone {
             match gone {
                 Gone::Drive => {
-                    "Its hard drive is not where it was. Connect another one on the launcher's page \"Hard drives\", or disconnect it."
+                    "One of its drives is not where it was. Connect another one on the launcher's page \"Drives\", or disconnect it."
                 }
                 Gone::Disc => "The disc image is not where it was.",
                 Gone::Files => "One of its files is not where it was. The launcher's page \"Console setup\" says which.",
@@ -873,11 +880,12 @@ impl App {
 
     fn bar(&mut self, ui: &mut Ui) -> Vec<Act> {
         let (disc, gamepad) = (self.disc_name(), self.input.gamepad());
-        let drive = self.drive().map(|d| d.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let drives = self.drive().into_iter().chain(self.usb());
+        let drives: Vec<_> = drives.map(|d| d.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
         let facts = bar::Facts {
             console: &self.console,
             disc: disc.as_deref(),
-            drive: drive.as_deref(),
+            drives: &drives,
             gamepad: gamepad.as_deref(),
             fullscreen: self.fullscreen,
         };

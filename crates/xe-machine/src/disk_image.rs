@@ -1,5 +1,6 @@
-//! The file behind the emulated hard drive: the drive's sectors from the
-//! start of the file, then one 4 KB page that marks it as made here.
+//! The file behind an emulated drive: the drive's sectors from the start of
+//! the file, then one 4 KB page that marks it as made here and tells whether
+//! it is a hard drive or one for USB.
 //!
 //! Only files with that page are ever opened for writing, so a dump of a
 //! real drive (or any other file) named by mistake is refused.
@@ -22,8 +23,17 @@ const CHUNK: u64 = 4096;
 const TRAILER: u64 = 4096;
 const MAGIC: &[u8; 16] = b"XBOX-EOS DISK 1\n";
 
+/// Where a drive goes. The console lays them out differently: in the other
+/// place one looks unformatted, and it offers to wipe it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Hard = 0,
+    Usb = 1,
+}
+
 pub struct DiskImage {
     file: File,
+    pub kind: Kind,
     pub sectors: u64,
     pub serial: [u8; 20],
     id: u64,
@@ -86,25 +96,41 @@ pub fn on_disk(path: &Path) -> Result<u64> {
 }
 
 impl DiskImage {
-    /// Make a blank drive. Never replaces a file.
+    /// Make a blank hard drive. Never replaces a file.
     pub fn create(path: &Path, sectors: u64) -> Result<()> {
+        Self::make(path, sectors, Kind::Hard, unique()).map(drop)
+    }
+
+    /// Make a blank USB drive, which the console formats. Never replaces a file.
+    pub fn create_usb(path: &Path, sectors: u64) -> Result<()> {
+        Self::make(path, sectors, Kind::Usb, unique()).map(drop)
+    }
+
+    /// Make a blank drive of another size that the console takes for this one.
+    pub fn successor(&self, path: &Path, sectors: u64) -> Result<Self> {
+        Self::make(path, sectors, self.kind, self.id)
+    }
+
+    fn make(path: &Path, sectors: u64, kind: Kind, id: u64) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        let made = Self::fill(file, sectors & !(CHUNK / SECTOR as u64 - 1));
+        let made = Self::fill(file, sectors & !(CHUNK / SECTOR as u64 - 1), kind, id);
         if made.is_err() {
             let _ = std::fs::remove_file(path);
         }
         made
     }
 
-    fn fill(file: File, sectors: u64) -> Result<()> {
+    fn fill(file: File, sectors: u64, kind: Kind, id: u64) -> Result<Self> {
         make_sparse(&file)?;
         file.set_len(sectors * SECTOR as u64 + TRAILER)?;
-        let id = unique();
         let serial = format!("EOS{id:017x}").into_bytes().try_into().unwrap();
-        let mut d = DiskImage { file, sectors, serial, id, generation: unique(), sealed: Cell::new(true), scratch: None };
+        let mut d = DiskImage { file, kind, sectors, serial, id, generation: unique(), sealed: Cell::new(true), scratch: None };
         d.mark()?;
-        d.write(crate::disk::SECURITY_SECTOR, &crate::disk::security_sector(&d.serial, sectors))?;
-        d.file.sync_all()
+        if kind == Kind::Hard {
+            d.write(crate::disk::SECURITY_SECTOR, &crate::disk::security_sector(&d.serial, sectors))?;
+        }
+        d.file.sync_all()?;
+        Ok(d)
     }
 
     /// Open a drive made by [`DiskImage::create`]. With `scratch`, writes
@@ -115,16 +141,22 @@ impl DiskImage {
         let locked = if scratch { file.try_lock_shared() } else { file.try_lock() };
         locked.map_err(|_| Error::new(ErrorKind::WouldBlock, "the drive image is in use by another emulator"))?;
         let len = file.metadata()?.len();
-        let not_ours = || invalid("not a hard drive made by xbox-eos; refusing to use it");
+        let not_ours = || invalid("not a drive made by xbox-eos; refusing to use it");
         let sectors = len.checked_sub(TRAILER).filter(|n| n.is_multiple_of(CHUNK)).ok_or_else(not_ours)? / SECTOR as u64;
-        let mut t = [0u8; 60];
+        let mut t = [0u8; 61];
         file.seek(SeekFrom::Start(len - TRAILER))?;
         file.read_exact(&mut t)?;
         let word = |at: usize| u64::from_le_bytes(t[at..at + 8].try_into().unwrap());
         if &t[..16] != MAGIC || word(16) != sectors {
             return Err(not_ours());
         }
+        let kind = match t[60] {
+            0 => Kind::Hard,
+            1 => Kind::Usb,
+            _ => return Err(invalid("made by a later version of xbox-eos")),
+        };
         Ok(DiskImage {
+            kind,
             sectors,
             serial: t[40..60].try_into().unwrap(),
             id: word(24),
@@ -142,6 +174,7 @@ impl DiskImage {
             t[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
         t[40..60].copy_from_slice(&self.serial);
+        t[60] = self.kind as u8;
         self.file.seek(SeekFrom::Start(self.sectors * SECTOR as u64))?;
         self.file.write_all(&t)
     }
@@ -211,6 +244,22 @@ fn pieces(from: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize, usi
     })
 }
 
+pub(crate) fn save(image: &Option<DiskImage>, w: &mut dyn Write) -> Result<()> {
+    image.is_some().save(w)?;
+    image.as_ref().map_or(Ok(()), |d| d.save(w))
+}
+
+pub(crate) fn load(image: &mut Option<DiskImage>, r: &mut dyn Read, what: &str) -> Result<()> {
+    let mut had = false;
+    had.load(r)?;
+    match (image, had) {
+        (Some(d), true) => d.load(r),
+        (None, false) => Ok(()),
+        (None, true) => Err(xe_state::bad(&format!("made with a {what}, and there is none now"))),
+        (Some(_), false) => Err(xe_state::bad(&format!("made without a {what}, so it cannot resume with one"))),
+    }
+}
+
 impl State for DiskImage {
     fn save(&self, w: &mut dyn Write) -> Result<()> {
         self.sealed.set(true);
@@ -225,13 +274,13 @@ impl State for DiskImage {
         let mut kept: Option<BTreeMap<u64, Vec<u8>>> = None;
         kept.load(r)?;
         if id != self.id {
-            return Err(xe_state::bad("made with another hard drive"));
+            return Err(xe_state::bad("made with another drive"));
         }
         if generation != self.generation {
-            return Err(xe_state::bad("the hard drive has been written to since; use a copy of the drive made with the state"));
+            return Err(xe_state::bad("the drive has been written to since; use a copy of the drive made with the state"));
         }
         if kept.as_ref().is_some_and(|k| !k.is_empty()) && self.scratch.is_none() {
-            return Err(xe_state::bad("made with a scratch hard drive (--hdd-scratch)"));
+            return Err(xe_state::bad("made with a scratch drive (--hdd-scratch)"));
         }
         if self.scratch.is_some() {
             self.scratch = Some(kept.unwrap_or_default());

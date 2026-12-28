@@ -35,8 +35,11 @@ xe-view: the console in a window
 
 It starts your console as the launcher has set it up. Options for this once:
   FILE.iso             with this disc in the drive (or: --disc FILE.iso)
-  --hdd FILE           with this hard drive; --hdd-scratch leaves its file as it
-                       is, and keeps what the console writes in saved states
+  --hdd FILE           with this hard drive
+  --usb FILE           with this USB drive, twice for two. With either of these
+                       the USB drives in the settings are left out
+  --hdd-scratch        and leave the drives' files as they are, and keep what the
+                       console writes in saved states
   --fast-drives        with drives quicker than real ones, for shorter loads
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
@@ -75,6 +78,7 @@ struct Options {
     pub keys: Option<PathBuf>,
     pub fuses: Option<PathBuf>,
     pub hdd: Option<PathBuf>,
+    pub usb: Vec<PathBuf>,
     pub hdd_scratch: bool,
     pub fast_drives: bool,
     pub disc: Option<PathBuf>,
@@ -108,6 +112,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--keys" => o.keys = Some(value()?.into()),
             "--fuses" => o.fuses = Some(value()?.into()),
             "--hdd" => o.hdd = Some(value()?.into()),
+            "--usb" => o.usb.push(value()?.into()),
             "--hdd-scratch" => o.hdd_scratch = true,
             "--fast-drives" => o.fast_drives = true,
             "--disc" => o.disc = Some(value()?.into()),

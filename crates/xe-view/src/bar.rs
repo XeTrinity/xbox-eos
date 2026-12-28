@@ -14,7 +14,7 @@ pub const HEIGHT: f32 = 44.0;
 pub struct Facts<'a> {
     pub console: &'a Console,
     pub disc: Option<&'a str>,
-    pub drive: Option<&'a str>,
+    pub drives: &'a [String],
     pub gamepad: Option<&'a str>,
     pub fullscreen: bool,
 }
@@ -130,7 +130,12 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
     let r = theme::tool(ui, Icon::Ellipsis, "More", true);
     egui::Popup::menu(&r).show(|ui| {
         theme::menu_rows(ui, 260.0);
-        theme::menu_note(ui, Icon::HardDrive, f.drive.unwrap_or("No hard drive"));
+        for d in f.drives {
+            theme::menu_note(ui, Icon::HardDrive, d);
+        }
+        if f.drives.is_empty() {
+            theme::menu_note(ui, Icon::HardDrive, "No drives");
+        }
         theme::menu_note(ui, Icon::Gamepad2, f.gamepad.unwrap_or("Keyboard"));
         ui.separator();
         for (enabled, text, key, act) in [

@@ -28,7 +28,8 @@ USAGE:
                       [--blind FROM-TO] [--pad COUNT:EVENT,...]
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
-                      [--hdd FILE [--hdd-scratch]] [--disc FILE.iso] [--fast-drives]
+                      [--hdd FILE] [--usb FILE]... [--hdd-scratch]
+                      [--disc FILE.iso] [--fast-drives]
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       [--frames DIR [--every N]]
                       run the NAND boot chain from CB until it stops
@@ -36,19 +37,25 @@ USAGE:
                       make an empty hard drive, by default 20 GB, formatted as
                       the console does it; the file only takes the space that
                       is used
-  xeos disk list FILE list the files on a hard drive
+  xeos disk create-usb FILE [--gb N]
+                      make an empty USB drive, which the console formats in its
+                      storage settings
+  xeos disk grow FILE --gb N
+                      make a hard drive larger and keep what is on it
+  xeos disk list FILE list the files on a drive
   xeos disk install FILE PACKAGE
                       copy a signed package (a game, demo or add-on from a
-                      console's drive, or an .xcp) to a hard drive
+                      console's drive, or an .xcp) to a drive
   xeos disk copy FILE PATH
-                      copy any file or folder to the root of a hard drive
+                      copy any file or folder to the root of a drive
 
 --rtc sets the console's clock (UTC) at power-on, by default to the computer's
 time. Runs from power-on only repeat exactly with the same --rtc.
 --eject turns the console on with the eject button instead of the power button.
---hdd-scratch leaves the hard drive file as it is: what the console writes lasts
+--usb plugs in a USB drive, twice for two.
+--hdd-scratch leaves the drives' files as they are: what the console writes lasts
 until the end of the run (and goes into --save states).
---fast-drives makes the disc and the hard drive quicker than real ones.
+--fast-drives makes the disc and the drives quicker than real ones.
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch and --interpret run every instruction in the
@@ -129,7 +136,9 @@ fn run(args: &[String]) -> Result<(), String> {
         ["disasm", file] => disasm(&o, file),
         ["boot"] => boot(&o),
         ["setup", paths @ ..] if !paths.is_empty() => setup(&o, paths),
-        ["disk", "create", file] => disk_create(&o, file),
+        ["disk", "create", file] => disk_create(&o, file, false),
+        ["disk", "create-usb", file] => disk_create(&o, file, true),
+        ["disk", "grow", file] => disk_grow(&o, file),
         ["disk", "list", file] => disk_list(file),
         ["disk", "install", file, game] => disk_install(file, game),
         ["disk", "copy", file, path] => xe_boot::drives::copy_in(Path::new(file), Path::new(path)),
@@ -305,16 +314,31 @@ fn disasm(o: &Opts, file: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn disk_create(o: &Opts, file: &str) -> Result<(), String> {
+fn disk_create(o: &Opts, file: &str, usb: bool) -> Result<(), String> {
     let gb = o.num("gb", 20)?;
-    if !(8..=2000).contains(&gb) {
-        return Err("--gb wants 8 to 2000 (the console keeps about 5 GB for itself)".into());
-    }
+    xe_boot::drives::check_size(gb, usb)?;
     let path = Path::new(file);
-    DiskImage::create(path, gb * 1_000_000_000 / 512)
-        .and_then(|()| fatx::format(&mut DiskImage::open(path, false)?))
-        .map_err(|e| format!("{file}: {e}"))?;
-    println!("made {file}, an empty {gb} GB hard drive");
+    if usb {
+        DiskImage::create_usb(path, gb * 1_000_000_000 / 512)
+    } else {
+        DiskImage::create(path, gb * 1_000_000_000 / 512).and_then(|()| fatx::format(&mut DiskImage::open(path, false)?))
+    }
+    .map_err(|e| format!("{file}: {e}"))?;
+    println!("made {file}, an empty {gb} GB {} drive", if usb { "USB" } else { "hard" });
+    Ok(())
+}
+
+fn disk_grow(o: &Opts, file: &str) -> Result<(), String> {
+    let gb = o.get("gb").ok_or("--gb wants the new size")?;
+    let mut told = 0;
+    xe_boot::drives::grow(Path::new(file), parse_num(gb)?, |done, all| {
+        let percent = done * 100 / all;
+        if percent != told {
+            told = percent;
+            eprint!("\r{percent}%{}", if done == all { "\n" } else { "" });
+        }
+    })?;
+    println!("{file} has {gb} GB now");
     Ok(())
 }
 
@@ -333,7 +357,7 @@ fn disk_list(file: &str) -> Result<(), String> {
     }
     let list = || {
         let mut disk = DiskImage::open(Path::new(file), true)?;
-        let mut v = fatx::Volume::open(&mut disk, fatx::STORAGE)?;
+        let mut v = fatx::Volume::open(&mut disk)?;
         let root = v.root()?;
         show(&mut v, &root, 0)?;
         println!("{} MB free of {}", v.free_bytes() / 1_000_000, v.bytes() / 1_000_000);
@@ -409,6 +433,8 @@ fn boot(o: &Opts) -> Result<(), String> {
             let (a, val) = v.split_once('=').ok_or("--reg wants ADDR=VALUE")?;
             // Values are what a little-endian (PCI-style) read returns.
             cfg.stub_regs.push((parse_num(a)?, parse_num(val)?));
+        } else if name == "usb" {
+            cfg.usb.push(v.into());
         }
     }
     let prepared = xe_boot::prepare(&cfg)?;
@@ -615,6 +641,12 @@ fn boot(o: &Opts) -> Result<(), String> {
     if hdd.commands > 0 {
         println!("\n-- hard drive: {} commands, {} bytes read, {} written", hdd.commands, hdd.read_bytes, hdd.written_bytes);
         for t in &hdd.unit.trouble {
+            println!("  {t}");
+        }
+    }
+    for d in m.soc.usb.disks.iter().filter(|d| d.commands > 0) {
+        println!("\n-- USB drive: {} commands, {} bytes read, {} written", d.commands, d.read_bytes, d.written_bytes);
+        for t in &d.trouble {
             println!("  {t}");
         }
     }

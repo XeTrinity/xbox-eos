@@ -270,6 +270,9 @@ fn devices(ui: &mut Ui, s: &Snapshot) {
     card(ui, |ui| {
         let hdd = d.hdd.map_or("no hard drive".into(), |[r, w]| format!("hard drive: {}B read, {}B written", human(r), human(w)));
         ui.label(mono(hdd, if d.hdd.is_some() { TEXT } else { DIM }));
+        for [r, w] in &d.usb {
+            ui.label(mono(format!("USB drive: {}B read, {}B written", human(*r), human(*w)), TEXT));
+        }
         ui.label(mono(format!("DVD drive: {}B read", human(d.disc_read)), TEXT));
         for t in &d.trouble {
             ui.label(mono(t, RED));

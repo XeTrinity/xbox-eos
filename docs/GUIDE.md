@@ -26,8 +26,8 @@ Windows settings, under Gaming > Game Bar. The controller part of the launcher's
 | Shift+F3 | Record the last 10 seconds, to see why the game stuttered. F12 shows them |
 | F12 | Developer view |
 
-A quick save stops working once the console writes to the hard drive, for example because the game
-saved.
+A quick save stops working once the console writes to one of its drives, for example because the game
+saved, or once you connect other drives or expand one.
 
 ## Games
 
@@ -41,11 +41,17 @@ saved.
 - Many games show their name and picture only after they have run once. To choose a cover yourself,
   right-click the game.
 
-## Hard drives
+## Drives
 
 - Only drives made here can be used, so that a dump of a real one is never written to. On Windows
   they need a disk with NTFS.
-- Packages (games, demos and add-ons) are installed on the hard drives page. If one has a `.data`
+- The console takes one hard drive and two USB drives at a time. Its storage settings call a USB drive
+  a memory unit.
+- "Expand" gives a hard drive more room, up to 2000 GB, and keeps what is on it. Meanwhile your disk needs
+  room for a second copy of that.
+- A new USB drive has to be formatted by the console: Settings, System, Storage, Unformatted. The
+  console uses no more than 32 GB of one.
+- Packages (games, demos and add-ons) are installed on the drives page. If one has a `.data`
   folder, keep it beside the package.
 - A purchased game starts only on the console or with the profile that bought it. An `.xcp` straight
   from Microsoft's servers is listed but does not start.
@@ -56,7 +62,7 @@ These need an image made for a console with a glitch chip (RGH).
 
 - **XeLL:** choose "Restart with the eject button" in the bar's menu (…). It can take two minutes
   until it shows the fuses and keys. Keep those to yourself.
-- **XeXMenu** and other packages are installed on the hard drives page and are then under My Games.
+- **XeXMenu** and other packages are installed on the drives page and are then under My Games.
 - **Freestyle Dash** and other folders go on a drive with `xeos disk copy DRIVE.img FOLDER`, while the
   console is off. You have to [build `xeos`](DEVELOPMENT.md#build) yourself. Start their
   `default.xex` with XeXMenu.

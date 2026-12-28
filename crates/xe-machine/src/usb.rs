@@ -1,15 +1,17 @@
-//! USB: two OHCI + EHCI pairs on the southbridge, and one controller
-//! plugged into the first port. Registers and the lists in memory are
-//! little-endian and follow OHCI 1.0a and EHCI 1.0, except that the EHCI
-//! operational registers start at the base address: the kernel uses no
-//! capability registers.
+//! USB: two OHCI + EHCI pairs on the southbridge, one controller plugged into
+//! the first port of the first pair, and drives in the ports of the second.
+//! Registers and the lists in memory are little-endian and follow OHCI 1.0a
+//! and EHCI 1.0, except that the EHCI operational registers start at the base
+//! address: the kernel uses no capability registers.
 //!
-//! A port belongs to EHCI once the kernel sets CONFIGFLAG. The only device
-//! is a full-speed one, which EHCI cannot run, so its driver hands the port
-//! to OHCI. That is all of EHCI that is needed; its schedules never run.
+//! A port belongs to EHCI once the kernel sets CONFIGFLAG. The controller is a
+//! full-speed device, which EHCI cannot run, so its driver hands the port to
+//! OHCI. The drives are high-speed ones and stay. All that they need is EHCI's
+//! asynchronous schedule; its periodic one never runs.
 
 use crate::dma::Dma;
 use crate::pad::{Answer, Pad};
+use crate::usb_disk::{PACKET, UsbDisk};
 
 /// BAR0 of each controller as the kernel programs them.
 pub const OHCI: [u64; 2] = [0x200_EA00_2000, 0x200_EA00_4000];
@@ -24,6 +26,19 @@ const FRAME: u64 = 50_000;
 const PORTS: usize = 4;
 /// Packets one endpoint may move per frame.
 const BURST: usize = 16;
+
+/// Drives there can be: the console uses no more than two at a time.
+pub const DISKS: usize = 2;
+const DISK_HOST: usize = 1;
+/// High-speed buses go by eighths of a frame.
+const MICROFRAME: u64 = FRAME / 8;
+/// Bytes a high-speed bus moves in one: 37 MB/s, about what drives reach on
+/// USB 2.0. The other number is for the speed a user can choose instead, as in
+/// [`crate::ata::fast`].
+const SPEED: [usize; 2] = [9 * PACKET, 200 * PACKET];
+/// Microframes without work after which the host looks at its lists only once a
+/// frame. Looking more often keeps the CPU threads from running side by side.
+const PATIENCE: u32 = 16;
 
 /// OHCI register indices.
 mod o {
@@ -69,20 +84,39 @@ mod e {
     pub const STATUS: usize = 1;
     pub const ENABLE: usize = 2;
     pub const FRAME: usize = 3;
+    pub const LIST: usize = 6;
     pub const CONFIGURED: usize = 16;
     pub const PORT: usize = 17;
 
+    /// Command: running, and with the asynchronous schedule.
+    pub const RUN: u32 = 1 | 1 << 5;
+
+    pub const DONE: u32 = 1;
+    pub const ERROR: u32 = 1 << 1;
     pub const PORT_CHANGE: u32 = 1 << 2;
     pub const ADVANCED: u32 = 1 << 5;
 
     pub const CONNECTED: u32 = 1;
     pub const CONNECTED_CHANGE: u32 = 1 << 1;
+    pub const ENABLED: u32 = 1 << 2;
     pub const RESET: u32 = 1 << 8;
     /// Line state J: a full-speed device idles like this.
     pub const LINE_J: u32 = 1 << 11;
     pub const POWERED: u32 = 1 << 12;
     /// The port belongs to OHCI.
     pub const COMPANION: u32 = 1 << 13;
+}
+
+mod token {
+    pub const NO_ANSWER: u32 = 1 << 3;
+    pub const HALTED: u32 = 1 << 6;
+    pub const ACTIVE: u32 = 1 << 7;
+    pub const INTERRUPT: u32 = 1 << 15;
+    pub const TOGGLE: u32 = 1 << 31;
+
+    pub fn left(t: u32) -> usize {
+        (t >> 16 & 0x7FFF) as usize
+    }
 }
 
 fn rd(ram: &mut dyn Dma, addr: u32) -> u32 {
@@ -112,7 +146,6 @@ pub struct Ehci {
     irq: bool,
 }
 
-#[derive(Debug, Clone)]
 pub struct Usb {
     ohci: [Ohci; 2],
     ehci: [Ehci; 2],
@@ -120,11 +153,29 @@ pub struct Usb {
     /// The controller in port 0 of the first pair.
     pub pad: Pad,
     plugged: bool,
+    pub disks: [UsbDisk; DISKS],
+    /// Ticks since the host with the drives last looked at its lists, and how
+    /// often in a row it found nothing.
+    since: u64,
+    idle: u32,
+    /// Move the drives' data as quickly as [`SPEED`] says. Not part of a saved
+    /// state.
+    pub fast: bool,
 }
 
 impl Default for Usb {
     fn default() -> Self {
-        let mut u = Usb { ohci: Default::default(), ehci: Default::default(), acc: 0, pad: Pad::default(), plugged: false };
+        let mut u = Usb {
+            ohci: Default::default(),
+            ehci: Default::default(),
+            acc: 0,
+            pad: Pad::default(),
+            plugged: false,
+            disks: Default::default(),
+            since: 0,
+            idle: 0,
+            fast: false,
+        };
         u.ohci.iter_mut().for_each(Ohci::reset);
         u.ehci.iter_mut().for_each(Ehci::reset);
         u
@@ -397,9 +448,148 @@ impl Ehci {
     fn connect(&mut self, n: usize, on: bool) {
         let p = &mut self.regs[e::PORT + n];
         if (*p & e::CONNECTED != 0) != on {
-            *p = *p & !(e::CONNECTED | e::LINE_J) | e::CONNECTED_CHANGE | if on { e::CONNECTED | e::LINE_J } else { 0 };
+            *p = *p & !(e::CONNECTED | e::ENABLED | e::LINE_J) | e::CONNECTED_CHANGE | if on { e::CONNECTED | e::LINE_J } else { 0 };
             self.raise(e::PORT_CHANGE);
         }
+    }
+
+    fn scheduled(&self) -> bool {
+        self.regs[e::COMMAND] & e::RUN == e::RUN
+    }
+
+    /// Serve the asynchronous list, moving up to `bytes`. True if there was
+    /// something to do.
+    fn list(&mut self, mut bytes: usize, ram: &mut dyn Dma, disks: &mut [UsbDisk]) -> bool {
+        let first = self.regs[e::LIST] & !31;
+        let (mut at, mut busy) = (first, false);
+        for _ in 0..64 {
+            busy |= self.endpoint(at, &mut bytes, ram, disks);
+            let next = rd(ram, at);
+            at = next & !31;
+            if next & 1 != 0 || at == first {
+                break;
+            }
+        }
+        busy
+    }
+
+    /// Serve one endpoint. Its transfer in progress lies in its queue head: the
+    /// descriptor's address at 12, then a copy of the descriptor itself (next,
+    /// next after a short packet, token, five pages).
+    fn endpoint(&mut self, head: u32, bytes: &mut usize, ram: &mut dyn Dma, disks: &mut [UsbDisk]) -> bool {
+        let info = rd(ram, head + 4);
+        let mut busy = false;
+        while *bytes > 0 {
+            let t = rd(ram, head + 24);
+            if t & token::HALTED != 0 {
+                break;
+            }
+            if t & token::ACTIVE == 0 {
+                let short = rd(ram, head + 20);
+                let next = if token::left(t) != 0 && short & 1 == 0 { short } else { rd(ram, head + 16) };
+                let new = rd(ram, (next & !31) + 8);
+                if next & 1 != 0 || new & token::ACTIVE == 0 {
+                    break;
+                }
+                let next = next & !31;
+                wr(ram, head + 12, next);
+                for i in (0..32).step_by(4) {
+                    let v = rd(ram, next + i);
+                    wr(ram, head + 16 + i, v);
+                }
+                // Unless told otherwise the endpoint keeps its data toggle.
+                if info & 1 << 14 == 0 {
+                    wr(ram, head + 24, new & !token::TOGGLE | t & token::TOGGLE);
+                }
+                continue;
+            }
+            busy = true;
+            if !self.transfer(head, info, t, bytes, ram, disks) {
+                break;
+            }
+        }
+        busy
+    }
+
+    fn transfer(&mut self, head: u32, info: u32, t: u32, bytes: &mut usize, ram: &mut dyn Dma, disks: &mut [UsbDisk]) -> bool {
+        let packet = (info >> 16 & 0x7FF).max(1) as usize;
+        let endpoint = (info >> 8 & 15) as u8;
+        let left = token::left(t);
+        let size = left.min((*bytes).next_multiple_of(packet));
+        let mut pages = [0; 5];
+        for (i, p) in pages.iter_mut().enumerate() {
+            *p = rd(ram, head + 28 + 4 * i as u32);
+        }
+        let start = (t >> 12 & 7) as usize * 0x1000 + (pages[0] & 0xFFF) as usize;
+        let pieces = |len: usize| {
+            let mut done = 0;
+            std::iter::from_fn(move || {
+                let at = start + done;
+                let n = (0x1000 - at % 0x1000).min(len - done);
+                let page = pages.get(at / 0x1000).filter(|_| n > 0)? & !0xFFF;
+                let piece = (page as usize + at % 0x1000, done, n);
+                done += n;
+                Some(piece)
+            })
+        };
+        let enabled = |n: usize| self.regs[e::PORT + n] & e::ENABLED != 0;
+        let mut there = disks.iter_mut().enumerate().filter(|(n, d)| enabled(*n) && d.address() as u32 == info & 0x7F);
+        let answer = there.next().map(|(_, disk)| match t >> 8 & 3 {
+            1 => disk.input(endpoint, size),
+            pid => {
+                let mut data = vec![0; size];
+                for (at, done, n) in pieces(size) {
+                    if let Some(b) = ram.get(at..at + n) {
+                        data[done..done + n].copy_from_slice(b);
+                    }
+                }
+                if pid == 2 { disk.setup(&data) } else { disk.output(endpoint, &data) }
+            }
+        });
+        let (moved, short) = match answer {
+            Some(Answer::Data(d)) => {
+                for (at, done, n) in pieces(d.len().min(size)) {
+                    if let Some(b) = ram.get_mut(at..at + n) {
+                        b.copy_from_slice(&d[done..done + n]);
+                    }
+                }
+                (d.len(), d.len() < size)
+            }
+            Some(Answer::Taken) => (size, false),
+            Some(Answer::NotReady) => return false,
+            Some(Answer::Stall) => {
+                self.finish(head, t & !token::ACTIVE | token::HALTED, ram);
+                self.raise(e::DONE);
+                return true;
+            }
+            None => {
+                self.finish(head, t & !token::ACTIVE | token::HALTED | token::NO_ANSWER, ram);
+                self.raise(e::ERROR);
+                return true;
+            }
+        };
+        *bytes = bytes.saturating_sub(moved.max(1));
+        let end = start + moved;
+        let odd = moved.div_ceil(packet).max(1) as u32 & 1;
+        let mut t = (t ^ odd << 31) & !(0x7FFF << 16 | 7 << 12) | ((left - moved) as u32) << 16 | ((end / 0x1000).min(4) as u32) << 12;
+        wr(ram, head + 28, pages[0] & !0xFFF | (end % 0x1000) as u32);
+        if moved == left || short {
+            t &= !token::ACTIVE;
+            self.finish(head, t, ram);
+            if t & token::INTERRUPT != 0 || short {
+                self.raise(e::DONE);
+            }
+        } else {
+            wr(ram, head + 24, t);
+        }
+        true
+    }
+
+    /// Tell the driver what became of a transfer, in its own descriptor.
+    fn finish(&mut self, head: u32, t: u32, ram: &mut dyn Dma) {
+        wr(ram, head + 24, t);
+        let descriptor = rd(ram, head + 12) & !31;
+        wr(ram, descriptor + 8, t);
     }
 
     fn read(&self, off: u64) -> u32 {
@@ -413,7 +603,8 @@ impl Ehci {
         v
     }
 
-    fn write(&mut self, off: u64, v: u32) {
+    /// Returns the port whose reset this ends, if the port is this host's.
+    fn write(&mut self, off: u64, v: u32) -> Option<usize> {
         let r = (off / 4) as usize;
         match r {
             e::COMMAND if v & 2 != 0 => self.reset(),
@@ -440,7 +631,12 @@ impl Ehci {
             _ if (e::PORT..e::PORT + PORTS).contains(&r) => {
                 let keep = e::POWERED | e::COMPANION | e::RESET;
                 let p = &mut self.regs[r];
+                let ends = *p & !v & e::RESET != 0 && *p & e::CONNECTED != 0;
                 *p = *p & !keep & !(v & e::CONNECTED_CHANGE) | v & keep;
+                if v & e::ENABLED == 0 || v & e::RESET != 0 {
+                    *p &= !e::ENABLED;
+                }
+                return ends.then_some(r - e::PORT);
             }
             _ => {
                 if let Some(r) = self.regs.get_mut(r) {
@@ -448,6 +644,7 @@ impl Ehci {
                 }
             }
         }
+        None
     }
 }
 
@@ -473,8 +670,13 @@ impl Usb {
             if (OHCI[i]..OHCI[i] + SPAN).contains(&addr) && self.ohci[i].write(addr - OHCI[i], v) && i == 0 {
                 self.pad.reset();
             }
-            if (EHCI[i]..EHCI[i] + SPAN).contains(&addr) {
-                self.ehci[i].write(addr - EHCI[i], v);
+            if (EHCI[i]..EHCI[i] + SPAN).contains(&addr)
+                && let Some(n) = self.ehci[i].write(addr - EHCI[i], v)
+                && let Some(disk) = self.disks.get_mut(n).filter(|_| i == DISK_HOST)
+            {
+                // Only a high-speed device gets the port enabled.
+                disk.reset();
+                self.ehci[i].regs[e::PORT + n] |= e::ENABLED;
             }
         }
         self.attach();
@@ -490,19 +692,40 @@ impl Usb {
         self.plugged
     }
 
-    /// Show the controller to whichever host owns its port.
+    /// Show the controller to whichever host owns its port, and the drives to
+    /// the one that is quick enough.
     fn attach(&mut self) {
         let high = self.ehci[0].owns(0);
         self.ehci[0].connect(0, self.plugged && high);
         self.ohci[0].connect(0, self.plugged && !high);
+        let host = &mut self.ehci[DISK_HOST];
+        for (n, d) in self.disks.iter().enumerate() {
+            host.connect(n, d.image.is_some() && host.owns(n));
+        }
+    }
+
+    fn step(&self) -> Option<u64> {
+        let on = self.ehci[DISK_HOST].scheduled() && self.disks.iter().any(|d| d.image.is_some());
+        on.then_some(if self.idle < PATIENCE { MICROFRAME } else { FRAME })
     }
 
     /// Ticks until the next frame. None while no host is running.
     pub fn next_event(&self) -> Option<u64> {
-        self.ohci.iter().any(Ohci::operational).then(|| FRAME - self.acc)
+        let frame = self.ohci.iter().any(Ohci::operational).then(|| FRAME - self.acc);
+        let step = self.step().map(|s| s.saturating_sub(self.since).max(1));
+        frame.into_iter().chain(step).min()
     }
 
     pub fn tick(&mut self, ticks: u64, ram: &mut dyn Dma) {
+        self.since += ticks;
+        while let Some(step) = self.step().filter(|&s| s <= self.since) {
+            self.since -= step;
+            let busy = self.ehci[DISK_HOST].list(SPEED[self.fast as usize], ram, &mut self.disks);
+            self.idle = if busy { 0 } else { self.idle.saturating_add(1) };
+        }
+        if self.step().is_none() {
+            (self.since, self.idle) = (0, 0);
+        }
         self.acc += ticks;
         while self.acc >= FRAME {
             self.acc -= FRAME;
@@ -528,7 +751,7 @@ impl Usb {
 
 xe_state::state!(Ohci { regs, delay, irq });
 xe_state::state!(Ehci { regs, irq });
-xe_state::state!(Usb { ohci, ehci, acc, pad, plugged });
+xe_state::state!(Usb { ohci, ehci, acc, pad, plugged, disks, since, idle } skip { fast });
 
 #[cfg(test)]
 mod tests {
@@ -635,5 +858,148 @@ mod tests {
         u.tick(FRAME, &mut ram);
         assert_eq!(rd(&mut ram, ED + 8), TD + 0x10 | 1);
         assert_eq!(rd(&mut ram, TD) >> 28, 5);
+    }
+
+    const OUT: u32 = 0;
+    const IN: u32 = 1;
+    const SETUP: u32 = 2;
+    /// Not at the start of a page.
+    const DATA: u32 = BUF + 0x200;
+
+    struct Driver {
+        u: Usb,
+        ram: Vec<u8>,
+        address: u32,
+        image: std::path::PathBuf,
+    }
+
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            self.u.disks = Default::default();
+            let _ = std::fs::remove_file(&self.image);
+        }
+    }
+
+    impl Driver {
+        fn new(name: &str) -> Driver {
+            let image = std::env::temp_dir().join(format!("xeos-usb-{}-{name}.img", std::process::id()));
+            let _ = std::fs::remove_file(&image);
+            crate::disk_image::DiskImage::create_usb(&image, 8_000_000_000 / 512).unwrap();
+            let mut u = Usb::default();
+            u.disks[0].image = Some(crate::disk_image::DiskImage::open(&image, false).unwrap());
+            for (r, v) in [(0x40, 1), (8, 0x3F), (0x18, ED), (0, 0x21)] {
+                u.write(EHCI[1] + r, v);
+            }
+            assert_eq!(u.read(EHCI[1] + 0x44) & 7, 3, "connected, changed, not enabled");
+            assert_eq!(u.read(EHCI[1] + 0x48) & 1, 0, "no second drive");
+            u.write(EHCI[1] + 0x44, 1 << 12 | 1 << 8);
+            u.write(EHCI[1] + 0x44, 1 << 12);
+            assert_eq!(u.read(EHCI[1] + 0x44) & 5, 5, "a high-speed device");
+            let mut d = Driver { u, ram: vec![0; 0x1_0000], address: 0, image };
+            d.control([0, 5, 5, 0, 0, 0, 0, 0]);
+            d.address = 5;
+            d.control([0, 9, 1, 0, 0, 0, 0, 0]);
+            d
+        }
+
+        fn transfer(&mut self, pid: u32, endpoint: u32, size: usize) -> u32 {
+            let packet = if endpoint == 0 { 64 } else { 512 };
+            put(&mut self.ram, ED, &[ED | 2, self.address | endpoint << 8 | 2 << 12 | 3 << 14 | packet << 16, 0, 0, 1, 1, 0]);
+            put(&mut self.ram, TD, &[1, 1, 1 << 7 | 1 << 15 | pid << 8 | (size as u32) << 16, DATA]);
+            put(&mut self.ram, TD + 16, &[BUF + 0x1000, BUF + 0x2000, BUF + 0x3000, BUF + 0x4000]);
+            put(&mut self.ram, ED + 16, &[TD]);
+            self.u.tick(20 * MICROFRAME, &mut self.ram);
+            rd(&mut self.ram, TD + 8)
+        }
+
+        fn send(&mut self, pid: u32, endpoint: u32, data: &[u8]) -> u32 {
+            self.ram[DATA as usize..][..data.len()].copy_from_slice(data);
+            self.transfer(pid, endpoint, data.len())
+        }
+
+        fn receive(&mut self, endpoint: u32, size: usize) -> Vec<u8> {
+            let t = self.transfer(IN, endpoint, size);
+            assert_eq!(t & 0xFF, 0, "done without trouble");
+            self.ram[DATA as usize..][..size - token::left(t)].to_vec()
+        }
+
+        fn control(&mut self, request: [u8; 8]) -> Vec<u8> {
+            assert_eq!(self.send(SETUP, 0, &request) & 0xFF, 0);
+            let data = if request[0] & 0x80 != 0 { self.receive(0, request[6] as usize) } else { Vec::new() };
+            let status = self.transfer(if request[0] & 0x80 != 0 { OUT } else { IN }, 0, 0);
+            assert_eq!(status & 0xFF, 0);
+            data
+        }
+
+        fn command(&mut self, cdb: &[u8], bytes: u32, to_host: bool) {
+            let mut wrapper = [0; 31];
+            wrapper[..8].copy_from_slice(b"USBCtag!");
+            wrapper[8..12].copy_from_slice(&bytes.to_le_bytes());
+            (wrapper[12], wrapper[14]) = ((to_host as u8) << 7, cdb.len() as u8);
+            wrapper[15..][..cdb.len()].copy_from_slice(cdb);
+            assert_eq!(self.send(OUT, 2, &wrapper) & 0xFF, 0);
+        }
+
+        /// What was not moved, and whether the command failed.
+        fn status(&mut self) -> (u32, bool) {
+            let s = self.receive(1, 13);
+            assert_eq!(s[..8], *b"USBStag!");
+            (u32::from_le_bytes(s[8..12].try_into().unwrap()), s[12] != 0)
+        }
+    }
+
+    #[test]
+    fn a_usb_drive_keeps_what_is_written_to_it() {
+        let mut d = Driver::new("data");
+        assert_eq!(d.control([0x80, 6, 0, 1, 0, 0, 18, 0])[..4], [18, 1, 0, 2]);
+        let data: Vec<u8> = (0..20 * 512).map(|n| (n / 512 + n) as u8).collect();
+        d.command(&[0x2A, 0, 0, 0, 0, 3, 0, 0, 20, 0], data.len() as u32, false);
+        assert_eq!(d.send(OUT, 2, &data) & 0xFF, 0);
+        assert_eq!(d.status(), (0, false));
+        d.ram[DATA as usize..][..data.len()].fill(0);
+        d.command(&[0x28, 0, 0, 0, 0, 3, 0, 0, 20, 0], data.len() as u32, true);
+        assert!(d.receive(1, data.len()) == data);
+        assert_eq!(d.status(), (0, false));
+        let mut sector = [0; 512];
+        d.u.disks[0].image.as_mut().unwrap().read(4, &mut sector).unwrap();
+        assert_eq!(sector, data[512..1024]);
+        d.command(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, true);
+        assert_eq!(d.receive(1, 8), [(15_625_000u32 - 1).to_be_bytes(), 512u32.to_be_bytes()].concat());
+        assert_eq!(d.status(), (0, false));
+    }
+
+    #[test]
+    fn a_read_past_the_end_of_a_usb_drive_fails_and_the_next_command_does_not() {
+        let mut d = Driver::new("end");
+        d.command(&[0x28, 0, 0xFF, 0, 0, 0, 0, 0, 1, 0], 512, true);
+        assert_eq!(d.transfer(IN, 1, 512) & 0xFF, token::HALTED);
+        assert_eq!(d.transfer(IN, 1, 13) & 0xFF, token::HALTED, "until the driver says it knows");
+        d.control([2, 1, 0, 0, 0x81, 0, 0, 0]);
+        assert_eq!(d.status(), (512, true));
+        d.command(&[3, 0, 0, 0, 18, 0], 18, true);
+        let sense = d.receive(1, 18);
+        assert_eq!((sense[2], sense[12]), (5, 0x21), "the address is out of range");
+        assert_eq!(d.status(), (0, false));
+        d.command(&[0; 6], 0, false);
+        assert_eq!(d.status(), (0, false));
+    }
+
+    #[test]
+    fn a_status_never_overruns_the_room_for_it() {
+        let mut d = Driver::new("short");
+        d.command(&[0; 6], 0, false);
+        d.ram[DATA as usize..][..13].fill(0xEE);
+        assert_eq!(d.receive(1, 4), *b"USBS");
+        assert_eq!(d.ram[DATA as usize + 4..][..9], [0xEE; 9]);
+        d.command(&[0; 6], 0, false);
+        assert_eq!(d.status(), (0, false));
+    }
+
+    #[test]
+    fn a_missing_high_speed_device_ends_the_transfer() {
+        let mut d = Driver::new("missing");
+        d.address = 9;
+        assert_eq!(d.transfer(IN, 1, 13) & 0xFF, token::HALTED | token::NO_ANSWER);
+        assert_eq!(d.u.read(EHCI[1] + 4) & e::ERROR, e::ERROR);
     }
 }

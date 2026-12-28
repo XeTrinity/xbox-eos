@@ -97,10 +97,10 @@ export type Thing = {
 /** `inside` is null for a file. */
 export type Node = { name: string; bytes: number; inside: Node[] | null };
 export type Inside = { bytes: number; free: number; contents: Thing[]; files: Node[] };
-/** `on_disk` is the room its file takes on this computer. */
-export type Drive = { path: string; name: string; attached: boolean; on_disk: number | null } & (
+/** `gb` is the size of the drive, `on_disk` the room its file takes on this computer. */
+export type Drive = { path: string; name: string; attached: boolean; usb: boolean; gb: number; on_disk: number | null } & (
   | ({ state: "ready" } & Inside)
-  | { state: "blank"; bytes: number }
+  | { state: "blank" }
   | { state: "in_use" }
   | { state: "bad"; why: string }
 );
@@ -109,14 +109,18 @@ export type Progress = { done: number; all: number };
 
 export const drives = () => invoke<Drive[]>("drives");
 export const pickDriveFolder = () => invoke<string | null>("pick_drive_folder");
-export const newDriveName = (folder: string) => invoke<string>("new_drive_name", { folder });
-export const makeDrive = (folder: string, name: string, gb: number) => invoke<void>("make_drive", { folder, name, gb });
-export const attachDrive = (path: string | null) => invoke<void>("attach_drive", { path });
+export const newDriveName = (folder: string, usb: boolean) => invoke<string>("new_drive_name", { folder, usb });
+export const makeDrive = (folder: string, name: string, gb: number, usb: boolean) =>
+  invoke<void>("make_drive", { folder, name, gb, usb });
+export const connectDrive = (path: string) => invoke<void>("connect_drive", { path });
+export const disconnectDrive = (path: string) => invoke<void>("disconnect_drive", { path });
 export const unlinkDrive = (path: string) => invoke<void>("unlink_drive", { path });
 /** Without files the user is asked for them. */
 export const addDrives = (files: string[] | null) => invoke<void>("add_drives", { files });
 export const formatDrive = (drive: string, then: (p: Progress) => void) =>
   invoke<void>("format_drive", { drive, progress: new Channel(then) });
+export const growDrive = (drive: string, gb: number, then: (p: Progress) => void) =>
+  invoke<void>("grow_drive", { drive, gb, progress: new Channel(then) });
 /** Tells what came of it, or null if the user chose nothing. */
 export const install = (drive: string, files: string[] | null, then: (p: Progress) => void) =>
   invoke<string | null>("install", { drive, files, progress: new Channel(then) });

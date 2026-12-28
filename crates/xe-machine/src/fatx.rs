@@ -1,13 +1,15 @@
-//! The storage volume of a hard drive: making it, reading it and adding files.
+//! The storage volume of a drive: making it, reading it and adding files.
 //! Nothing in the volume refers to a new file until [`Volume::commit`], so a
 //! copy that is cut short leaves the drive as it was.
 
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind, Result, Write};
 
-use crate::disk_image::{DiskImage, SECTOR};
+use crate::disk::SECURITY_SECTOR;
+use crate::disk_image::{DiskImage, Kind, SECTOR};
+use crate::usb_volume;
 
-/// Where the volume with games and profiles starts, in bytes.
+/// Where the volume with games and profiles starts on a hard drive, in bytes.
 pub const STORAGE: u64 = 0x1_30EB_0000;
 const PAGE: u64 = 4096;
 const ENTRY: usize = 64;
@@ -34,7 +36,8 @@ pub struct Item {
 const DEEP: u8 = 24;
 
 struct Layout {
-    /// Bytes of the table.
+    base: u64,
+    /// Bytes of the table, a page after the base.
     table: u64,
     data: u64,
     /// Entries of the table that stand for something.
@@ -47,21 +50,48 @@ impl Layout {
         let count = size / cluster as u64;
         let table = (count * 4).next_multiple_of(PAGE);
         let entries = 1 + (size.checked_sub(PAGE + table)? / cluster as u64) as usize;
-        (count >= WIDE).then_some(Layout { table, data: base + PAGE + table, entries })
+        (count >= WIDE).then_some(Layout { base, table, data: base + PAGE + table, entries })
+    }
+
+    /// The table has a file of its own on a USB drive, and the data the ones
+    /// after it.
+    fn usb(p: &usb_volume::Place, cluster: usize) -> Option<Layout> {
+        let table = p.table_bytes.checked_sub(PAGE)?;
+        let entries = 1 + (p.data_bytes / cluster as u64) as usize;
+        (entries as u64 > WIDE && entries as u64 * 4 <= table).then_some(Layout { base: p.table, table, data: p.data, entries })
     }
 }
 
-/// Whether the console finds storage on the drive.
-pub fn formatted(disk: &mut DiskImage) -> bool {
+fn find(disk: &mut DiskImage) -> Result<Option<(u64, Option<usb_volume::Place>)>> {
+    let place = match disk.kind {
+        Kind::Hard => None,
+        Kind::Usb => match usb_volume::find(disk)? {
+            None => return Ok(None),
+            place => place,
+        },
+    };
+    let base = place.as_ref().map_or(STORAGE, |p| p.table);
     let mut h = [0; SECTOR];
-    disk.read(STORAGE / SECTOR as u64, &mut h).is_ok() && &h[..4] == b"XTAF"
+    let there = disk.read(base / SECTOR as u64, &mut h).is_ok() && &h[..4] == b"XTAF";
+    Ok(there.then_some((base, place)))
+}
+
+/// Whether the console finds storage on the drive.
+pub fn formatted(disk: &mut DiskImage) -> Result<bool> {
+    find(disk).map(|f| f.is_some())
 }
 
 /// Do what the console does for "Format" in its storage settings: an empty
 /// volume with the drive's name in a file. What was there is lost.
+///
+/// Only for hard drives. On a USB drive the console signs what it has made with
+/// its own key.
 pub fn format(disk: &mut DiskImage) -> Result<()> {
     const CLUSTER: usize = 0x4000;
     const NAME: &str = "\u{FEFF}Hard Drive";
+    if disk.kind != Kind::Hard {
+        return Err(Error::new(ErrorKind::Unsupported, "only the console can format a USB drive"));
+    }
     let l = Layout::new(disk, STORAGE, CLUSTER).ok_or_else(|| invalid("the hard drive is too small for the console".into()))?;
     let base = STORAGE / SECTOR as u64;
     // Not a volume until everything else is there.
@@ -88,10 +118,72 @@ pub fn format(disk: &mut DiskImage) -> Result<()> {
     header[8..12].copy_from_slice(&((CLUSTER / SECTOR) as u32).to_be_bytes());
     header[12..18].copy_from_slice(&[0, 0, 0, 1, 0, 0]);
     disk.write(base, &header)?;
-    let mut v = Volume::open(disk, STORAGE)?;
+    let mut v = Volume::open(disk)?;
     let name: Vec<u8> = NAME.encode_utf16().flat_map(u16::to_be_bytes).collect();
     v.add_file(1, "name.txt", &name, &SOME_DAY)?;
     v.commit()
+}
+
+/// Copy a hard drive with all that is on it to a larger one that is blank.
+/// `progress` is told the bytes done and their number.
+///
+/// The table grows with the drive, so everything after it moves.
+pub fn grow(from: &mut DiskImage, to: &mut DiskImage, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+    const PART: u64 = 1 << 20;
+    if (from.kind, to.kind) != (Kind::Hard, Kind::Hard) {
+        return Err(Error::new(ErrorKind::Unsupported, "only hard drives can grow"));
+    }
+    if to.sectors <= from.sectors {
+        return Err(Error::new(ErrorKind::InvalidInput, "the new size is not larger"));
+    }
+    let mut pieces = vec![
+        // Sector 16 in between tells the size, and the new drive has its own.
+        (0, 0, SECURITY_SECTOR * SECTOR as u64),
+        ((SECURITY_SECTOR + 1) * SECTOR as u64, (SECURITY_SECTOR + 1) * SECTOR as u64, STORAGE - (SECURITY_SECTOR + 1) * SECTOR as u64),
+    ];
+    let mut volume = None;
+    if formatted(from)? {
+        let mut header = [0; PAGE as usize];
+        from.read(STORAGE / SECTOR as u64, &mut header)?;
+        let Volume { fat, data, cluster, .. } = Volume::open(from)?;
+        let l = Layout::new(to, STORAGE, cluster).ok_or_else(|| invalid("the hard drive cannot have this size".into()))?;
+        let size = cluster as u64;
+        let mut c = 1;
+        for run in fat[1..].chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+            if run[0] != 0 {
+                let at = (c - 1) * size;
+                pieces.push((data + at, l.data + at, run.len() as u64 * size));
+            }
+            c += run.len() as u64;
+        }
+        volume = Some((header, fat));
+    }
+    let all = pieces.iter().map(|p| p.2).sum();
+    let mut done = 0;
+    let mut part = vec![0; PART as usize];
+    for (old, new, len) in pieces {
+        for at in (0..len).step_by(PART as usize) {
+            let part = &mut part[..(len - at).min(PART) as usize];
+            from.read((old + at) / SECTOR as u64, part)?;
+            // Empty parts take no room in the file.
+            if part.iter().any(|&b| b != 0) {
+                to.write((new + at) / SECTOR as u64, part)?;
+            }
+            done += part.len() as u64;
+            progress(done, all);
+        }
+    }
+    if let Some((header, fat)) = volume {
+        for (i, entries) in fat.chunks(PART as usize / 4).enumerate() {
+            let mut bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_be_bytes()).collect();
+            bytes.resize(bytes.len().next_multiple_of(SECTOR), 0);
+            if bytes.iter().any(|&b| b != 0) {
+                to.write((STORAGE + PAGE + i as u64 * PART) / SECTOR as u64, &bytes)?;
+            }
+        }
+        to.write(STORAGE / SECTOR as u64, &header)?;
+    }
+    to.flush()
 }
 
 pub struct Volume<'a> {
@@ -119,18 +211,16 @@ fn entry_name(e: &[u8]) -> Option<&[u8]> {
 }
 
 impl<'a> Volume<'a> {
-    pub fn open(disk: &'a mut DiskImage, base: u64) -> Result<Self> {
+    pub fn open(disk: &'a mut DiskImage) -> Result<Self> {
+        let (base, place) = find(disk)?.ok_or_else(|| invalid("the drive is not formatted".into()))?;
         let mut h = [0; SECTOR];
-        disk.read(base / SECTOR as u64, &mut h)
-            .ok()
-            .filter(|_| &h[..4] == b"XTAF")
-            .ok_or_else(|| invalid("the hard drive is not formatted".into()))?;
+        disk.read(base / SECTOR as u64, &mut h)?;
         let cluster = be32(&h, 8) as usize * SECTOR;
         let good = cluster.is_power_of_two() && cluster >= PAGE as usize && be32(&h, 12) == 1;
-        let Layout { table, data, entries } = Some(cluster)
+        let Layout { base, table, data, entries } = Some(cluster)
             .filter(|_| good)
-            .and_then(|c| Layout::new(disk, base, c))
-            .ok_or_else(|| invalid("the hard drive's storage has a layout that is not supported".into()))?;
+            .and_then(|c| place.map_or_else(|| Layout::new(disk, base, c), |p| Layout::usb(&p, c)))
+            .ok_or_else(|| invalid("the drive's storage has a layout that is not supported".into()))?;
         let mut raw = vec![0; table as usize];
         disk.read((base + PAGE) / SECTOR as u64, &mut raw)?;
         let fat = raw.chunks_exact(4).take(entries).map(|e| be32(e, 0)).collect();
@@ -151,7 +241,7 @@ impl<'a> Volume<'a> {
 
     fn allocate(&mut self) -> Result<u32> {
         let free = (self.search..self.fat.len()).find(|&i| self.fat[i] == 0);
-        let c = free.ok_or_else(|| Error::new(ErrorKind::StorageFull, "the hard drive is full"))?;
+        let c = free.ok_or_else(|| Error::new(ErrorKind::StorageFull, "the drive is full"))?;
         self.search = c + 1;
         self.fat[c] = LAST;
         Ok(c as u32)
@@ -163,7 +253,7 @@ impl<'a> Volume<'a> {
         while at != LAST {
             let next = self.fat.get(at as usize).copied().unwrap_or(0);
             if at == 0 || next == 0 || out.len() > self.fat.len() {
-                return Err(invalid("the hard drive's file table is damaged".into()));
+                return Err(invalid("the drive's file table is damaged".into()));
             }
             let bytes = match self.changed.get(&at) {
                 Some(b) => b.clone(),
@@ -181,7 +271,7 @@ impl<'a> Volume<'a> {
 
     fn items(&mut self, dir: u32, depth: u8) -> Result<Vec<Item>> {
         if depth > DEEP {
-            return Err(invalid("the hard drive's directories are damaged".into()));
+            return Err(invalid("the drive's directories are damaged".into()));
         }
         let clusters = self.directory(dir)?;
         let entries = clusters.iter().flat_map(|(_, bytes)| bytes.chunks_exact(ENTRY)).take_while(|e| !matches!(e[0], 0 | 0xFF));
@@ -223,7 +313,7 @@ impl<'a> Volume<'a> {
                     .get(at as usize)
                     .copied()
                     .filter(|&next| first != 0 && next != 0)
-                    .ok_or_else(|| invalid("the hard drive's file table is damaged".into()))?;
+                    .ok_or_else(|| invalid("the drive's file table is damaged".into()))?;
                 run += 1;
             }
             let now = left.min(run as usize * self.cluster);
@@ -271,7 +361,7 @@ impl<'a> Volume<'a> {
         for name in path {
             at = match self.find(at, name)? {
                 Some(i) if i.directory => i.first,
-                Some(_) => return Err(invalid(format!("{name} on the hard drive is not a directory"))),
+                Some(_) => return Err(invalid(format!("{name} on the drive is not a directory"))),
                 None => {
                     let new = self.allocate()?;
                     self.changed.insert(new, vec![0xFF; self.cluster]);
@@ -299,7 +389,7 @@ impl<'a> Volume<'a> {
     pub fn add_file(&mut self, dir: u32, name: &str, data: &[u8], dates: &[u8; 12]) -> Result<()> {
         let size = u32::try_from(data.len()).map_err(|_| invalid(format!("{name} is too large")))?;
         if self.find(dir, name)?.is_some() {
-            return Err(Error::new(ErrorKind::AlreadyExists, format!("{name} is on the hard drive already")));
+            return Err(Error::new(ErrorKind::AlreadyExists, format!("{name} is on the drive already")));
         }
         let clusters = data.len().div_ceil(self.cluster).max(1);
         let chain = (0..clusters).map(|_| self.allocate()).collect::<Result<Vec<u32>>>()?;

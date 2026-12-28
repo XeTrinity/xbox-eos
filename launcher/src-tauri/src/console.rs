@@ -114,7 +114,7 @@ pub fn play(
     disc: Option<PathBuf>,
 ) -> Result<(), String> {
     if drives.busy() {
-        return Err("Wait until the work on the hard drive is done.".into());
+        return Err("Wait until the work on the drive is done.".into());
     }
     // The console cannot open its drive while this program has it open. Once the
     // console is on, nothing here touches that drive.

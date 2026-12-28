@@ -16,7 +16,7 @@ use flate2::bufread::ZlibDecoder;
 use xe_crypto::sha1;
 
 use crate::disk_image::DiskImage;
-use crate::fatx::{STORAGE, Volume};
+use crate::fatx::Volume;
 
 const BLOCK: usize = 0x1000;
 const HASH: usize = 20;
@@ -129,17 +129,17 @@ impl Package {
     /// Copy the package to a formatted drive, telling `progress` the pieces
     /// done and their number.
     pub fn install(mut self, disk: &mut DiskImage, mut progress: impl FnMut(usize, usize)) -> Result<()> {
-        let mut v = Volume::open(disk, STORAGE)?;
+        let mut v = Volume::open(disk)?;
         let (title, kind) = (format!("{:08X}", self.title), format!("{:08X}", self.kind));
         let place = ["Content", "0000000000000000", &title, &kind];
         if v.exists(&[&place[..], &[&self.file]].concat())? {
-            return Err(Error::new(ErrorKind::AlreadyExists, "it is on this hard drive already"));
+            return Err(Error::new(ErrorKind::AlreadyExists, "it is on this drive already"));
         }
         let dates = crate::fatx::SOME_DAY;
         if let Some(disc) = &self.disc {
             let (need, free) = (disc.bytes + (64 << 20), v.free_bytes());
             if free < need {
-                let what = format!("the hard drive has too little room: {} MB free, {} MB needed", free >> 20, need >> 20);
+                let what = format!("the drive has too little room: {} MB free, {} MB needed", free >> 20, need >> 20);
                 return Err(Error::new(ErrorKind::StorageFull, what));
             }
             let folder = v.make_directory(&[&place[..], &[&format!("{}.data", self.file)]].concat(), &dates)?;
