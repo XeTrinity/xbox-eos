@@ -1,5 +1,18 @@
 import clsx from "clsx";
-import { Check, ChevronDown, ChevronRight, File, FilePlus, FolderOpen, HardDrive, LoaderCircle, PackagePlus, Plus, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  File,
+  FilePlus,
+  FolderOpen,
+  HardDrive,
+  LoaderCircle,
+  PackagePlus,
+  Plus,
+  Usb,
+  X,
+} from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import type { PageProps } from "./app";
 import { size } from "./game";
@@ -20,6 +33,7 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
   const { list, look, work, start, note, setNote } = drives;
   const [chosen, setChosen] = useState<string | null>();
   const [making, setMaking] = useState(false);
+  const [growing, setGrowing] = useState<Drive | null>(null);
   const on = running !== null;
 
   useEffect(() => {
@@ -44,7 +58,7 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
 
   const tools = (
     <>
-      <Button onClick={() => add(null)} title="A hard drive made by xbox-eos that is somewhere else">
+      <Button onClick={() => add(null)} title="A drive made by xbox-eos that is somewhere else">
         <FilePlus />
         Add existing
       </Button>
@@ -55,7 +69,7 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
     </>
   );
   return (
-    <Page name="Hard drives" tools={tools}>
+    <Page name="Drives" tools={tools}>
       <Column>
         <div className={clsx("space-y-3", over && "outline-1 outline-offset-8 outline-accent outline-dashed")}>
           {work && <Working work={work} />}
@@ -72,7 +86,7 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
           {list?.length === 0 && (
             <div className="flex flex-col items-center gap-1 border border-dashed border-line py-16 text-center">
               <HardDrive className="mb-3 size-6 text-strong" />
-              <p className="mb-4 font-medium">No hard drives</p>
+              <p className="mb-4 font-medium">No drives</p>
               <Button onClick={() => setMaking(true)}>
                 <Plus />
                 New drive
@@ -87,7 +101,10 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
               onOpen={(open) => setChosen(open ? d.path : null)}
               on={on}
               busy={work !== null}
-              onAttach={(path) => attempt("The drive was not changed", native.attachDrive(path))}
+              onConnect={() =>
+                attempt("The drives were not changed", d.attached ? native.disconnectDrive(d.path) : native.connectDrive(d.path))
+              }
+              onExpand={() => setGrowing(d)}
               onRemove={() => attempt("The drive was not removed", native.unlinkDrive(d.path))}
               onFormat={() =>
                 start(`Formatting ${d.name}`, (progress) => native.formatDrive(d.path, progress).then(() => `${d.name} is ready.`))
@@ -104,6 +121,18 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
         </div>
       </Column>
       <NewDrive open={making} usual={prefs.drives_folder} onClose={() => setMaking(false)} onMade={look} />
+      {growing && (
+        <Expand
+          drive={growing}
+          onClose={() => setGrowing(null)}
+          onExpand={(gb) => {
+            setGrowing(null);
+            void start(`Expanding ${growing.name}`, (progress) =>
+              native.growDrive(growing.path, gb, progress).then(() => `${growing.name} has ${gb} GB now.`),
+            );
+          }}
+        />
+      )}
     </Page>
   );
 }
@@ -134,7 +163,8 @@ type PanelProps = {
   on: boolean;
   /** Whether a drive is being worked on. */
   busy: boolean;
-  onAttach: (path: string | null) => void;
+  onConnect: () => void;
+  onExpand: () => void;
   onRemove: () => void;
   onFormat: () => void;
   onInstall: () => void;
@@ -142,13 +172,15 @@ type PanelProps = {
 };
 
 function DrivePanel(props: PanelProps) {
-  const { drive: d, open, onOpen, on, busy, onAttach } = props;
+  const { drive: d, open, onOpen, on, busy } = props;
   const inside = d.state === "ready" ? d : d.state === "in_use" ? d.before : undefined;
   const Arrow = open ? ChevronDown : ChevronRight;
+  const Icon = d.usb ? Usb : HardDrive;
+  const kind = `${d.gb} GB ${d.usb ? "USB drive" : "hard drive"}`;
   return (
     <section className={clsx("rounded-ui border bg-panel", d.attached ? "border-strong" : "border-line")}>
       <div className="flex items-center gap-3 py-3 pr-3 pl-4">
-        <HardDrive className={clsx("size-4 shrink-0", d.attached ? "text-accent" : "text-muted")} />
+        <Icon className={clsx("size-4 shrink-0", d.attached ? "text-accent" : "text-muted")} />
         <div className="min-w-0 flex-1">
           <h2 className="flex items-center gap-2 text-[14px] font-medium">
             <span className="truncate" title={[d.path, d.on_disk !== null && `${size(d.on_disk)} on this computer`].filter(Boolean).join("\n")}>
@@ -158,12 +190,26 @@ function DrivePanel(props: PanelProps) {
               <span className="shrink-0 rounded-ui border border-line px-1.5 text-[11px] leading-[18px] font-normal text-muted">Connected</span>
             )}
           </h2>
-          {d.state === "bad" && <p className="text-[13px] text-bad">{d.why}</p>}
-          {d.state === "in_use" && !inside && <p className="text-[13px] text-muted">In use</p>}
+          {d.state === "bad" ? (
+            <p className="text-[13px] text-bad">{d.why}</p>
+          ) : (
+            <p className="text-[13px] text-pretty text-muted">
+              {kind}
+              {d.state === "in_use" && !inside && ", in use"}
+              {d.state === "blank" &&
+                d.usb &&
+                `. ${d.attached ? "Format" : "Connect it, then format"} it on the console: Settings, System, Storage.`}
+            </p>
+          )}
         </div>
-        {d.state === "blank" && (
+        {d.state === "blank" && !d.usb && (
           <Button onClick={props.onFormat} disabled={busy}>
             Format
+          </Button>
+        )}
+        {inside && !d.usb && d.gb < largest && (
+          <Button look="ghost" onClick={props.onExpand} disabled={busy || d.state === "in_use"}>
+            Expand
           </Button>
         )}
         <Button
@@ -178,7 +224,7 @@ function DrivePanel(props: PanelProps) {
           <Button
             disabled={on || busy}
             title={on ? "Turn the console off first" : undefined}
-            onClick={() => onAttach(d.attached ? null : d.path)}
+            onClick={props.onConnect}
           >
             {d.attached ? "Disconnect" : "Connect"}
           </Button>
@@ -345,15 +391,82 @@ function Line({ bytes, free, name, onCopy, children }: LineProps) {
   );
 }
 
+const sizes = (gb: number[]) => gb.map((gb) => ({ value: String(gb), name: String(gb) }));
 /** Sizes the console was sold with, in GB. */
-const sizes = ["20", "60", "120", "250", "320", "500"].map((gb) => ({ value: gb, name: gb }));
+const sold = sizes([20, 60, 120, 250, 320, 500]);
+/** The console uses no more than 32 GB of a USB drive. */
+const usbSizes = sizes([8, 16, 32]);
+const largest = 2000;
+
+type SizeProps = { value: string; options: typeof sold; min: number; max: number; onChange: (gb: string) => void };
+
+function Size({ value, options, min, max, onChange }: SizeProps) {
+  return (
+    <div className="space-y-1.5">
+      <span className="text-muted">Size in GB</span>
+      <div className="flex items-center gap-2">
+        {options.length > 0 && <Choice name="Usual sizes" value={value} options={options} onChange={onChange} />}
+        <Field
+          type="number"
+          min={min}
+          max={max}
+          required
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          aria-label="Size in GB"
+          className="w-20"
+        />
+      </div>
+    </div>
+  );
+}
+
+type ExpandProps = { drive: Drive; onClose: () => void; onExpand: (gb: number) => void };
+
+function Expand({ drive, onClose, onExpand }: ExpandProps) {
+  const options = sizes([250, 500, 1000, largest].filter((gb) => gb > drive.gb));
+  const [gb, setGb] = useState(options[0]?.value ?? "");
+  const actions = (
+    <Button look="primary" type="submit" form="expand-drive">
+      Expand
+    </Button>
+  );
+  return (
+    <Dialog open onClose={onClose} title={`Expand ${drive.name}`} close="Cancel" actions={actions}>
+      <form
+        id="expand-drive"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onExpand(Number(gb));
+        }}
+        className="space-y-4 pt-1 text-[13px]"
+      >
+        <Size value={gb} options={options} min={drive.gb + 1} max={largest} onChange={setGb} />
+        <p className="text-pretty text-muted">
+          Everything on it stays. Your computer needs {drive.on_disk === null ? "room" : size(drive.on_disk)} for a copy while this runs. Quick
+          saves made with this drive will stop working.
+        </p>
+      </form>
+    </Dialog>
+  );
+}
+
+const kindsOfDrive = [
+  { value: "hard", name: "Hard drive" },
+  { value: "usb", name: "USB drive" },
+] as const satisfies { value: string; name: string }[];
 
 type NewDriveProps = { open: boolean; usual: string; onClose: () => void; onMade: () => void };
 
 function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
-  const [name, setName] = useState("");
+  const [kind, setKind] = useState<(typeof kindsOfDrive)[number]["value"]>("hard");
+  /** Null until the user types one. */
+  const [typed, setTyped] = useState<string | null>(null);
+  const [suggested, setSuggested] = useState("");
   const [gb, setGb] = useState("120");
   const [folder, setFolder] = useState(usual);
+  const usb = kind === "usb";
+  const name = typed ?? suggested;
   const [trouble, setTrouble] = useState<string | null>(null);
 
   const [before, setBefore] = useState(open);
@@ -361,15 +474,21 @@ function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
     setBefore(open);
     if (open) {
       setFolder(usual);
+      setTyped(null);
       setTrouble(null);
     }
   }
   useEffect(() => {
-    if (open) void native.newDriveName(usual).then(setName);
-  }, [open, usual]);
+    if (!open) return;
+    let stale = false;
+    void native.newDriveName(usual, usb).then((name) => stale || setSuggested(name));
+    return () => {
+      stale = true;
+    };
+  }, [open, usual, usb]);
   const make = (e: FormEvent) => {
     e.preventDefault();
-    native.makeDrive(folder, name, Number(gb)).then(
+    native.makeDrive(folder, name, Number(gb), usb).then(
       () => {
         onClose();
         onMade();
@@ -387,19 +506,29 @@ function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
     </Button>
   );
   return (
-    <Dialog open={open} onClose={onClose} title="New hard drive" close="Cancel" actions={actions}>
+    <Dialog open={open} onClose={onClose} title="New drive" close="Cancel" actions={actions}>
       <form id="new-drive" onSubmit={make} className="space-y-4 pt-1 text-[13px]">
+        <div className="flex">
+          <Choice
+            name="Kind of drive"
+            value={kind}
+            options={[...kindsOfDrive]}
+            onChange={(kind) => {
+              setKind(kind);
+              setGb(kind === "usb" ? "32" : "120");
+            }}
+          />
+        </div>
+        {usb && (
+          <p className="text-pretty text-muted">
+            The console takes two of these besides its hard drive, and uses up to 32 GB of each. Format it on the console: Settings, System, Storage.
+          </p>
+        )}
         <label className="block space-y-1.5">
           <span className="text-muted">Name</span>
-          <Field value={name} onChange={(e) => setName(e.target.value)} className="w-full" />
+          <Field value={name} onChange={(e) => setTyped(e.target.value)} className="w-full" />
         </label>
-        <div className="space-y-1.5">
-          <span className="text-muted">Size in GB</span>
-          <div className="flex items-center gap-2">
-            <Choice name="Usual sizes" value={gb} options={sizes} onChange={setGb} />
-            <Field type="number" min={8} max={2000} required value={gb} onChange={(e) => setGb(e.target.value)} aria-label="Size in GB" className="w-20" />
-          </div>
-        </div>
+        <Size value={gb} options={usb ? usbSizes : sold} min={8} max={usb ? 32 : largest} onChange={setGb} />
         <div className="space-y-1.5">
           <span className="text-muted">Saved in</span>
           <div className="flex items-center gap-2">

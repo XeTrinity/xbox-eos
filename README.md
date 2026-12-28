@@ -9,7 +9,7 @@ code and no games**, and does not say where to download any.
 
 ## What works
 
-- The dashboard, with sound, a controller, profiles and a hard drive. Tried with
+- The dashboard, with sound, a controller, profiles, a hard drive and USB drives. Tried with
   backups of a Corona with 16 MB, a Corona with 4 GB and a Trinity.
 - These games, from dumps of their discs. Nobody has played any of them for long.
 
@@ -43,7 +43,7 @@ and open it. Windows may warn about it, because the program is not signed. You c
 3. **Add games.** Choose the folder with dumps of your discs and press Play on one.
    When the dashboard is there, press A.
 
-The [guide](docs/GUIDE.md) has the controls, and what to know about games, hard drives and homebrew.
+The [guide](docs/GUIDE.md) has the controls, and what to know about games, drives and homebrew.
 
 ## Contributing
 

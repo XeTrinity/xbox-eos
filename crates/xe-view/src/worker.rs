@@ -118,6 +118,7 @@ pub struct Drives {
     pub disc_read: u64,
     /// Bytes read and written, when a hard drive is attached.
     pub hdd: Option<[u64; 2]>,
+    pub usb: Vec<[u64; 2]>,
     pub trouble: Vec<String>,
 }
 
@@ -316,9 +317,12 @@ impl Session {
     }
 }
 
-/// Move the hard drive and the disc from one machine to another.
+/// Move the drives and the disc from one machine to another.
 fn swap_drives(a: &mut Session, b: &mut Session) {
     std::mem::swap(&mut a.m.soc.hdd.unit.image, &mut b.m.soc.hdd.unit.image);
+    for (a, b) in a.m.soc.usb.disks.iter_mut().zip(&mut b.m.soc.usb.disks) {
+        std::mem::swap(&mut a.image, &mut b.image);
+    }
     std::mem::swap(&mut a.m.soc.dvd.unit.disc, &mut b.m.soc.dvd.unit.disc);
 }
 
@@ -369,7 +373,7 @@ fn run(
 ) {
     let Some(mut s) = start_or_wait(&cfg, &rx, &shared, &shown) else { return };
     let mut script = cfg.script.clone().into_iter().peekable();
-    let cfg = Config { boot: BootConfig { hdd: None, disc: None, ..cfg.boot }, ..cfg };
+    let cfg = Config { boot: BootConfig { hdd: None, usb: Vec::new(), disc: None, ..cfg.boot }, ..cfg };
     if let Some(p) = resume
         && let Err(e) = resume_from(&mut s, &cfg, &p)
     {
@@ -492,9 +496,13 @@ fn run(
                 let mut m = meter.lock().unwrap();
                 let now = counts(&s.m);
                 let [compiled, read_bytes, damaged] = std::array::from_fn(|i| now[i] - counted[i]);
-                let Soc { hdd, dvd, .. } = &mut s.m.soc;
-                let files = std::mem::take(&mut hdd.host_nanos) + std::mem::take(&mut dvd.host_nanos);
-                let longest = std::mem::take(&mut hdd.host_longest).max(std::mem::take(&mut dvd.host_longest));
+                let Soc { hdd, dvd, usb, .. } = &mut s.m.soc;
+                let mut files = std::mem::take(&mut hdd.host_nanos) + std::mem::take(&mut dvd.host_nanos);
+                let mut longest = std::mem::take(&mut hdd.host_longest).max(std::mem::take(&mut dvd.host_longest));
+                for d in &mut usb.disks {
+                    files += std::mem::take(&mut d.host_nanos);
+                    longest = longest.max(std::mem::take(&mut d.host_longest));
+                }
                 let ended = Instant::now();
                 xe_probe::record(Track::Console, "Runs", t0, ended);
                 m.ran(Ran {
@@ -582,7 +590,8 @@ const MOST: u64 = 5_000_000;
 /// of sound so far.
 fn counts(m: &Machine) -> [u64; 3] {
     let compiled = m.jit.as_ref().map_or(0, |j| j.stats.compiled);
-    [compiled, m.soc.hdd.read_bytes + m.soc.dvd.read_bytes, m.soc.xma.damaged]
+    let usb: u64 = m.soc.usb.disks.iter().map(|d| d.read_bytes).sum();
+    [compiled, m.soc.hdd.read_bytes + m.soc.dvd.read_bytes + usb, m.soc.xma.damaged]
 }
 
 fn note_stop(s: &mut Session, stop: Stop) {
@@ -676,7 +685,11 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             disc: m.soc.dvd.unit.disc.as_ref().map(|d| d.path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
             disc_read: m.soc.dvd.read_bytes,
             hdd: m.soc.hdd.unit.image.is_some().then_some([m.soc.hdd.read_bytes, m.soc.hdd.written_bytes]),
-            trouble: m.soc.hdd.unit.trouble.iter().chain(&m.soc.dvd.unit.trouble).cloned().collect(),
+            usb: m.soc.usb.disks.iter().filter(|d| d.image.is_some()).map(|d| [d.read_bytes, d.written_bytes]).collect(),
+            trouble: {
+                let usb = m.soc.usb.disks.iter().flat_map(|d| &d.trouble);
+                m.soc.hdd.unit.trouble.iter().chain(&m.soc.dvd.unit.trouble).chain(usb).cloned().collect()
+            },
         },
     }
 }

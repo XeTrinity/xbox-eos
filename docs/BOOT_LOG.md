@@ -254,6 +254,16 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   Microsoft; the kernel checks it at 0x8010_ACE0. **Stand-in:** drives made
   here carry a note in place of the signature, and `hle.rs` reports the check
   as passed only when it finds that note. The report lists it each time.
+- **USB drives (kernel 17559).** The emulated ones are high-speed mass storage
+  devices (Bulk-Only Transport, SCSI) in the first two ports of the second EHCI
+  host, so they are served from its asynchronous list. The console uses two at
+  a time; FATXplorer's author names the same limit.
+  - The console formats them itself: a FAT32 volume without a partition table,
+    with its storage in the files of a hidden folder. `usb_volume.rs` has the
+    layout. What the first file says about the drive is signed with the console's
+    key, so xbox-eos reads and fills such a drive but does not make one.
+  - It takes 32 GB at most, also of drives with 64, 500 and 2000 GB, whether they
+    call themselves removable or not.
 - **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
   event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
 

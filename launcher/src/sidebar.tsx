@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 
 const pages = [
   { page: "library", name: "Library", icon: Library },
-  { page: "drives", name: "Hard drives", icon: HardDrive },
+  { page: "drives", name: "Drives", icon: HardDrive },
   { page: "console", name: "Console setup", icon: Cpu },
   { page: "settings", name: "Settings", icon: Settings2 },
 ] as const;

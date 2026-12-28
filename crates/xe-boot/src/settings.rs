@@ -71,9 +71,11 @@ pub struct Settings {
     pub folders: Vec<PathBuf>,
     /// The attached hard drive, relative to the user's folder if it is in it.
     pub drive: Option<PathBuf>,
-    /// Hard drives that are in neither the user's folder nor its `drives`.
+    /// The attached USB drives, in the same way.
+    pub usb: Vec<PathBuf>,
+    /// Drives that are in neither the user's folder nor its `drives`.
     pub drives: Vec<PathBuf>,
-    /// Hard drives that are in one of those and still not listed.
+    /// Drives that are in one of those and still not listed.
     pub unlinked: Vec<PathBuf>,
     /// Which keys, and which buttons of a gamepad, stand for each control, for
     /// those that were changed.
@@ -92,6 +94,7 @@ impl Default for Settings {
             fast_drives: false,
             folders: Vec::new(),
             drive: None,
+            usb: Vec::new(),
             drives: Vec::new(),
             unlinked: Vec::new(),
             keys: BTreeMap::new(),
@@ -154,7 +157,31 @@ impl Settings {
         self.drive = drive.map(|d| within(home, d));
     }
 
-    /// List hard drives. Those `beside` the settings are found by themselves.
+    pub fn usb(&self, home: &Path) -> Vec<PathBuf> {
+        self.usb.iter().map(|d| home.join(d)).collect()
+    }
+
+    pub fn has(&self, home: &Path, drive: &Path) -> bool {
+        self.drive.iter().chain(&self.usb).any(|d| home.join(d) == drive)
+    }
+
+    /// Plug a USB drive into the console. False if there are `most` already.
+    pub(crate) fn plug(&mut self, home: &Path, drive: &Path, most: usize) -> bool {
+        let room = self.usb.len() < most;
+        if room && !self.has(home, drive) {
+            self.usb.push(within(home, drive));
+            // The place decides the port, and a quick save wants each drive in the same one.
+            self.usb.sort();
+        }
+        room || self.has(home, drive)
+    }
+
+    pub(crate) fn detach(&mut self, home: &Path, drive: &Path) {
+        self.drive.take_if(|d| home.join(d) == drive);
+        self.usb.retain(|d| home.join(d) != drive);
+    }
+
+    /// List drives. Those `beside` the settings are found by themselves.
     pub(crate) fn link(&mut self, home: &Path, drives: &[PathBuf], beside: &[PathBuf]) {
         self.unlinked.retain(|u| !drives.contains(&home.join(u)));
         self.drives.extend(drives.iter().filter(|d| !beside.contains(d)).map(|d| within(home, d)));
@@ -164,7 +191,7 @@ impl Settings {
 
     pub(crate) fn unlink(&mut self, home: &Path, drive: &Path, beside: &[PathBuf]) {
         self.drives.retain(|d| home.join(d) != drive);
-        self.drive.take_if(|d| home.join(d) == drive);
+        self.detach(home, drive);
         self.unlinked.retain(|u| beside.contains(&home.join(u)) && home.join(u) != drive);
         if beside.iter().any(|b| b == drive) {
             self.unlinked.push(within(home, drive));
@@ -266,6 +293,7 @@ mod tests {
             fast_drives: true,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),
+            usb: vec!["stick.img".into(), "D:/other.img".into()],
             keys: [("a".into(), vec!["Space".into()])].into(),
             ..Default::default()
         };

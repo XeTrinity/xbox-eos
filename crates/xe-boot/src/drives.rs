@@ -1,21 +1,26 @@
-//! The user's hard drives: making them, what is on them, and moving things on
-//! and off.
+//! The user's drives: making them, what is on them, and moving things on and
+//! off.
 
 use std::io::{Error, ErrorKind, Result as IoResult};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use xe_machine::content::{self, Content, Kind};
-use xe_machine::disk_image::{self, DiskImage};
-use xe_machine::fatx::{self, Item, STORAGE, Volume};
+use xe_machine::disk_image::{self, DiskImage, Kind as Port};
+use xe_machine::fatx::{self, Item, Volume};
 use xe_machine::package::Package;
+use xe_machine::usb::DISKS;
 
 use crate::settings::Settings;
 
 /// The size of the first drive, in GB.
 const USUAL: u64 = 120;
-/// Sizes a drive can have, in GB.
+/// Sizes a hard drive can have, in GB, and a USB drive: the console uses no more
+/// than 32 GB of one.
 const SIZES: std::ops::RangeInclusive<u64> = 8..=2000;
+const USB_SIZES: std::ops::RangeInclusive<u64> = 8..=32;
+const GB: u64 = 1_000_000_000;
+pub const USB_DRIVES: usize = DISKS;
 
 /// A file or folder on a drive.
 #[derive(Debug, Serialize)]
@@ -49,10 +54,9 @@ pub enum State {
         contents: Vec<Thing>,
         files: Vec<Node>,
     },
-    /// Made before xbox-eos formatted drives itself.
-    Blank {
-        bytes: u64,
-    },
+    /// A USB drive that the console has yet to format, or a hard drive made
+    /// before xbox-eos formatted them itself.
+    Blank,
     /// A console has it, and nothing else may touch it.
     InUse,
     Bad {
@@ -64,8 +68,11 @@ pub enum State {
 pub struct Drive {
     pub path: PathBuf,
     pub name: String,
-    /// Whether it is the one in the console.
+    /// Whether it is one of those in the console.
     pub attached: bool,
+    pub usb: bool,
+    /// The drive's size, of which the console keeps a part for itself.
+    pub gb: u64,
     /// The room its file takes on the user's computer, if that can be told.
     pub on_disk: Option<u64>,
     #[serde(flatten)]
@@ -76,23 +83,42 @@ fn name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// Every drive there is to know about, the console's first. It is not touched
-/// while the console is `on`.
+/// Every drive there is to know about, the console's first. Those are not
+/// touched while the console is `on`.
 pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
-    let attached = s.attached(home);
+    let usb = s.usb(home);
     let drive = |path: PathBuf| {
-        let mine = attached.as_ref() == Some(&path);
+        let attached = s.has(home, &path);
+        let (port, state) = if attached && on { (None, State::InUse) } else { look_into(&path) };
         Drive {
             name: name(&path),
-            attached: mine,
+            attached,
+            usb: port.map_or_else(|| usb.contains(&path), |p| p == Port::Usb),
+            gb: std::fs::metadata(&path).map_or(0, |m| m.len() / GB),
             on_disk: disk_image::on_disk(&path).ok(),
-            state: if mine && on { State::InUse } else { look_into(&path) },
+            state,
             path,
         }
     };
     let mut all: Vec<Drive> = known(home, s).into_iter().map(drive).collect();
-    all.sort_by_key(|d| !d.attached);
+    all.sort_by_cached_key(|d| (!d.attached, d.usb, d.name.clone()));
     all
+}
+
+/// Put a drive into the console: a hard drive in place of the one there, a USB
+/// drive beside the others.
+pub fn connect(home: &Path, drive: &Path) -> Result<Settings, String> {
+    let port = DiskImage::open(drive, true).map_err(|e| format!("{}: {e}.", drive.display()))?.kind;
+    let mut full = false;
+    let s = Settings::change(home, |s| match port {
+        Port::Hard => s.attach(home, Some(drive)),
+        Port::Usb => full = !s.plug(home, drive, DISKS),
+    })?;
+    if full { Err(format!("The console takes {DISKS} USB drives at a time. Disconnect one of them first.")) } else { Ok(s) }
+}
+
+pub fn disconnect(home: &Path, drive: &Path) -> Result<Settings, String> {
+    Settings::change(home, |s| s.detach(home, drive))
 }
 
 fn images(folder: &Path) -> impl Iterator<Item = PathBuf> {
@@ -108,7 +134,7 @@ fn beside(home: &Path) -> Vec<PathBuf> {
 fn known(home: &Path, s: &Settings) -> Vec<PathBuf> {
     let mut all = beside(home);
     all.retain(|p| !s.unlinked.iter().any(|u| home.join(u) == *p));
-    all.extend(s.drives.iter().chain(&s.drive).map(|d| home.join(d)));
+    all.extend(s.drives.iter().chain(&s.drive).chain(&s.usb).map(|d| home.join(d)));
     all.sort();
     all.dedup();
     all
@@ -122,22 +148,25 @@ pub fn unlink(home: &Path, drive: &Path) -> Result<Settings, String> {
     Settings::change(home, |s| s.unlink(home, drive, &beside(home)))
 }
 
-fn look_into(path: &Path) -> State {
+fn look_into(path: &Path) -> (Option<Port>, State) {
+    let mut port = None;
     let look = || {
         let mut disk = DiskImage::open(path, true)?;
-        if !fatx::formatted(&mut disk) {
-            return Ok(State::Blank { bytes: disk.sectors * 512 });
+        port = Some(disk.kind);
+        if !fatx::formatted(&mut disk)? {
+            return Ok(State::Blank);
         }
-        let mut v = Volume::open(&mut disk, STORAGE)?;
+        let mut v = Volume::open(&mut disk)?;
         let root = v.root()?;
         let contents = content::contents(&mut v)?.into_iter().map(thing).collect();
         Ok(State::Ready { bytes: v.bytes(), free: v.free_bytes(), contents, files: tree(&mut v, root)? })
     };
-    look().unwrap_or_else(|e: Error| match e.kind() {
+    let state = { look }().unwrap_or_else(|e: Error| match e.kind() {
         ErrorKind::WouldBlock => State::InUse,
         ErrorKind::NotFound => State::Bad { why: "The file is not there any more.".into() },
         _ => State::Bad { why: format!("It cannot be used: {e}.") },
-    })
+    });
+    (port, state)
 }
 
 fn thing(c: Content) -> Thing {
@@ -169,28 +198,36 @@ pub fn usual_folder(home: &Path) -> PathBuf {
     home.join("drives")
 }
 
-pub fn new_name(folder: &Path) -> String {
-    let names = (1..).map(|n| if n == 1 { "Hard drive".into() } else { format!("Hard drive {n}") });
+pub fn new_name(folder: &Path, usb: bool) -> String {
+    let what = if usb { "USB drive" } else { "Hard drive" };
+    let names = (1..).map(|n| if n == 1 { what.into() } else { format!("{what} {n}") });
     names.into_iter().find(|n: &String| !folder.join(format!("{n}.img")).exists()).unwrap()
 }
 
-/// Make a formatted drive in `folder`. It is not on the list before it is
-/// [linked](link).
-pub fn make(folder: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
+pub fn check_size(gb: u64, usb: bool) -> Result<(), String> {
+    let (what, sizes) = if usb { ("USB", USB_SIZES) } else { ("hard", SIZES) };
+    if sizes.contains(&gb) { Ok(()) } else { Err(format!("A {what} drive has from {} to {} GB.", sizes.start(), sizes.end())) }
+}
+
+/// Make a hard drive in `folder`, formatted, or a USB drive for the console to
+/// format. It is not on the list before it is [linked](link).
+pub fn make(folder: &Path, name: &str, gb: u64, usb: bool) -> Result<PathBuf, String> {
     let name = name.trim();
     if name.is_empty() || name.starts_with('.') || name.contains(forbidden) {
         return Err(r#"A name cannot be empty, start with a dot or have any of \ / : * ? " < > |"#.into());
     }
-    if !SIZES.contains(&gb) {
-        return Err(format!("A drive has from {} to {} GB.", SIZES.start(), SIZES.end()));
-    }
+    check_size(gb, usb)?;
     let path = folder.join(format!("{name}.img"));
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    DiskImage::create(&path, gb * 1_000_000_000 / 512).map_err(|e| match e.kind() {
+    let create = if usb { DiskImage::create_usb } else { DiskImage::create };
+    create(&path, gb * GB / 512).map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => format!("There is a drive called {name} already."),
         ErrorKind::Unsupported => format!("{}: {e}. Choose a folder on a disk with NTFS.", folder.display()),
         _ => format!("{}: {e}", path.display()),
     })?;
+    if usb {
+        return Ok(path);
+    }
     if let Err(e) = DiskImage::open(&path, false).and_then(|mut d| fatx::format(&mut d)) {
         let _ = std::fs::remove_file(&path);
         return Err(format!("{}: {e}", path.display()));
@@ -200,19 +237,49 @@ pub fn make(folder: &Path, name: &str, gb: u64) -> Result<PathBuf, String> {
 
 /// Give a new console a hard drive, if there is none around.
 pub fn make_first(home: &Path) -> Result<(), String> {
-    if Settings::load(home).0.drive.is_some() || images(&usual_folder(home)).next().is_some() {
+    let hard = |p: PathBuf| DiskImage::open(&p, true).map_or(true, |d| d.kind == Port::Hard);
+    if Settings::load(home).0.drive.is_some() || images(&usual_folder(home)).any(hard) {
         return Ok(());
     }
-    let drive = make(&usual_folder(home), "Hard drive", USUAL)?;
+    let drive = make(&usual_folder(home), "Hard drive", USUAL, false)?;
     Settings::change(home, |s| s.attach(home, Some(&drive))).map(drop)
 }
 
 pub fn format(path: &Path) -> Result<(), String> {
     let run = || {
         let mut disk = DiskImage::open(path, false)?;
-        if fatx::formatted(&mut disk) { Ok(()) } else { fatx::format(&mut disk) }
+        if fatx::formatted(&mut disk)? { Ok(()) } else { fatx::format(&mut disk) }
     };
     run().map_err(|e| format!("{} could not be formatted: {e}.", name(path)))
+}
+
+/// Give a hard drive more room and keep what is on it. `progress` is told the
+/// bytes done and their number.
+///
+/// The larger drive is made beside the old one and takes its place at the end,
+/// so that nothing is lost if this is cut short.
+pub fn grow(path: &Path, gb: u64, progress: impl FnMut(u64, u64)) -> Result<(), String> {
+    check_size(gb, false)?;
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    // Left by a try that was cut short.
+    if DiskImage::open(&part, false).is_ok() {
+        let _ = std::fs::remove_file(&part);
+    }
+    let run = || {
+        let mut old = DiskImage::open(path, false)?;
+        let mut new = old.successor(&part, gb * GB / 512)?;
+        let grown = fatx::grow(&mut old, &mut new, progress);
+        drop((old, new));
+        grown.and_then(|()| std::fs::rename(&part, path)).inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })
+    };
+    run().map_err(|e: Error| match e.kind() {
+        ErrorKind::StorageFull => format!("{} was not changed: your disk needs room for a second copy of what is on it.", name(path)),
+        _ => format!("{} was not changed: {e}.", name(path)),
+    })
 }
 
 /// Put packages on a drive. `progress` is told the pieces done of the present
@@ -252,7 +319,7 @@ pub fn copy_out(drive: &Path, path: &[String], to: &Path, mut progress: impl FnM
     let what = path.last().map_or("", String::as_str);
     let mut run = || {
         let mut disk = DiskImage::open(drive, true)?;
-        let mut v = Volume::open(&mut disk, STORAGE)?;
+        let mut v = Volume::open(&mut disk)?;
         let items = find(&mut v, path)?;
         let mut all = 0;
         for i in &items {
@@ -276,7 +343,7 @@ pub fn copy_out(drive: &Path, path: &[String], to: &Path, mut progress: impl FnM
 pub fn copy_in(drive: &Path, from: &Path) -> Result<(), String> {
     let run = || {
         let mut disk = DiskImage::open(drive, false)?;
-        let mut v = Volume::open(&mut disk, STORAGE)?;
+        let mut v = Volume::open(&mut disk)?;
         let from = from.canonicalize()?;
         let name = drive_name(&from)?;
         if v.exists(&[&name])? {
@@ -372,23 +439,23 @@ mod tests {
     #[test]
     fn a_new_drive_is_formatted_listed_and_gives_its_files_back() {
         let home = folder("drives");
-        assert!(make(&usual_folder(&home), "a/b", 20).is_err());
-        assert!(make(&usual_folder(&home), "Mine", 1).is_err());
-        let path = make(&usual_folder(&home), "Mine", 20).unwrap();
-        assert!(make(&usual_folder(&home), "Mine", 20).is_err(), "never replaces one");
+        assert!(make(&usual_folder(&home), "a/b", 20, false).is_err());
+        assert!(make(&usual_folder(&home), "Mine", 1, false).is_err());
+        let path = make(&usual_folder(&home), "Mine", 20, false).unwrap();
+        assert!(make(&usual_folder(&home), "Mine", 20, false).is_err(), "never replaces one");
         assert_eq!(known(&home, &Settings::default()), [path.clone()]);
 
         {
             let mut disk = DiskImage::open(&path, false).unwrap();
-            assert!(matches!(look_into(&path), State::InUse));
-            let mut v = Volume::open(&mut disk, STORAGE).unwrap();
+            assert!(matches!(look_into(&path).1, State::InUse));
+            let mut v = Volume::open(&mut disk).unwrap();
             let dir = v.make_directory(&["Content", "Deep.data"], &fatx::SOME_DAY).unwrap();
             v.add_file(dir, "more", b"hello", &fatx::SOME_DAY).unwrap();
             let dir = v.make_directory(&["Content"], &fatx::SOME_DAY).unwrap();
             v.add_file(dir, "Deep", b"abc", &fatx::SOME_DAY).unwrap();
             v.commit().unwrap();
         }
-        let State::Ready { files, .. } = look_into(&path) else { panic!("not ready") };
+        let State::Ready { files, .. } = look_into(&path).1 else { panic!("not ready") };
         assert_eq!(
             files.iter().map(|n| (n.name.as_str(), n.inside.is_some())).collect::<Vec<_>>(),
             [("name.txt", false), ("Content", true)]
@@ -410,7 +477,7 @@ mod tests {
     #[test]
     fn a_folder_of_the_computer_goes_on_a_drive_and_comes_back() {
         let home = folder("copy-in");
-        let drive = make(&usual_folder(&home), "Mine", 20).unwrap();
+        let drive = make(&usual_folder(&home), "Mine", 20, false).unwrap();
         let app = home.join("App");
         std::fs::create_dir_all(app.join("Media/empty")).unwrap();
         std::fs::write(app.join("default.xex"), [7; 40_000]).unwrap();
@@ -435,8 +502,73 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         assert!(copy_in(&drive, &home.join("Deep")).is_err(), "nothing could list it");
         assert!(drive_name(Path::new("Track 1: Intro?.mp3")).is_err());
-        let State::Ready { files, .. } = look_into(&drive) else { panic!("not ready") };
+        let State::Ready { files, .. } = look_into(&drive).1 else { panic!("not ready") };
         assert!(files.iter().all(|f| f.name != "Bad" && f.name != "Deep"), "all or nothing");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_hard_drive_grows_with_everything_on_it() {
+        let home = folder("grow");
+        let drive = make(&usual_folder(&home), "Mine", 20, false).unwrap();
+        let app = home.join("App");
+        std::fs::create_dir_all(&app).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|n| (n / 251 + n) as u8).collect();
+        std::fs::write(app.join("data"), &data).unwrap();
+        copy_in(&drive, &app).unwrap();
+        let State::Ready { bytes: before, .. } = look_into(&drive).1 else { panic!("not ready") };
+
+        assert!(grow(&drive, 20, |_, _| ()).is_err(), "not larger");
+        assert!(grow(&drive, 2001, |_, _| ()).is_err());
+        let mut told = (0, 1);
+        grow(&drive, 500, |done, all| told = (done, all)).unwrap();
+        assert_eq!(told.0, told.1);
+
+        let State::Ready { bytes, free, .. } = look_into(&drive).1 else { panic!("not ready") };
+        assert!(bytes > 490 * GB && bytes > before && free > bytes - 4_000_000);
+        copy_in(&drive, &home.join("App/data")).unwrap();
+        let back = home.join("back");
+        std::fs::create_dir_all(&back).unwrap();
+        for path in [&["App".to_string()][..], &["data".to_string()]] {
+            copy_out(&drive, path, &back, |_, _| ()).unwrap();
+        }
+        assert!(std::fs::read(back.join("App/data")).unwrap() == data);
+        assert!(std::fs::read(back.join("data")).unwrap() == data);
+        assert_eq!(images(&usual_folder(&home)).collect::<Vec<_>>(), [drive]);
+        assert_eq!(std::fs::read_dir(usual_folder(&home)).unwrap().count(), 1, "nothing is left over");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_console_takes_one_hard_drive_and_two_usb_drives() {
+        let home = folder("connect");
+        let all = usual_folder(&home);
+        assert!(make(&all, "Large", 64, true).is_err(), "more than the console uses");
+        let hard = ["A", "B"].map(|n| make(&all, n, 20, false).unwrap());
+        let usb = ["C", "D", "E"].map(|n| make(&all, n, 8, true).unwrap());
+        for d in hard.iter().chain(&usb[..2]).chain(&usb[..1]) {
+            connect(&home, d).unwrap();
+        }
+        assert!(connect(&home, &usb[2]).is_err());
+        let s = Settings::load(&home).0;
+        assert_eq!((s.attached(&home), s.usb(&home)), (Some(hard[1].clone()), usb[..2].to_vec()));
+        let list = look(&home, &s, false);
+        let seen: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.attached, d.usb, d.gb)).collect();
+        assert_eq!(
+            seen,
+            [("B", true, false, 20), ("C", true, true, 8), ("D", true, true, 8), ("A", false, false, 20), ("E", false, true, 8)]
+        );
+        assert!(matches!(list[1].state, State::Blank));
+        assert!(format(&usb[0]).is_err() && grow(&usb[0], 32, |_, _| ()).is_err(), "only the console can");
+        assert!(look(&home, &s, true)[1].usb, "known without looking into it");
+
+        disconnect(&home, &usb[0]).unwrap();
+        assert_eq!(connect(&home, &usb[0]).unwrap().usb, s.usb, "in the same ports, as quick saves need them");
+
+        disconnect(&home, &usb[0]).unwrap();
+        unlink(&home, &usb[1]).unwrap();
+        let s = connect(&home, &usb[2]).unwrap();
+        assert_eq!((s.attached(&home), s.usb(&home)), (Some(hard[1].clone()), usb[2..].to_vec()));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -466,8 +598,10 @@ mod tests {
         let home = folder("first-drive-again");
         // What a try that could not make the drive leaves.
         std::fs::create_dir_all(usual_folder(&home)).unwrap();
+        make(&usual_folder(&home), "USB drive", 8, true).unwrap();
         make_first(&home).unwrap();
-        assert!(matches!(&look(&home, &Settings::load(&home).0, false)[..], [Drive { attached: true, state: State::Ready { .. }, .. }]));
+        let all = look(&home, &Settings::load(&home).0, false);
+        assert!(matches!(&all[..], [Drive { attached: true, state: State::Ready { .. }, .. }, Drive { usb: true, .. }]));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -479,7 +613,8 @@ mod tests {
         let s = unlink(&home, &drive).unwrap();
         assert!(look(&home, &s, false).is_empty() && s.drive.is_none());
         assert!(drive.exists());
-        assert_eq!(new_name(&usual_folder(&home)), "Hard drive 2");
+        assert_eq!(new_name(&usual_folder(&home), false), "Hard drive 2");
+        assert_eq!(new_name(&usual_folder(&home), true), "USB drive");
 
         let s = link(&home, std::slice::from_ref(&drive)).unwrap();
         assert!(matches!(&look(&home, &s, false)[..], [d] if d.path == drive && !d.attached));

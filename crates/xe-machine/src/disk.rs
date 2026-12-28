@@ -8,7 +8,7 @@
 //! sector without the note goes through the kernel's own check.
 
 use crate::ata::{ABORT, MICROSECOND, Reply, Task, Unit, fast};
-use crate::disk_image::{DiskImage, SECTOR};
+use crate::disk_image::{self, DiskImage, SECTOR};
 use xe_state::State;
 
 const MODEL: &str = "XBOX-EOS VIRTUAL DISK";
@@ -184,19 +184,11 @@ impl Unit for Disk {
 
 impl State for Disk {
     fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        self.image.is_some().save(w)?;
         self.target.save(w)?;
-        self.image.as_ref().map_or(Ok(()), |d| d.save(w))
+        disk_image::save(&self.image, w)
     }
     fn load(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
-        let mut had = false;
-        had.load(r)?;
         self.target.load(r)?;
-        match (&mut self.image, had) {
-            (Some(d), true) => d.load(r),
-            (None, false) => Ok(()),
-            (None, true) => Err(xe_state::bad("made with a hard drive (--hdd), and there is none now")),
-            (Some(_), false) => Err(xe_state::bad("made without a hard drive, so it cannot resume with one")),
-        }
+        disk_image::load(&mut self.image, r, "hard drive")
     }
 }

@@ -38,6 +38,8 @@ pub mod smc;
 pub mod soc;
 pub mod tray;
 pub mod usb;
+pub mod usb_disk;
+pub mod usb_volume;
 pub mod xma;
 pub mod xsm3;
 
@@ -59,7 +61,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0038;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0039;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;

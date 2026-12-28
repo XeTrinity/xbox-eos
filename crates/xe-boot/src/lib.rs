@@ -14,7 +14,8 @@ pub mod shelf;
 
 use std::path::{Path, PathBuf};
 
-use xe_machine::{Machine, Soc, disc::Disc, disk_image::DiskImage, fuses};
+use xe_machine::disk_image::{DiskImage, Kind};
+use xe_machine::{Machine, Soc, disc::Disc, fuses, usb::DISKS};
 use xe_nand::{Keys, Nand};
 
 /// Where the user's files are. Defaults match the repo's gitignored
@@ -33,7 +34,9 @@ pub struct BootConfig {
     pub trace_len: usize,
     /// A hard drive made by [`DiskImage::create`].
     pub hdd: Option<PathBuf>,
-    /// Keep the hard drive file as it is; writes last as long as the machine.
+    /// USB drives made by [`DiskImage::create_usb`], up to [`DISKS`].
+    pub usb: Vec<PathBuf>,
+    /// Keep the drives' files as they are; writes last as long as the machine.
     pub hdd_scratch: bool,
     /// The disc in the drive: a file of 2048 byte blocks, only ever read.
     pub disc: Option<PathBuf>,
@@ -61,6 +64,7 @@ impl Default for BootConfig {
             stub_regs: Vec::new(),
             trace_len: 48,
             hdd: None,
+            usb: Vec::new(),
             hdd_scratch: false,
             disc: None,
             fast_drives: false,
@@ -194,15 +198,28 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
     }
-    if let Some(p) = &cfg.hdd {
+    let mut open = |kind: Kind, p: &Path| {
         let image = DiskImage::open(p, cfg.hdd_scratch).map_err(|e| format!("{}: {e}", p.display()))?;
-        notes.push(format!("hard drive: {} ({} GB)", p.display(), image.sectors * 512 / 1_000_000_000));
-        soc.hdd.unit.image = Some(image);
+        let name = |k| if k == Kind::Hard { "hard drive" } else { "USB drive" };
+        if image.kind != kind {
+            return Err(format!("{} is a {}, not a {}", p.display(), name(image.kind), name(kind)));
+        }
+        notes.push(format!("{}: {} ({} GB)", name(kind), p.display(), image.sectors * 512 / 1_000_000_000));
+        Ok(Some(image))
+    };
+    if let Some(p) = &cfg.hdd {
+        soc.hdd.unit.image = open(Kind::Hard, p)?;
+    }
+    if cfg.usb.len() > DISKS {
+        return Err(format!("the console takes no more than {DISKS} USB drives"));
+    }
+    for (port, p) in soc.usb.disks.iter_mut().zip(&cfg.usb) {
+        port.image = open(Kind::Usb, p)?;
     }
     if let Some(p) = &cfg.disc {
         soc.dvd.unit.disc = Some(Disc::open(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
-    (soc.hdd.unit.fast, soc.dvd.unit.fast) = (cfg.fast_drives, cfg.fast_drives);
+    (soc.hdd.unit.fast, soc.dvd.unit.fast, soc.usb.fast) = (cfg.fast_drives, cfg.fast_drives, cfg.fast_drives);
     let mut m = Machine::new(soc);
     m.trace_len = cfg.trace_len;
     m.code_cache = cfg.cache.clone();

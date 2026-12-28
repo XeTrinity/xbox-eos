@@ -1,4 +1,4 @@
-//! The launcher: the user's games, hard drives, console files and settings in a
+//! The launcher: the user's games, drives, console files and settings in a
 //! web view. The console is in this program too: started with [`console::ARGUMENT`]
 //! it is the console's window instead.
 
@@ -46,10 +46,12 @@ fn main() {
             console::play,
             console::running,
             drives::add_drives,
-            drives::attach_drive,
+            drives::connect_drive,
             drives::copy_out,
+            drives::disconnect_drive,
             drives::drives,
             drives::format_drive,
+            drives::grow_drive,
             drives::install,
             drives::make_drive,
             drives::new_drive_name,
