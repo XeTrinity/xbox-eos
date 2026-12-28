@@ -26,10 +26,39 @@ debug = 1
 codegen-units = 1
 lto = false
 
+# The emulator's crates count as libraries here, so each has to be named.
+[profile.release.package]
+"*" = { debug = false }
+xe-boot = { debug = 1 }
+xe-cpu = { debug = 1 }
+xe-crypto = { debug = 1 }
+xe-gpu = { debug = 1 }
+xe-jit = { debug = 1 }
+xe-machine = { debug = 1 }
+xe-nand = { debug = 1 }
+xe-probe = { debug = 1 }
+xe-state = { debug = 1 }
+xe-view = { debug = 1 }
+xe-xma = { debug = 1 }
+
 [profile.dist]
 inherits = "release"
 debug = false
 lto = "thin"
+
+# Undoes the list above, which it inherits.
+[profile.dist.package]
+xe-boot = { debug = false }
+xe-cpu = { debug = false }
+xe-crypto = { debug = false }
+xe-gpu = { debug = false }
+xe-jit = { debug = false }
+xe-machine = { debug = false }
+xe-nand = { debug = false }
+xe-probe = { debug = false }
+xe-state = { debug = false }
+xe-view = { debug = false }
+xe-xma = { debug = false }
 
 # The console is of no use at the speed of a debug build. Not as a setting for all
 # packages: that would go for what only runs during the build as well.

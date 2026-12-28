@@ -14,6 +14,10 @@ debug = 1
 codegen-units = 1
 lto = false
 
+# Line numbers of our own code are enough, and those of the libraries take much room.
+[profile.release.package."*"]
+debug = false
+
 # The app's own code is not what has to be fast.
 [profile.release.package.xe-view]
 codegen-units = 16
