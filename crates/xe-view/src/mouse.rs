@@ -185,7 +185,7 @@ impl Mouse {
                 PointerButton::Middle => true,
                 // The pointer has its own idea of a left click.
                 PointerButton::Primary => self.locked && all,
-                _ => self.works && all,
+                _ => all,
             };
             let (pressed, down) = ctx.input(|i| (i.pointer.button_pressed(from), i.pointer.button_down(from)));
             if !(here && ours) {
@@ -356,6 +356,7 @@ mod tests {
     fn the_stick_moves_after_a_click_which_is_not_for_the_console() {
         let mut d = Desk::new(settings::Mouse::Stick, true);
         assert_eq!(d.read(push()), Controls::default());
+        assert_eq!(d.click(PointerButton::Secondary), pad::B);
         assert_eq!(d.click(PointerButton::Primary), 0);
         assert!(d.read(push()).sticks[0] > 0);
         assert_eq!(d.click(PointerButton::Primary), pad::A);
