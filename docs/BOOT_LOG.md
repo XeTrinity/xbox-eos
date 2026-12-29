@@ -263,7 +263,8 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
     layout. What the first file says about the drive is signed with the console's
     key, so xbox-eos reads and fills such a drive but does not make one.
   - It takes 32 GB at most, also of drives with 64, 500 and 2000 GB, whether they
-    call themselves removable or not.
+    call themselves removable or not. Dashboards 9199 to 15574 say 16 GB on screen,
+    16202 and newer 32 GB.
 - **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
   event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
 
@@ -383,6 +384,9 @@ backups. [CONSOLES.md](CONSOLES.md#what-we-tried) lists the results for each con
   16202 start with the consoles' own fuses.
 - **12416 and 12625 stop in CD on both Coronas.** CD 12905 stops at POST 0xB9 and CD 13181 takes a
   trap. We do not know why. 9199 was not tried on a Corona.
+- **Hard drive signature (9199, 12416, 12625).** These kernels do not call the routine that newer ones
+  use. They copy sector 16 to the stack, decrypt the signature there and compare 0x100 bytes.
+  `hle.rs` knows both forms.
 - **XMA contexts (9199).** Before it changes a context, the kernel waits until the low 9 bits of the
   current context register (physical 0x200_EA00_1818) differ from that context's number. It ignores
   the busy bit. An idle decoder has to report a number that no context has.

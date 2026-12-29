@@ -129,8 +129,10 @@ Images made for a glitch chip (RGH) also started, with the consoles' own fuses: 
 13604 on all three, and 9199 on the Trinity.
 
 The last column lists successful starts. It does not say how far a game ran or whether it was tried on
-the other consoles. For each version from 16202 down, we also tried sound and a hard drive on at least
-one console.
+the other consoles. For each version from 16202 down, we also tried sound on at least one console.
+
+On the Trinity, every version in the table showed a hard drive made in the launcher and could rename
+it. Each one also formatted a USB drive and then showed its free space.
 
 The [boot log](BOOT_LOG.md#older-kernels) has the details for developers.
 

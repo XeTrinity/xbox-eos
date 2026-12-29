@@ -50,7 +50,7 @@ saved, or once you connect other drives or expand one.
 - "Expand" gives a hard drive more room, up to 2000 GB, and keeps what is on it. Meanwhile your disk needs
   room for a second copy of that.
 - A new USB drive has to be formatted by the console: Settings, System, Storage, Unformatted. The
-  console uses no more than 32 GB of one.
+  console uses no more than 32 GB of one, or 16 GB with dashboard 15574 or older.
 - Packages (games, demos and add-ons) are installed on the drives page. If one has a `.data`
   folder, keep it beside the package.
 - A purchased game starts only on the console or with the profile that bought it. An `.xcp` straight
