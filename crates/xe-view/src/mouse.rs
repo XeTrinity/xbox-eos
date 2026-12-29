@@ -1,0 +1,282 @@
+//! A mouse for the dashboard and the Guide, which only know a controller. Either the
+//! selection comes to the pointer (`pointer.rs`), or the mouse pushes the left stick.
+//!
+//! In a game the mouse does nothing but open the Guide with its middle button.
+
+use std::collections::VecDeque;
+
+use eframe::egui::{Context, CursorGrab, CursorIcon, PointerButton, Pos2, Rect, Vec2, ViewportCommand, vec2};
+use xe_boot::settings;
+use xe_machine::menu::Page;
+use xe_machine::pad;
+
+use crate::bar;
+use crate::input::Controls;
+use crate::pointer::Pointer;
+
+/// Seconds a press lasts, and the pause after it. The dashboard (17559) took every press at
+/// 50 ms down and 33 ms up, and missed some at 33 and 33. It repeats a button that is down
+/// for somewhere between 350 and 460 ms.
+const DOWN: f64 = 0.06;
+const UP: f64 = 0.06;
+/// Seconds without a menu until there really is none. Between two pages can be a few
+/// pictures that are not known.
+const NONE: f64 = 1.0;
+/// Counts of the mouse in a second that push the stick all the way, and how quickly it
+/// follows.
+const FULL: f32 = 600.0;
+const QUICK: f32 = 20.0;
+
+const BUTTONS: [(PointerButton, u16); 5] = [
+    (PointerButton::Primary, pad::A),
+    (PointerButton::Secondary, pad::B),
+    (PointerButton::Middle, pad::GUIDE),
+    (PointerButton::Extra1, pad::LEFT_BUMPER),
+    (PointerButton::Extra2, pad::RIGHT_BUMPER),
+];
+
+pub struct Mouse {
+    way: settings::Mouse,
+    /// When there was a menu last.
+    seen: f64,
+    /// Whether the mouse works the menus now, and not the window.
+    works: bool,
+    /// The stick only: the user has clicked the picture, and the mouse stays in it.
+    taken: bool,
+    locked: bool,
+    stick: Vec2,
+    pointer: Pointer,
+    presses: Presses,
+    /// When each of the buttons went down for the console.
+    since: [f64; BUTTONS.len()],
+}
+
+/// Presses that wait for their turn.
+#[derive(Default)]
+struct Presses {
+    next: VecDeque<u16>,
+    now: Option<(u16, f64)>,
+    free: f64,
+}
+
+impl Presses {
+    fn held(&mut self, now: f64) -> u16 {
+        if self.now.is_some_and(|(_, since)| now - since >= DOWN) {
+            (self.now, self.free) = (None, now + UP);
+        }
+        if self.now.is_none() && now >= self.free {
+            self.now = self.next.pop_front().map(|b| (b, now));
+        }
+        self.now.map_or(0, |(b, _)| b)
+    }
+}
+
+impl Mouse {
+    pub fn new(way: settings::Mouse) -> Mouse {
+        Mouse {
+            way,
+            seen: f64::NEG_INFINITY,
+            works: false,
+            taken: false,
+            locked: false,
+            stick: Vec2::ZERO,
+            pointer: Pointer::default(),
+            presses: Presses::default(),
+            since: [f64::NEG_INFINITY; BUTTONS.len()],
+        }
+    }
+
+    /// Whether the mouse is the console's here, and does not bring up the bar.
+    pub fn works(&self, ctx: &Context) -> bool {
+        self.works && (self.locked || ctx.pointer_latest_pos().is_none_or(below_bar))
+    }
+
+    /// Whether the pointer is to be seen even without the bar.
+    pub fn points(&self) -> bool {
+        self.works && self.way == settings::Mouse::Pointer
+    }
+
+    /// Add to the controls what the mouse does. `shown` is where the picture is, if it has
+    /// the user's attention. True when the picture has just taken the mouse.
+    pub fn read(&mut self, ctx: &Context, page: &Page, shown: Option<Rect>, c: &mut Controls) -> bool {
+        if self.way == settings::Mouse::Off {
+            return false;
+        }
+        let now = ctx.input(|i| i.time);
+        let shown = shown.filter(|_| ctx.input(|i| i.focused));
+        if page.menu {
+            self.seen = now;
+        }
+        let menu = now - self.seen < NONE;
+        let at = ctx.pointer_latest_pos().filter(|p| below_bar(*p));
+        let clicked = ctx.input(|i| i.pointer.primary_pressed());
+        let takes =
+            self.way == settings::Mouse::Stick && !self.taken && clicked && menu && at.zip(shown).is_some_and(|(p, r)| r.contains(p));
+        // Esc and the like only borrow it.
+        self.taken = (self.taken || takes) && menu && ctx.input(|i| i.focused);
+        let works = shown.is_some() && menu && (self.taken || self.way == settings::Mouse::Pointer);
+        if works != self.works {
+            self.works = works;
+            (self.pointer, self.presses, self.stick) = Default::default();
+        }
+        self.lock(ctx, works && self.taken);
+        self.buttons(ctx, shown.is_some() && (self.locked || at.is_some()), takes, now, c);
+        if !works {
+            return false;
+        }
+        if self.locked {
+            ctx.set_cursor_icon(CursorIcon::None);
+            self.push(ctx, c);
+        } else {
+            let at = at.zip(shown).filter(|(p, r)| r.contains(*p)).map(|(p, r)| ((p - r.min) / r.size()).into());
+            let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
+            self.presses.next.extend(self.pointer.follow(page, at, moved, clicked, now));
+            if self.pointer.over && at.is_some() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+        }
+        c.buttons |= self.presses.held(now);
+        // The console may draw nothing while it stands still.
+        ctx.request_repaint_after(std::time::Duration::from_millis(8));
+        takes
+    }
+
+    fn lock(&mut self, ctx: &Context, lock: bool) {
+        if lock == self.locked {
+            return;
+        }
+        self.locked = lock;
+        let grab = |g| ctx.send_viewport_cmd(ViewportCommand::CursorGrab(g));
+        if lock {
+            // X11 cannot hold the pointer in place, only in the window. That will do, since
+            // it is not to be seen.
+            if cfg!(target_os = "linux") {
+                grab(CursorGrab::Confined);
+            }
+            grab(CursorGrab::Locked);
+        } else {
+            grab(CursorGrab::None);
+        }
+    }
+
+    fn buttons(&mut self, ctx: &Context, here: bool, takes: bool, now: f64, c: &mut Controls) {
+        for ((from, to), since) in BUTTONS.into_iter().zip(&mut self.since) {
+            let ours = match from {
+                PointerButton::Middle => true,
+                // The pointer has its own idea of a left click, and the one that takes the
+                // mouse is not for the console.
+                PointerButton::Primary => self.locked && !takes,
+                _ => self.works,
+            };
+            let (pressed, down) = ctx.input(|i| (i.pointer.button_pressed(from), i.pointer.button_down(from)));
+            if !(here && ours) {
+                *since = f64::NEG_INFINITY;
+            } else if pressed {
+                *since = now;
+            }
+            // For as long as the user holds it, and long enough if that was short.
+            if since.is_finite() && (down || now - *since < DOWN) {
+                c.buttons |= to;
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+        }
+    }
+
+    fn push(&mut self, ctx: &Context, c: &mut Controls) {
+        let (by, dt) = ctx.input(|i| (i.pointer.motion().unwrap_or_default(), i.stable_dt.clamp(0.001, 0.1)));
+        let push = (by / dt / FULL).clamp(vec2(-1.0, -1.0), vec2(1.0, 1.0));
+        self.stick += (push - self.stick) * (dt * QUICK).min(1.0);
+        if self.stick.length() > 0.05 {
+            c.sticks[0] = (self.stick.x * 32767.0) as i16;
+            c.sticks[1] = (-self.stick.y * 32767.0) as i16;
+        }
+    }
+}
+
+/// The bar comes for a pointer that is where it will be.
+fn below_bar(p: Pos2) -> bool {
+    p.y > bar::HEIGHT
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Event, RawInput, pos2};
+
+    use super::*;
+
+    struct Desk {
+        ctx: Context,
+        mouse: Mouse,
+        page: Page,
+        now: f64,
+    }
+
+    impl Desk {
+        fn new(way: settings::Mouse, menu: bool) -> Desk {
+            let page = Page { menu, ..Page::default() };
+            Desk { ctx: Context::default(), mouse: Mouse::new(way), page, now: 10.0 }
+        }
+
+        fn read(&mut self, events: Vec<Event>) -> Controls {
+            self.now += 0.02;
+            let raw = RawInput { time: Some(self.now), events, focused: true, ..Default::default() };
+            let mut c = Controls::default();
+            let picture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
+            let _ = self.ctx.run_ui(raw, |ui| {
+                self.mouse.read(ui.ctx(), &self.page, Some(picture), &mut c);
+            });
+            c
+        }
+
+        /// Everything that was pressed in the second after a click.
+        fn click(&mut self, button: PointerButton) -> u16 {
+            let pos = pos2(500.0, 300.0);
+            let event = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            let mut pressed = self.read(vec![Event::PointerMoved(pos), event(true)]).buttons;
+            pressed |= self.read(vec![event(false)]).buttons;
+            (0..50).fold(pressed, |all, _| all | self.read(Vec::new()).buttons)
+        }
+    }
+
+    fn push() -> Vec<Event> {
+        vec![Event::MouseMoved(vec2(50.0, 0.0))]
+    }
+
+    #[test]
+    fn a_mouse_that_is_off_presses_nothing() {
+        let mut d = Desk::new(settings::Mouse::Off, true);
+        assert_eq!([PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle].map(|b| d.click(b)), [0; 3]);
+        assert!(!d.mouse.works(&d.ctx));
+    }
+
+    #[test]
+    fn in_a_game_the_mouse_only_opens_the_guide() {
+        for way in [settings::Mouse::Pointer, settings::Mouse::Stick] {
+            let mut d = Desk::new(way, false);
+            let buttons = [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle].map(|b| d.click(b));
+            assert_eq!(buttons, [0, 0, pad::GUIDE]);
+            assert_eq!(d.read(push()), Controls::default());
+            assert!(!d.mouse.works(&d.ctx));
+        }
+    }
+
+    #[test]
+    fn right_goes_back_with_the_pointer() {
+        let mut d = Desk::new(settings::Mouse::Pointer, true);
+        d.read(Vec::new());
+        assert_eq!(d.click(PointerButton::Secondary), pad::B);
+        assert!(d.mouse.points());
+    }
+
+    #[test]
+    fn the_stick_moves_after_a_click_which_is_not_for_the_console() {
+        let mut d = Desk::new(settings::Mouse::Stick, true);
+        assert_eq!(d.read(push()), Controls::default());
+        assert_eq!(d.click(PointerButton::Primary), 0);
+        assert!(d.read(push()).sticks[0] > 0);
+        assert_eq!(d.click(PointerButton::Primary), pad::A);
+        d.page.menu = false;
+        d.click(PointerButton::Primary);
+        assert_eq!(d.read(push()), Controls::default());
+    }
+}

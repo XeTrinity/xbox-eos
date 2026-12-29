@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use eframe::egui::{self, Rect, Ui, pos2, vec2};
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
+use xe_machine::menu;
 
 use crate::perf::Meter;
 use crate::sound::Queue;
@@ -23,6 +24,7 @@ pub struct Launch {
     pub parallel: bool,
     pub card: Option<Card>,
     pub script: Vec<(f64, String, i32)>,
+    pub menu: Option<menu::Shown>,
 }
 
 #[derive(Default)]
@@ -115,7 +117,7 @@ impl Console {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
         } else if let Some(l) = self.waiting.take() {
             let step = self.step.clone();
-            let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel, script: l.script };
+            let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel, script: l.script, menu: l.menu };
             sound.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.worker = Some(worker::spawn(cfg, l.resume, !l.paused, sound.clone(), move || step.news()));
         }

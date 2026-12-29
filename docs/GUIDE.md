@@ -16,6 +16,17 @@ settings before you start the console:
 On Windows the guide button of a gamepad opens Game Bar as well. To stop that, turn it off in the
 Windows settings, under Gaming > Game Bar. The controller part of the launcher's settings opens them.
 
+A mouse can work the dashboard and the Guide too. Choose how in the launcher's settings before you
+start the console:
+
+- **Pointer:** what you point at is selected, and a click opens it. Tabs, the blades of the Guide and
+  the arrows below a list can be clicked as well.
+- **Stick:** click the picture, and the mouse is the left stick. Left is A. Esc gives the mouse back.
+
+With either, right is B, the middle button opens and closes the Guide, also in games, and the side
+buttons are the bumpers. Otherwise the mouse does nothing in games. Move it to the top of the window
+for the bar.
+
 | Key | |
 |---|---|
 | Esc, or move the mouse | Bar with pause, restart, disc, volume and off |

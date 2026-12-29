@@ -57,6 +57,18 @@ pub enum View {
     List,
 }
 
+/// How a mouse works the dashboard and the Guide.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mouse {
+    #[default]
+    Off,
+    /// The selection comes to the pointer.
+    Pointer,
+    /// Movements push the left stick.
+    Stick,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -67,6 +79,7 @@ pub struct Settings {
     pub fullscreen: bool,
     /// Whether the console's drives are quicker than real ones.
     pub fast_drives: bool,
+    pub mouse: Mouse,
     /// Folders with disc images, besides the user's own.
     pub folders: Vec<PathBuf>,
     /// The attached hard drive, relative to the user's folder if it is in it.
@@ -92,6 +105,7 @@ impl Default for Settings {
             mute: false,
             fullscreen: false,
             fast_drives: false,
+            mouse: Mouse::default(),
             folders: Vec::new(),
             drive: None,
             usb: Vec::new(),
@@ -291,6 +305,7 @@ mod tests {
             view: View::Covers,
             volume: 0.25,
             fast_drives: true,
+            mouse: Mouse::Pointer,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),
             usb: vec!["stick.img".into(), "D:/other.img".into()],
