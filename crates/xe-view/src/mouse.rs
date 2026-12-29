@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{Context, CursorGrab, CursorIcon, Order, PointerButton, Pos2, Rect, Vec2, ViewportCommand, vec2};
+use eframe::egui::{Context, CursorGrab, CursorIcon, Event, Order, PointerButton, Pos2, Rect, Vec2, ViewportCommand, vec2};
 use xe_boot::settings;
 use xe_machine::menu::Page;
 use xe_machine::pad;
@@ -110,8 +110,15 @@ impl Mouse {
         let menu = now - self.seen < NONE;
         // Not where something of the window lies over the picture.
         let free = |p: &Pos2| below_bar(*p) && ctx.layer_id_at(*p).is_none_or(|l| l.order == Order::Background);
-        let at = ctx.pointer_latest_pos().filter(free);
-        let clicked = ctx.input(|i| i.pointer.primary_pressed());
+        let click = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        let clicked = click.is_some();
+        // The pointer can have gone on since the click.
+        let at = click.or_else(|| ctx.pointer_latest_pos()).filter(free);
         let takes =
             self.way == settings::Mouse::Stick && !self.taken && clicked && menu && at.zip(shown).is_some_and(|(p, r)| r.contains(p));
         // Esc and the like only borrow it.
@@ -136,6 +143,10 @@ impl Mouse {
         if self.locked {
             self.push(ctx, c);
         } else {
+            if c.buttons != 0 {
+                self.pointer.forget();
+                self.presses.next.clear();
+            }
             let at = at.zip(shown).filter(|(p, r)| r.contains(*p)).map(|(p, r)| ((p - r.min) / r.size()).into());
             let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
             self.presses.next.extend(self.pointer.follow(page, at, moved, clicked, now));
@@ -208,7 +219,8 @@ fn below_bar(p: Pos2) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Area, Event, Id, RawInput, pos2};
+    use eframe::egui::{Area, Id, RawInput, pos2};
+    use xe_machine::menu;
 
     use super::*;
 
@@ -229,6 +241,7 @@ mod tests {
 
         fn read(&mut self, events: Vec<Event>) -> Controls {
             self.now += 0.02;
+            self.page.number += 1;
             let raw = RawInput { time: Some(self.now), events, focused: true, ..Default::default() };
             let mut c = Controls::default();
             let picture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
@@ -246,15 +259,47 @@ mod tests {
         /// Everything that was pressed in the second after a click.
         fn click(&mut self, button: PointerButton) -> u16 {
             let pos = pos2(500.0, 300.0);
-            let event = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
-            let mut pressed = self.read(vec![Event::PointerMoved(pos), event(true)]).buttons;
-            pressed |= self.read(vec![event(false)]).buttons;
+            let mut pressed = self.read(vec![Event::PointerMoved(pos), self::button(pos, button, true)]).buttons;
+            pressed |= self.read(vec![self::button(pos, button, false)]).buttons;
             (0..50).fold(pressed, |all, _| all | self.read(Vec::new()).buttons)
         }
     }
 
     fn push() -> Vec<Event> {
         vec![Event::MouseMoved(vec2(50.0, 0.0))]
+    }
+
+    /// Two tiles, the left one selected, and the middles of both in the window.
+    fn tiles() -> (Desk, [Pos2; 2]) {
+        let mut d = Desk::new(settings::Mouse::Pointer, true);
+        d.page.tiles = [0.1, 0.6].map(|x| menu::Area::new(x, 0.2, x + 0.3, 0.6)).to_vec();
+        d.page.selected = Some(d.page.tiles[0]);
+        d.read(Vec::new());
+        (d, [pos2(250.0, 240.0), pos2(750.0, 240.0)])
+    }
+
+    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn a_click_counts_where_it_was_made() {
+        let (mut d, [here, there]) = tiles();
+        d.read(vec![Event::PointerMoved(here), button(here, PointerButton::Primary, true), Event::PointerMoved(there)]);
+        d.read(vec![button(there, PointerButton::Primary, false)]);
+        assert_eq!((0..50).map(|_| d.read(Vec::new()).buttons).find(|b| *b != 0), Some(pad::A));
+    }
+
+    #[test]
+    fn a_click_is_forgotten_once_another_button_is_pressed() {
+        let (mut d, [_, there]) = tiles();
+        d.read(vec![Event::PointerMoved(there), button(there, PointerButton::Primary, true)]);
+        d.read(vec![button(there, PointerButton::Primary, false)]);
+        assert_eq!((0..3).fold(0, |all, _| all | d.read(Vec::new()).buttons), pad::RIGHT);
+        d.read(vec![button(there, PointerButton::Extra2, true)]);
+        d.read(vec![button(there, PointerButton::Extra2, false)]);
+        d.page.selected = Some(d.page.tiles[1]);
+        assert_eq!((0..50).fold(0, |all, _| all | d.read(Vec::new()).buttons) & pad::A, 0);
     }
 
     #[test]
@@ -294,7 +339,8 @@ mod tests {
         let mut d = Desk::new(settings::Mouse::Pointer, true);
         d.message = true;
         // It is only measured at first, and then shown.
-        (d.read(Vec::new()), d.read(Vec::new()));
+        d.read(Vec::new());
+        d.read(Vec::new());
         assert_eq!([PointerButton::Primary, PointerButton::Secondary].map(|b| d.click(b)), [0; 2]);
     }
 

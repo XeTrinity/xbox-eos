@@ -136,7 +136,8 @@ const QUADS: u32 = 13;
 const BACKDROP: Area = Area::new(-0.379, 0.0, 1.421, 1.0);
 /// The shadow around the parts of the Guide.
 const SHADOW: f32 = 0.016;
-/// Swaps without a picture of the Guide until it is taken for closed.
+/// Swaps without a picture of the Guide until it is taken for closed. While it is open over
+/// a game, two in a row can be without one (observed in GTA IV).
 const GONE: u64 = 4;
 
 impl Watch {

@@ -103,6 +103,12 @@ fn arrow(page: &Page, at: [f32; 2]) -> Option<Click> {
 }
 
 impl Pointer {
+    /// Leave the selection where it is: the user has pressed something, and it may lead to
+    /// another page.
+    pub fn forget(&mut self) {
+        (self.seeking, self.click, self.turn, self.lead) = (false, None, None, None);
+    }
+
     /// What to press now, if anything. `at` is the pointer in the picture, from 0 to 1.
     pub fn follow(&mut self, page: &Page, at: Option<[f32; 2]>, moved: bool, clicked: bool, now: f64) -> Option<u16> {
         if page.blades.is_some() != self.last.blades.is_some() {
