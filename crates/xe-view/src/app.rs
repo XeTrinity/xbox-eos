@@ -84,7 +84,6 @@ pub struct App {
     sound: Sound,
     input: Input,
     mouse: Mouse,
-    /// What can be chosen in the console's menus.
     page_shown: menu::Shown,
     /// What the console was told last.
     controls: Controls,

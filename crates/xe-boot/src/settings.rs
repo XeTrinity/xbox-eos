@@ -57,7 +57,6 @@ pub enum View {
     List,
 }
 
-/// How a mouse works the dashboard and the Guide.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mouse {

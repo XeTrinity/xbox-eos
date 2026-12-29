@@ -256,7 +256,6 @@ pub struct Gpu {
     /// When each new picture came, and the console's time then, if anyone
     /// wants to know.
     pub flips: Option<Vec<(std::time::Instant, u64)>>,
-    /// Finds the menus in what is drawn, if anyone wants to know.
     pub menu: Option<Watch>,
     /// Tile predication: packets with the predicate bit run only while
     /// these share a bit.

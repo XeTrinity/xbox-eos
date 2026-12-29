@@ -23,28 +23,21 @@ const CARD: f64 = 0.25;
 
 #[derive(Default)]
 pub struct Pointer {
-    /// The pointer was moved, and the selection has not come to it yet.
     seeking: bool,
     click: Option<Click>,
-    /// On the way to another tab or blade.
     turn: Option<Turn>,
     /// The button that brings a card to the selection, how often it still has to be pressed,
     /// and when it was last.
     lead: Option<(u16, u32, f64)>,
-    /// When there was a selection last.
     seen: f64,
-    /// When the last press was made, and where the selection was.
     pressed: Option<(f64, [f32; 2])>,
     failed: u32,
     presses: u32,
     last: Page,
-    /// How many pictures nothing has moved for.
     still: u32,
-    /// Whether a click here would do something.
     pub over: bool,
 }
 
-/// What to press once the selection is at `on`.
 struct Click {
     on: Area,
     button: u16,
@@ -89,7 +82,6 @@ fn tab(page: &Page, at: [f32; 2]) -> Option<usize> {
         let find = |side: &[Area]| side.iter().position(|a| a.contains(at));
         return find(left).map(|n| left.len() - 1 - n).or_else(|| find(right).map(|n| left.len() + 1 + n));
     }
-    // With some room around the letters.
     page.tabs.iter().position(|a| Area::new(a.left - 0.015, a.top - 0.02, a.right + 0.015, a.bottom + 0.015).contains(at))
 }
 
@@ -103,8 +95,6 @@ fn arrow(page: &Page, at: [f32; 2]) -> Option<Click> {
 }
 
 impl Pointer {
-    /// Leave the selection where it is: the user has pressed something, and it may lead to
-    /// another page.
     pub fn forget(&mut self) {
         (self.seeking, self.click, self.turn, self.lead) = (false, None, None, None);
     }
@@ -256,10 +246,8 @@ mod tests {
 
     const NOTHING: [u16; 0] = [];
 
-    /// A console that does what is pressed.
     struct Console {
         page: Page,
-        /// The d-pad does nothing.
         stuck: bool,
         pressed: Vec<u16>,
         pointer: Pointer,
@@ -272,7 +260,6 @@ mod tests {
             Console { page, stuck: false, pressed: Vec::new(), pointer: Pointer::default(), now: 100.0 }
         }
 
-        /// Three by three.
         fn tiles() -> Console {
             Console::new((0..9).map(|n| cell(0.1 + 0.25 * (n % 3) as f32, 0.2 + 0.25 * (n / 3) as f32)).collect())
         }
@@ -282,7 +269,6 @@ mod tests {
             Console::new((0..5).map(row).collect())
         }
 
-        /// Move there or click, and go on for some seconds.
         fn go(&mut self, at: [f32; 2], click: bool) -> Vec<u16> {
             for n in 0..240 {
                 self.page.number += 1;

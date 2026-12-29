@@ -56,17 +56,14 @@ impl Area {
         x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
     }
 
-    /// Whether no edge is further from the other's than this.
     pub fn near(self, b: Area, by: f32) -> bool {
         let edges = [self.left - b.left, self.top - b.top, self.right - b.right, self.bottom - b.bottom];
         edges.iter().all(|d| d.abs() < by)
     }
 }
 
-/// What can be chosen in a picture.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Page {
-    /// Whether it is the dashboard's or the Guide's. If not, there is nothing else.
     pub menu: bool,
     /// Tiles, or the rows of a list. A tile can be there more than once, and so can parts
     /// of one, and the ground they are on.
@@ -74,7 +71,6 @@ pub struct Page {
     /// The selected tile or row. A glow reaches over its tile's edges.
     pub selected: Option<Area>,
     pub tabs: Vec<Area>,
-    /// Which of the tabs is open.
     pub tab: Option<usize>,
     /// The blades left and right of the open one, if this is the Guide. The one next to it
     /// comes first.
@@ -84,14 +80,11 @@ pub struct Page {
     /// Cards and channels that come to the selection, and not it to them: where they are,
     /// the button for that and how often to press it.
     pub leads: Vec<(Area, u16, u32)>,
-    /// Pictures since the start.
     pub number: u64,
 }
 
-/// The newest page, for whoever works the menus.
 pub type Shown = Arc<Mutex<Page>>;
 
-/// Looks at the draws, and keeps [`Shown`] up to date.
 #[derive(Debug)]
 pub struct Watch {
     shown: Shown,
@@ -99,7 +92,6 @@ pub struct Watch {
     page: Option<Drawing>,
     /// What may be the Guide, until it is copied out of the embedded DRAM.
     over: Drawing,
-    /// The console's swaps at the last draw.
     swaps: u64,
     number: u64,
     /// The console's swaps at the last picture of the Guide, and of the dashboard.
@@ -107,7 +99,6 @@ pub struct Watch {
     dashboard: Option<u64>,
 }
 
-/// What has been drawn of a picture so far, by its shape.
 #[derive(Default, Debug)]
 struct Drawing {
     /// Of the whole picture, as the registers have it.
@@ -124,7 +115,6 @@ struct Drawing {
     /// The texts of one row with their opacity, and the longest row before.
     texts: Vec<(Area, f32)>,
     row: Vec<(Area, f32)>,
-    /// All the texts.
     lines: Vec<Area>,
 }
 
@@ -134,7 +124,6 @@ const TRIANGLES: u32 = 4;
 const QUADS: u32 = 13;
 
 const BACKDROP: Area = Area::new(-0.379, 0.0, 1.421, 1.0);
-/// The shadow around the parts of the Guide.
 const SHADOW: f32 = 0.016;
 /// Swaps without a picture of the Guide until it is taken for closed. While it is open over
 /// a game, two in a row can be without one (observed in GTA IV).
@@ -145,8 +134,6 @@ impl Watch {
         Watch { shown, page: None, over: Drawing::default(), swaps: 0, number: 0, guide: None, dashboard: None }
     }
 
-    /// Look at a draw, given by its initiator and the state of the registers. `swaps` is
-    /// how many pictures the console has shown.
     pub fn draw(&mut self, regs: &[u32], init: u32, swaps: u64, ram: &[u8]) {
         // The copy out of the embedded DRAM that ends a picture.
         if regs[reg::RB_MODECONTROL as usize] & 7 == 6 {
@@ -181,7 +168,6 @@ impl Watch {
         let d = if over_all(2.0 * f32::from_bits(size[0]).abs()) {
             &mut self.over
         } else {
-            // The backdrop is larger than the picture.
             if self.page.is_none() && kind == FAN && area.left <= 0.0 && area.top <= 0.0 && area.right >= 1.0 && area.bottom >= 1.0 {
                 self.page = Some(Drawing { size, ..Drawing::default() });
             }
@@ -210,7 +196,6 @@ impl Watch {
         }
     }
 
-    /// The console has shown what was drawn.
     fn end_page(&mut self) {
         let recent = |at: Option<u64>| at.is_some_and(|at| self.swaps.saturating_sub(at) < GONE);
         let page = self.page.take().map(|mut p| {
@@ -374,7 +359,6 @@ impl Drawing {
         (tiles.len() > 1).then_some(Page { tiles, selected: Some(selected), ..Page::default() })
     }
 
-    /// The rows of a list.
     fn list(&self) -> Page {
         let lines: Vec<Area> = self.fans.iter().filter(|a| a.height() < 0.005 && a.width() > 0.03).copied().collect();
         let mut tiles: Vec<Area> = Vec::new();
@@ -407,7 +391,6 @@ impl Drawing {
     }
 }
 
-/// Where that of a draw is.
 const TEXTURE: usize = 0x4801;
 const VERTICES: usize = 0x4800 + 2 * 95;
 const MATRIX: usize = 0x4000;
@@ -417,10 +400,8 @@ const OPACITY: usize = 0x4407;
 const HALF_WIDTH: usize = 0x210F;
 const HALF_HEIGHT: usize = 0x2111;
 
-/// The part of the picture that a draw covers, if its corners take so many `words` each.
 fn area(regs: &[u32], count: u32, words: u32, ram: &[u8]) -> Option<Area> {
     let float = |r: usize| f32::from_bits(regs[r]);
-    // Where the corners are, and the size of that in words.
     let (from, size) = ((regs[VERTICES] & 0x1FFF_FFFC) as usize, regs[VERTICES + 1] >> 2 & 0xFF_FFFF);
     if size != count * words {
         return None;
@@ -447,7 +428,6 @@ fn area(regs: &[u32], count: u32, words: u32, ram: &[u8]) -> Option<Area> {
 mod tests {
     use super::*;
 
-    /// Draws as the console does, in places from 0 to 1.
     struct Screen {
         watch: Watch,
         shown: Shown,
@@ -464,7 +444,6 @@ mod tests {
             s
         }
 
-        /// The size of the picture, and how far the corners count.
         fn size(&mut self, width: f32, height: f32, counts: [f32; 2]) {
             let regs = [(HALF_WIDTH, width / 2.0), (HALF_HEIGHT, -height / 2.0), (MATRIX, counts[0]), (MATRIX + 5, counts[1])];
             for (r, v) in regs {
@@ -599,7 +578,6 @@ mod tests {
         let page = s.page();
         assert!(at(page.selected, 0.26, 0.487));
         assert_eq!(page.tiles.len(), 48);
-        // The older one.
         s.draw(STRIP, 25, 4, Area::new(0.034, 0.104, 0.964, 0.879));
         s.fan(Area::new(0.236, 0.483, 0.283, 0.531));
         let page = s.page();
@@ -632,7 +610,6 @@ mod tests {
             assert_eq!(page.selected.map(|a| a.near(selected.3, 0.001)), Some(true));
             assert!([done.3, u.3].iter().all(|k| page.tiles.iter().any(|t| t.near(*k, 0.001))));
         }
-        // On its way from one key to the next.
         let mut s = Screen::new();
         s.size(852.0, 480.0, [640.0, 480.0]);
         s.draw(STRIP, 25, 4, Area::new(0.034, 0.104, 0.964, 0.879));
@@ -692,7 +669,6 @@ mod tests {
         assert_eq!(area(&s.regs, 4, 2, &s.ram), None);
     }
 
-    /// Where a lead at a place goes.
     fn lead(page: &Page, x: f32, y: f32) -> Option<(u16, u32)> {
         page.leads.iter().find(|l| l.0.contains([x, y])).map(|l| (l.1, l.2))
     }

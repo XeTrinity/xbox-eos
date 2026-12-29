@@ -183,7 +183,6 @@ pub struct Config {
     /// Controls to move by themselves: seconds of the console's time from
     /// the start, name and position.
     pub script: Vec<(f64, String, i32)>,
-    /// Where to put what can be chosen in the console's menus, if anyone wants to know.
     pub menu: Option<menu::Shown>,
 }
 

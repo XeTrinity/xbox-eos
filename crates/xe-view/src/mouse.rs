@@ -37,9 +37,7 @@ const BUTTONS: [(PointerButton, u16); 5] = [
 
 pub struct Mouse {
     way: settings::Mouse,
-    /// When there was a menu last.
     seen: f64,
-    /// Whether the mouse works the menus now, and not the window.
     works: bool,
     /// The stick only: the user has clicked the picture, and the mouse stays in it.
     taken: bool,
@@ -47,11 +45,9 @@ pub struct Mouse {
     stick: Vec2,
     pointer: Pointer,
     presses: Presses,
-    /// When each of the buttons went down for the console.
     since: [f64; BUTTONS.len()],
 }
 
-/// Presses that wait for their turn.
 #[derive(Default)]
 struct Presses {
     next: VecDeque<u16>,
@@ -86,12 +82,10 @@ impl Mouse {
         }
     }
 
-    /// Whether the mouse is the console's here, and does not bring up the bar.
     pub fn works(&self, ctx: &Context) -> bool {
         self.works && (self.locked || ctx.pointer_latest_pos().is_none_or(below_bar))
     }
 
-    /// Whether the pointer is to be seen even without the bar.
     pub fn points(&self) -> bool {
         self.works && self.way == settings::Mouse::Pointer
     }
@@ -228,7 +222,6 @@ mod tests {
         ctx: Context,
         mouse: Mouse,
         page: Page,
-        /// Something of the window lies over the middle of the picture.
         message: bool,
         now: f64,
     }
@@ -256,7 +249,6 @@ mod tests {
             c
         }
 
-        /// Everything that was pressed in the second after a click.
         fn click(&mut self, button: PointerButton) -> u16 {
             let pos = pos2(500.0, 300.0);
             let mut pressed = self.read(vec![Event::PointerMoved(pos), self::button(pos, button, true)]).buttons;
@@ -269,7 +261,6 @@ mod tests {
         vec![Event::MouseMoved(vec2(50.0, 0.0))]
     }
 
-    /// Two tiles, the left one selected, and the middles of both in the window.
     fn tiles() -> (Desk, [Pos2; 2]) {
         let mut d = Desk::new(settings::Mouse::Pointer, true);
         d.page.tiles = [0.1, 0.6].map(|x| menu::Area::new(x, 0.2, x + 0.3, 0.6)).to_vec();
