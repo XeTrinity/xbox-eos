@@ -263,8 +263,10 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
     layout. What the first file says about the drive is signed with the console's
     key, so xbox-eos reads and fills such a drive but does not make one.
   - It takes 32 GB at most, also of drives with 64, 500 and 2000 GB, whether they
-    call themselves removable or not. Dashboards 9199 to 15574 say 16 GB on screen,
-    16202 and newer 32 GB.
+    call themselves removable or not. Dashboards 9199 to 15574 stop at 16 GB:
+    9199 showed 16.0 GB free on a 32 GB drive it formatted. A 32 GB drive formatted by
+    17559 worked on 16202, but 9199, 12416, 12625, 13604 and 15574 did not read it. They
+    list it like a drive without a format.
 - **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
   event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
 

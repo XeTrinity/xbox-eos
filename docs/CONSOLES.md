@@ -132,7 +132,9 @@ The last column lists successful starts. It does not say how far a game ran or w
 the other consoles. For each version from 16202 down, we also tried sound on at least one console.
 
 On the Trinity, every version in the table showed a hard drive made in the launcher and could rename
-it. Each one also formatted a USB drive and then showed its free space.
+it. Each one also formatted a USB drive and then showed its free space. We also moved drives between
+versions. 9199 signed in with a profile that 15574 had saved on the hard drive. For USB drives, see the
+size limit in the [guide](GUIDE.md#drives).
 
 The [boot log](BOOT_LOG.md#older-kernels) has the details for developers.
 
