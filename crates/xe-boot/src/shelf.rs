@@ -115,13 +115,7 @@ impl Shelf {
 }
 
 pub fn open(path: &Path) {
-    let program = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
@@ -132,9 +126,7 @@ pub fn reveal(path: &Path) {
         use std::os::windows::process::CommandExt;
         std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()
     };
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
 }
 
