@@ -355,6 +355,40 @@ The images were not dumped: xeBuild made them as type `retail` from the same con
 17511 dumps and Microsoft's update. The update number has to be the one in the
 fuses, so that no new fuse is needed.
 
+## Older kernels
+
+We tried eight kernels from 9199 to 16202. xeBuild made the images from the three consoles' 17511
+backups. [CONSOLES.md](CONSOLES.md#what-we-tried) lists the results for each console.
+
+- **Fuse row 2 picks the loaders.** A loader's header has its type at 0x3B0, a sequence number at
+  0x3B1 and a 16-bit mask at 0x3B2. The mask says at which positions the last digit burned in
+  row 2 may be. All three consoles are at position 4.
+
+  | CB_B | Positions |
+  |---|---|
+  | 9188 (Trinity) | 1 |
+  | 9230 (Trinity) | 1, 3 |
+  | 9231 (Trinity) | 1, 3, 4 |
+  | 13121 (Corona) | 2 |
+  | 13180 (Corona) | 2, 3 |
+  | 13181, 13182 (Corona) | 2, 3, 4 |
+
+  With fuses that a loader does not accept, the boot ends at POST 0xA0, or CB_A refuses CB_B.
+- **Kernels up to 14719 do not start behind 9231 or 13181.** Their hypervisor reads CB_B from the
+  flash again, decrypts and hashes it. It does not know that these loaders mix CB_A's header into
+  the key, so the hash differs and it stops: POST 0x69, then 0xFF. That is the console's own check.
+  14719 starts behind 9230 on the Trinity and 13180 on the Coronas. Behind 9188 on the Trinity,
+  13604, 13599, 12625, 12416 and 9199 start. Behind 13121 on the Coronas, 13604 and 13599 start.
+  These tests used copies of the fuse files with row 2 set back, for the emulator only. 15574 and
+  16202 start with the consoles' own fuses.
+- **12416 and 12625 stop in CD on both Coronas.** CD 12905 stops at POST 0xB9 and CD 13181 takes a
+  trap. We do not know why. 9199 was not tried on a Corona.
+- **XMA contexts (9199).** Before it changes a context, the kernel waits until the low 9 bits of the
+  current context register (physical 0x200_EA00_1818) differ from that context's number. It ignores
+  the busy bit. An idle decoder has to report a number that no context has.
+- **Boot animation.** The kernels we tried up to 13604 poll without a pause hint. Reaching the
+  dashboard took 13 to 26 billion instructions. `--parallel` helps.
+
 ## Images for a glitch chip (RGH)
 
 Seen on the images xeBuild made for the user's three consoles (type `glitch2`, 17559).

@@ -108,6 +108,8 @@ was. The start of the file has all options and tells how to describe a scene.
   read-only page succeeds).
 - **Graphics:** anisotropic filtering, and the gamma ramp on scan-out.
 - **`xeos nand`:** does not decrypt CG.
+- **Consoles:** the emulator has the devices of a slim Xbox 360 and supports 16 MB of flash or
+  the Corona's 4 GB. See [which consoles and dashboards we tried](CONSOLES.md#what-we-tried).
 
 ## Releases
 

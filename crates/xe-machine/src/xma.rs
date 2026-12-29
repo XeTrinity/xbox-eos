@@ -35,6 +35,9 @@ mod reg {
     pub const CONTROL: usize = 1;
     /// Context in work and a busy bit: always idle here.
     pub const CURRENT: usize = 6;
+    /// No context has this number. Kernel 9199 waits until the one it wants
+    /// to change is not in work, without a look at the busy bit.
+    pub const NO_CONTEXT: u32 = 0x1FF;
     pub const ACTIVE: usize = 16;
     pub const ACTIVE_WORDS: usize = 10;
 }
@@ -290,7 +293,7 @@ impl Xma {
 
     pub fn read(&self, addr: u64) -> u32 {
         match (addr - BASE) as usize / 4 {
-            reg::CURRENT => 0,
+            reg::CURRENT => reg::NO_CONTEXT,
             r => self.regs.get(r).copied().unwrap_or(0),
         }
     }
@@ -551,6 +554,13 @@ mod tests {
             assert_eq!((c.get(field::VALID[0]), c.get(field::VALID[1])), (0, 0));
             assert_eq!((p.xma.frames, p.xma.damaged), (60, 0));
         }
+    }
+
+    #[test]
+    fn no_context_is_seen_in_work() {
+        let xma = Xma::default();
+        let current = xma.read(BASE + 4 * reg::CURRENT as u64) & 0x1FF;
+        assert!((0..32 * reg::ACTIVE_WORDS as u32).all(|n| n != current), "context {current} never ends");
     }
 
     #[test]
