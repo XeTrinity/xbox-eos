@@ -20,7 +20,8 @@ A mouse can work the dashboard and the Guide too. Choose how in the launcher's s
 start the console:
 
 - **Pointer:** what you point at is selected, and a click opens it. Tabs, the blades of the Guide and
-  the arrows below a list can be clicked as well.
+  the arrows below a list can be clicked as well. In dashboards up to 2.0.13604.0, a click on a channel
+  or a card brings it to the front, and another click on the front card opens it.
 - **Stick:** click the picture, and the mouse is the left stick. Left is A. Esc gives the mouse back.
 
 With either, right is B, the middle button opens and closes the Guide, also in games, and the side

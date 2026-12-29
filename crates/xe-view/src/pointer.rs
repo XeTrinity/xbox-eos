@@ -17,6 +17,8 @@ const NONE: f64 = 0.6;
 const NEXT: f64 = 0.12;
 const TURNED: f64 = 0.7;
 const TURNS: u32 = 3;
+/// Seconds between two presses for another card or channel.
+const CARD: f64 = 0.25;
 
 #[derive(Default)]
 pub struct Pointer {
@@ -25,6 +27,9 @@ pub struct Pointer {
     click: Option<Click>,
     /// On the way to another tab or blade.
     turn: Option<Turn>,
+    /// The button that brings a card to the selection, how often it still has to be pressed,
+    /// and when it was last.
+    lead: Option<(u16, u32, f64)>,
     /// When there was a selection last.
     seen: f64,
     /// When the last press was made, and where the selection was.
@@ -110,7 +115,7 @@ impl Pointer {
             self.last = page.clone();
         }
         if clicked {
-            (self.turn, self.click) = (None, None);
+            (self.turn, self.click, self.lead) = (None, None, None);
         }
         let tab = at.and_then(|p| tab(page, p));
         if let Some((to, from)) = tab.zip(open(page)).filter(|_| clicked) {
@@ -121,12 +126,36 @@ impl Pointer {
             self.seeking = false;
             return self.turn(page, now);
         }
+        // These come to the selection. If pointing at one was enough, the next would be under
+        // the pointer then, and they would never stop.
+        let lead = at.and_then(|p| page.leads.iter().find(|l| l.0.contains(p)));
+        if let Some((_, button, times)) = lead.filter(|_| clicked) {
+            self.lead = Some((*button, *times, f64::NEG_INFINITY));
+        }
+        if lead.is_some() || self.lead.is_some() {
+            self.over = lead.is_some();
+            self.seeking = false;
+            let (button, times, last) = self.lead.as_mut()?;
+            if now - *last < CARD {
+                return None;
+            }
+            let button = *button;
+            (*times, *last) = (*times - 1, now);
+            if *times == 0 {
+                self.lead = None;
+            }
+            return Some(button);
+        }
 
         let arrow = at.and_then(|p| arrow(page, p));
         let under = at.and_then(|p| tile(page, p));
         self.over = arrow.is_some() || under.is_some();
         let Some(selected) = page.selected else {
             if now - self.seen < NONE {
+                if clicked {
+                    self.click = under.map(|on| Click { on, button: pad::A });
+                    (self.seeking, self.failed, self.presses) = (true, 0, 0);
+                }
                 return None;
             }
             // A page that shows none, or none that can be seen: a click is for whatever it
@@ -307,6 +336,16 @@ mod tests {
     }
 
     #[test]
+    fn a_click_waits_for_a_selection_that_is_gone_for_a_moment() {
+        let mut c = Console::list();
+        c.go([0.3, 0.22], false);
+        let selected = c.page.selected.take();
+        assert_eq!(c.pointer.follow(&c.page, Some([0.3, 0.29]), false, true, c.now), None);
+        c.page.selected = selected;
+        assert_eq!(c.go([0.3, 0.29], false), [pad::DOWN, pad::A]);
+    }
+
+    #[test]
     fn a_click_opens_nothing_if_the_selection_does_not_come() {
         let mut c = Console::tiles();
         c.stuck = true;
@@ -341,6 +380,15 @@ mod tests {
         let mut c = Console::list();
         c.page.arrows = [None, Some(Area::new(0.45, 0.5, 0.49, 0.58))];
         assert_eq!(c.go([0.47, 0.54], true), [pad::DOWN; 5]);
+    }
+
+    #[test]
+    fn cards_come_on_a_click_and_only_the_first_opens() {
+        let mut c = Console::new(vec![Area::new(0.1, 0.3, 0.5, 0.7)]);
+        c.page.leads = vec![(Area::new(0.8, 0.35, 1.0, 0.65), pad::RIGHT, 2)];
+        assert_eq!(c.go([0.9, 0.5], false), NOTHING);
+        assert_eq!(c.go([0.9, 0.5], true), [pad::RIGHT; 2]);
+        assert_eq!(c.go([0.3, 0.5], true), [pad::A]);
     }
 
     #[test]

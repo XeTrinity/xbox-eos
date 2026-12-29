@@ -107,7 +107,9 @@ was. The start of the file has all options and tells how to describe a scene.
 - **Kernel and devices:** digital audio, network, Kinect, and page protection (a store to a
   read-only page succeeds).
 - **Graphics:** anisotropic filtering, and the gamma ramp on scan-out.
-- **Mouse:** the menus are found by what they draw, which was only checked with dashboard 17559.
+- **Mouse:** the menus are found by what they draw. That was checked with dashboards 9199, 12416, 12625,
+  13599, 13604, 14719, 15574, 16202, 17511 and 17559. Pages with a layout of their own only have the
+  buttons, such as the tabs in the network settings.
 - **`xeos nand`:** does not decrypt CG.
 
 ## Releases
