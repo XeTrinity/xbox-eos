@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+use xe_boot::drives::plugged;
+use xe_boot::settings::Settings;
 
 use crate::drives::Drives;
+use crate::setup::Known;
 use crate::{Home, lock};
 
 /// Told to the page when the console goes on or off. With it goes what the
@@ -30,6 +33,7 @@ pub struct Running {
 struct On {
     running: Running,
     orders: ChildStdin,
+    drives: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +53,11 @@ impl Console {
         lock(&self.0).is_some()
     }
 
+    /// The drives a running console has.
+    pub fn drives(&self) -> Option<Vec<PathBuf>> {
+        lock(&self.0).as_ref().map(|on| on.drives.clone())
+    }
+
     /// Do something that no console may come in between of.
     pub fn while_off<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let running = lock(&self.0);
@@ -58,7 +67,7 @@ impl Console {
         work()
     }
 
-    fn start(&self, app: AppHandle, home: &Path, disc: Option<PathBuf>) -> Result<(), String> {
+    fn start(&self, app: AppHandle, home: &Path, disc: Option<PathBuf>, drives: Vec<PathBuf>) -> Result<(), String> {
         let mut running = lock(&self.0);
         if running.is_some() {
             return Err("The console is on already. Turn it off to start another game.".into());
@@ -71,7 +80,7 @@ impl Console {
         }
         let mut child = c.spawn().map_err(|e| format!("The console could not be started: {e}"))?;
         let orders = child.stdin.take().expect("it is piped");
-        *running = Some(On { running: Running { disc, state: "starting".into() }, orders });
+        *running = Some(On { running: Running { disc, state: "starting".into() }, orders, drives });
         drop(running);
         let _ = app.emit(CHANGED, None::<String>);
 
@@ -111,6 +120,7 @@ pub fn play(
     home: State<'_, Home>,
     console: State<'_, Console>,
     drives: State<'_, Drives>,
+    known: State<'_, Known>,
     disc: Option<PathBuf>,
 ) -> Result<(), String> {
     if drives.busy() {
@@ -119,7 +129,9 @@ pub fn play(
     // The console cannot open its drive while this program has it open. Once the
     // console is on, nothing here touches that drive.
     let _looking = lock(&drives.looking);
-    console.start(app, &home.0, disc)
+    let s = Settings::load(&home.0).0;
+    let (usb, _) = plugged(&home.0, &s, || known.dashboard(&home.0));
+    console.start(app, &home.0, disc, s.attached(&home.0).into_iter().chain(usb).collect())
 }
 
 /// The disc the console was started with, if it is on.

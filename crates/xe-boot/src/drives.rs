@@ -1,6 +1,7 @@
 //! The user's drives: making them, what is on them, and moving things on and
 //! off.
 
+use std::cell::LazyCell;
 use std::io::{Error, ErrorKind, Result as IoResult};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,10 @@ const SIZES: std::ops::RangeInclusive<u64> = 8..=2000;
 const USB_SIZES: std::ops::RangeInclusive<u64> = 8..=32;
 const GB: u64 = 1_000_000_000;
 pub const USB_DRIVES: usize = DISKS;
+/// The last dashboard seen to read no more than `OLD_MOST` bytes of storage on a USB
+/// drive. It calls a drive with more unformatted. 16202 reads such drives.
+const OLD_DASHBOARD: u16 = 15574;
+const OLD_MOST: u64 = 16 << 30;
 
 /// A file or folder on a drive.
 #[derive(Debug, Serialize)]
@@ -68,13 +73,15 @@ pub enum State {
 pub struct Drive {
     pub path: PathBuf,
     pub name: String,
-    /// Whether it is one of those in the console.
+    /// Whether it is one of the console's drives. One with `unread_by` is left out of it.
     pub attached: bool,
     pub usb: bool,
     /// The drive's size, of which the console keeps a part for itself.
     pub gb: u64,
     /// The room its file takes on the user's computer, if that can be told.
     pub on_disk: Option<u64>,
+    /// The console's dashboard, if it cannot read this drive.
+    pub unread_by: Option<u16>,
     #[serde(flatten)]
     pub state: State,
 }
@@ -83,19 +90,38 @@ fn name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// Every drive there is to know about, the console's first. Those are not
-/// touched while the console is `on`.
-pub fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
+/// `dashboard` is slow to tell, so it is asked only about a drive with much storage.
+fn unread_by(storage: u64, dashboard: impl Fn() -> Option<u16>) -> Option<u16> {
+    (storage > OLD_MOST).then(dashboard).flatten().filter(|&d| d <= OLD_DASHBOARD)
+}
+
+/// The USB drives to put into the console, and those to leave out: its dashboard would
+/// call them unformatted, and the user could lose what is on them.
+pub fn plugged(home: &Path, s: &Settings, dashboard: impl Fn() -> Option<u16>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let dashboard = LazyCell::new(dashboard);
+    let storage = |d: &PathBuf| Volume::open(&mut DiskImage::open(d, true)?).map(|v| v.bytes());
+    s.usb(home).into_iter().partition(|d| storage(d).map_or(true, |bytes| unread_by(bytes, || *dashboard).is_none()))
+}
+
+/// Every drive there is to know about, the console's first. While one runs, the drives
+/// `inside` it are not touched.
+pub fn look(home: &Path, s: &Settings, inside: Option<&[PathBuf]>, dashboard: impl Fn() -> Option<u16>) -> Vec<Drive> {
     let usb = s.usb(home);
     let drive = |path: PathBuf| {
-        let attached = s.has(home, &path);
-        let (port, state) = if attached && on { (None, State::InUse) } else { look_into(&path) };
+        let held = inside.is_some_and(|i| i.contains(&path));
+        let (port, state) = if held { (None, State::InUse) } else { look_into(&path) };
+        let usb = port.map_or_else(|| usb.contains(&path), |p| p == Port::Usb);
+        let unread_by = match state {
+            State::Ready { bytes, .. } if usb => unread_by(bytes, &dashboard),
+            _ => None,
+        };
         Drive {
             name: name(&path),
-            attached,
-            usb: port.map_or_else(|| usb.contains(&path), |p| p == Port::Usb),
+            attached: s.has(home, &path),
+            usb,
             gb: std::fs::metadata(&path).map_or(0, |m| m.len() / GB),
             on_disk: disk_image::on_disk(&path).ok(),
+            unread_by,
             state,
             path,
         }
@@ -434,6 +460,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         home
+    }
+
+    fn look(home: &Path, s: &Settings, on: bool) -> Vec<Drive> {
+        let inside: Vec<_> = s.attached(home).into_iter().chain(s.usb(home)).collect();
+        super::look(home, s, on.then_some(&inside), || None)
+    }
+
+    /// Lay a USB drive out as the console does it, with this much storage and without
+    /// what the console signs.
+    fn lay_out(path: &Path, gib: u32) {
+        const CLUSTER: u32 = 128 * 512;
+        const TABLE: u64 = 32;
+        const TABLE_SECTORS: u64 = 4096;
+        const STORAGE_TABLE: (u32, u32) = (4, 0x12_0000);
+        let at = |cluster: u32| TABLE + TABLE_SECTORS + (cluster as u64 - 2) * 128;
+        let mut d = DiskImage::open(path, false).unwrap();
+        let mut boot = [0; 512];
+        (boot[12], boot[13], boot[14], boot[16]) = (2, 128, TABLE as u8, 1);
+        boot[36..40].copy_from_slice(&(TABLE_SECTORS as u32).to_le_bytes());
+        boot[44] = 2;
+        boot[82..87].copy_from_slice(b"FAT32");
+        boot[510..].copy_from_slice(&[0x55, 0xAA]);
+        d.write(0, &boot).unwrap();
+
+        let mut links = vec![0; TABLE_SECTORS as usize * 512];
+        let mut entry = |name: &str, folder: bool, (first, bytes): (u32, u32)| {
+            let count = bytes.div_ceil(CLUSTER).max(1);
+            for c in first..first + count {
+                let to = if c + 1 == first + count { 0x0FFF_FFFF } else { c + 1 };
+                links[c as usize * 4..][..4].copy_from_slice(&to.to_le_bytes());
+            }
+            let mut e = [0; 64];
+            (e[0], e[11], e[43]) = (0x41, 0x0F, if folder { 0x10 } else { 0x20 });
+            for (at, c) in [1, 3, 5, 7, 9, 14, 16, 18].into_iter().zip(name.bytes()) {
+                e[at] = c;
+            }
+            e[32] = b'S';
+            let [a, b, c, d] = first.to_le_bytes();
+            (e[58], e[59], e[52], e[53]) = (a, b, c, d);
+            e[60..].copy_from_slice(&bytes.to_le_bytes());
+            e
+        };
+        entry("", true, (2, 0));
+        let mut root = [0; 512];
+        root[..64].copy_from_slice(&entry("Xbox360", true, (3, 0)));
+        let mut files = entry("Data0001", false, STORAGE_TABLE).to_vec();
+        for n in 0..gib {
+            files.extend(entry(&format!("Data{:04}", n + 2), false, (100 + n * 0x4000, 1 << 30)));
+        }
+        files.resize(files.len().next_multiple_of(512), 0);
+        d.write(at(2), &root).unwrap();
+        d.write(at(3), &files).unwrap();
+        d.write(TABLE, &links).unwrap();
+
+        let mut header = [0; 512];
+        header[..16].copy_from_slice(b"XTAF\0\0\0\x01\0\0\0\x80\0\0\0\x01");
+        d.write(at(STORAGE_TABLE.0), &header).unwrap();
+        let mut table = [0; 512];
+        table[..8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
+        d.write(at(STORAGE_TABLE.0) + 8, &table).unwrap();
+        d.write(at(100), &[0xFF; CLUSTER as usize]).unwrap();
+    }
+
+    #[test]
+    fn a_console_does_not_get_a_usb_drive_that_its_dashboard_calls_unformatted() {
+        let home = folder("too-large");
+        let [large, small] = ["Large", "Small"].map(|n| make(&usual_folder(&home), n, 32, true).unwrap());
+        lay_out(&large, 17);
+        lay_out(&small, 16);
+        connect(&home, &large).unwrap();
+        let s = connect(&home, &small).unwrap();
+        for dashboard in [None, Some(16202), Some(17559)] {
+            assert_eq!(plugged(&home, &s, || dashboard), (vec![large.clone(), small.clone()], vec![]));
+        }
+        for dashboard in [9199, 15574] {
+            assert_eq!(plugged(&home, &s, || Some(dashboard)), (vec![small.clone()], vec![large.clone()]));
+        }
+
+        for inside in [None, Some(std::slice::from_ref(&small))] {
+            let list = super::look(&home, &s, inside, || Some(9199));
+            let seen: Vec<_> = list.into_iter().map(|d| (d.name, d.attached, d.unread_by)).collect();
+            assert_eq!(seen, [("Large".into(), true, Some(9199)), ("Small".into(), true, None)]);
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

@@ -80,7 +80,10 @@ impl About {
     }
 
     pub fn in_folder(dir: &Path) -> Option<About> {
-        let files = BootConfig::in_folder(dir);
+        About::of_files(&BootConfig::in_folder(dir))
+    }
+
+    pub fn of_files(files: &BootConfig) -> Option<About> {
         if !files.complete() {
             return None;
         }

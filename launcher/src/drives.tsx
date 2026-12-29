@@ -22,6 +22,7 @@ import { Button } from "./ui/button";
 import { Choice } from "./ui/choice";
 import { Dialog } from "./ui/dialog";
 import { Field } from "./ui/field";
+import { Warning } from "./ui/warning";
 import { useDrop } from "./use-drop";
 import type { Drive, Drives, Work } from "./use-drives";
 
@@ -177,17 +178,27 @@ function DrivePanel(props: PanelProps) {
   const Arrow = open ? ChevronDown : ChevronRight;
   const Icon = d.usb ? Usb : HardDrive;
   const kind = `${d.gb} GB ${d.usb ? "USB drive" : "hard drive"}`;
+  const connected = d.attached && d.unread_by === null;
+  const held = on && d.attached;
   return (
-    <section className={clsx("rounded-ui border bg-panel", d.attached ? "border-strong" : "border-line")}>
+    <section className={clsx("rounded-ui border bg-panel", connected ? "border-strong" : "border-line")}>
       <div className="flex items-center gap-3 py-3 pr-3 pl-4">
-        <Icon className={clsx("size-4 shrink-0", d.attached ? "text-accent" : "text-muted")} />
+        <Icon className={clsx("size-4 shrink-0", connected ? "text-accent" : "text-muted")} />
         <div className="min-w-0 flex-1">
           <h2 className="flex items-center gap-2 text-[14px] font-medium">
             <span className="truncate" title={[d.path, d.on_disk !== null && `${size(d.on_disk)} on this computer`].filter(Boolean).join("\n")}>
               {d.name}
             </span>
             {d.attached && (
-              <span className="shrink-0 rounded-ui border border-line px-1.5 text-[11px] leading-[18px] font-normal text-muted">Connected</span>
+              <span className="shrink-0 rounded-ui border border-line px-1.5 text-[11px] leading-[18px] font-normal text-muted">
+                {connected ? "Connected" : "Left out"}
+              </span>
+            )}
+            {d.unread_by !== null && (
+              <Warning title={`Dashboard ${d.unread_by} can't read this drive`}>
+                It has more than 16 GB of storage. The console would call it unformatted, and formatting it erases what is on it.{" "}
+                {d.attached ? "It goes back in by itself with dashboard 16202 or newer." : "You can connect it with dashboard 16202 or newer."}
+              </Warning>
             )}
           </h2>
           {d.state === "bad" ? (
@@ -214,15 +225,15 @@ function DrivePanel(props: PanelProps) {
         )}
         <Button
           look="ghost"
-          disabled={busy || (on && d.attached)}
-          title={on && d.attached ? "Turn the console off first" : "The file won't be deleted"}
+          disabled={busy || held}
+          title={held ? "Turn the console off first" : "The file won't be deleted"}
           onClick={props.onRemove}
         >
           Remove
         </Button>
         {(d.attached || d.state !== "bad") && (
           <Button
-            disabled={on || busy}
+            disabled={on || busy || (!d.attached && d.unread_by !== null)}
             title={on ? "Turn the console off first" : undefined}
             onClick={props.onConnect}
           >
@@ -236,7 +247,7 @@ function DrivePanel(props: PanelProps) {
         )}
       </div>
       {inside && <Room inside={inside} legend={open} />}
-      {inside && open && <Contents {...props} inside={inside} held={d.state === "in_use"} />}
+      {inside && open && <Contents {...props} inside={inside} held={held || d.state === "in_use"} />}
     </section>
   );
 }

@@ -97,8 +97,17 @@ export type Thing = {
 /** `inside` is null for a file. */
 export type Node = { name: string; bytes: number; inside: Node[] | null };
 export type Inside = { bytes: number; free: number; contents: Thing[]; files: Node[] };
-/** `gb` is the size of the drive, `on_disk` the room its file takes on this computer. */
-export type Drive = { path: string; name: string; attached: boolean; usb: boolean; gb: number; on_disk: number | null } & (
+/** `gb` is the size of the drive, `on_disk` the room its file takes on this computer.
+ * `unread_by` is the console's dashboard, if it cannot read the drive. */
+export type Drive = {
+  path: string;
+  name: string;
+  attached: boolean;
+  usb: boolean;
+  gb: number;
+  on_disk: number | null;
+  unread_by: number | null;
+} & (
   | ({ state: "ready" } & Inside)
   | { state: "blank" }
   | { state: "in_use" }

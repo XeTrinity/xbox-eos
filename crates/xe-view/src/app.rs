@@ -7,10 +7,11 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, TextureHandle, Ui, pos2, vec2};
-use xe_boot::BootConfig;
+use xe_boot::about::About;
 use xe_boot::controls::{CONTROLS, key_label};
 use xe_boot::settings::Settings;
 use xe_boot::shelf::{self, Shelf};
+use xe_boot::{BootConfig, drives};
 use xe_gpu::host::Card;
 use xe_machine::Stage;
 use xe_machine::disc::Disc;
@@ -88,6 +89,8 @@ pub struct App {
     /// The picture of the game that is in the drive when the console starts.
     art: Option<TextureHandle>,
     tray: Option<PathBuf>,
+    /// The USB drives the console was started with.
+    usb: Vec<PathBuf>,
     picking_disc: Option<Picked>,
     question: Option<Question>,
     by_eject: bool,
@@ -139,6 +142,7 @@ impl App {
             shelf: Shelf::empty(&home),
             art: None,
             tray: options.disc.clone(),
+            usb: Vec::new(),
             picking_disc: None,
             question: None,
             by_eject: options.eject,
@@ -187,7 +191,7 @@ impl App {
         b.trace_len = 0;
         b.disc = self.tray.clone();
         b.hdd = self.drive();
-        b.usb = self.usb();
+        b.usb = self.usb.clone();
         b.hdd_scratch = o.hdd_scratch;
         b.fast_drives = o.fast_drives || self.settings.fast_drives;
         b.cache = Some(o.cache.clone().unwrap_or_else(|| self.home.join("cache")));
@@ -215,12 +219,22 @@ impl App {
         self.options.hdd.clone().or_else(|| self.settings.attached(&self.home))
     }
 
-    fn usb(&self) -> Vec<PathBuf> {
-        let own = self.options.hdd.is_none() && self.options.usb.is_empty();
-        if own { self.settings.usb(&self.home) } else { self.options.usb.clone() }
+    fn plug_drives(&mut self) {
+        if self.options.hdd.is_some() || !self.options.usb.is_empty() {
+            self.usb = self.options.usb.clone();
+            return;
+        }
+        let files = self.boot();
+        let (usb, left_out) = drives::plugged(&self.home, &self.settings, || About::of_files(&files)?.dashboard);
+        self.usb = usb;
+        if !left_out.is_empty() {
+            let names: Vec<_> = left_out.iter().map(|d| d.file_stem().unwrap_or_default().to_string_lossy()).collect();
+            self.say(format!("Left out, as this dashboard cannot read it: {}", names.join(", ")), true);
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, resume: Option<PathBuf>) {
+        self.plug_drives();
         if let Some(disc) = &self.tray {
             self.shelf.add(&self.home, &self.settings.folders, disc);
         }
@@ -885,7 +899,7 @@ impl App {
 
     fn bar(&mut self, ui: &mut Ui) -> Vec<Act> {
         let (disc, gamepad) = (self.disc_name(), self.input.gamepad());
-        let drives = self.drive().into_iter().chain(self.usb());
+        let drives = self.drive().into_iter().chain(self.usb.iter().cloned());
         let drives: Vec<_> = drives.map(|d| d.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
         let facts = bar::Facts {
             console: &self.console,
