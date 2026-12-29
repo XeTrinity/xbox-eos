@@ -910,6 +910,8 @@ impl App {
     }
 
     fn developer_view(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        // Only one of the pages has the picture.
+        self.console.shown_at = None;
         let side = egui::Frame::new().fill(GROUND).inner_margin(12);
         let time = self.t0.elapsed().as_secs_f32();
         egui::Panel::top("machine").frame(egui::Frame::new().fill(GROUND).inner_margin(12)).show(ui, |ui| {

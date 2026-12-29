@@ -105,8 +105,6 @@ pub struct Watch {
     /// The console's swaps at the last picture of the Guide, and of the dashboard.
     guide: Option<u64>,
     dashboard: Option<u64>,
-    /// How pages of the dashboard start.
-    backdrop: Option<Area>,
 }
 
 /// What has been drawn of a picture so far, by its shape.
@@ -135,6 +133,7 @@ const STRIP: u32 = 6;
 const TRIANGLES: u32 = 4;
 const QUADS: u32 = 13;
 
+const BACKDROP: Area = Area::new(-0.379, 0.0, 1.421, 1.0);
 /// The shadow around the parts of the Guide.
 const SHADOW: f32 = 0.016;
 /// Swaps without a picture of the Guide until it is taken for closed.
@@ -142,10 +141,7 @@ const GONE: u64 = 4;
 
 impl Watch {
     pub fn new(shown: Shown) -> Watch {
-        // As the known dashboards have it, which can start with a page that has neither tabs
-        // nor a list. That of another shows with the first page that has.
-        let backdrop = Some(Area::new(-0.379, 0.0, 1.421, 1.0));
-        Watch { shown, page: None, over: Drawing::default(), swaps: 0, number: 0, guide: None, dashboard: None, backdrop }
+        Watch { shown, page: None, over: Drawing::default(), swaps: 0, number: 0, guide: None, dashboard: None }
     }
 
     /// Look at a draw, given by its initiator and the state of the registers. `swaps` is
@@ -218,7 +214,7 @@ impl Watch {
         let recent = |at: Option<u64>| at.is_some_and(|at| self.swaps.saturating_sub(at) < GONE);
         let page = self.page.take().map(|mut p| {
             p.end_row();
-            p.dashboard(&mut self.backdrop)
+            p.dashboard()
         });
         let page = page.unwrap_or_default();
         // The Guide covers it. And without a picture, the last one is still there.
@@ -313,18 +309,15 @@ impl Drawing {
         Some(Page { tiles: keys, selected: Some(selected), ..Page::default() })
     }
 
-    fn dashboard(self, backdrop: &mut Option<Area>) -> Page {
-        let Some(first) = self.fans.first().copied() else { return Page::default() };
+    fn dashboard(self) -> Page {
+        // Games can have lists like the dashboard's.
+        if !self.fans.first().is_some_and(|a| a.near(BACKDROP, 0.002)) {
+            return Page::default();
+        }
         let list = self.list();
         let row = if self.row.len() >= 4 { &self.row[..] } else { &[] };
         let solid = |t: &(Area, f32)| t.1 > 0.9;
         let tab = row.iter().position(solid).filter(|n| !row[n + 1..].iter().any(solid));
-        if tab.is_some() || list.selected.is_some() {
-            *backdrop = Some(first);
-        }
-        if !backdrop.is_some_and(|b| b.near(first, 0.002)) {
-            return Page::default();
-        }
         if self.glow.is_none() && list.selected.is_some() {
             return Page { menu: true, ..list };
         }
@@ -452,8 +445,6 @@ fn area(regs: &[u32], count: u32, words: u32, ram: &[u8]) -> Option<Area> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const BACKDROP: Area = Area::new(-0.379, 0.0, 1.421, 1.0);
 
     /// Draws as the console does, in places from 0 to 1.
     struct Screen {
@@ -685,6 +676,10 @@ mod tests {
             s.draw(STRIP, 28, 4, Area::new(0.09, 0.19, 0.41, 0.51));
             assert_eq!(Page { number: 0, ..s.page() }, Page::default());
         }
+        s.fan(Area::new(0.0, 0.0, 1.0, 1.0));
+        s.row(Area::new(0.1, 0.2, 0.5, 0.26));
+        s.fan(Area::new(0.1, 0.26, 0.5, 0.32));
+        assert_eq!(Page { number: 0, ..s.page() }, Page::default());
     }
 
     #[test]

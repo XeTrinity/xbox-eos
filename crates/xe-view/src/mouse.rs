@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{Context, CursorGrab, CursorIcon, PointerButton, Pos2, Rect, Vec2, ViewportCommand, vec2};
+use eframe::egui::{Context, CursorGrab, CursorIcon, Order, PointerButton, Pos2, Rect, Vec2, ViewportCommand, vec2};
 use xe_boot::settings;
 use xe_machine::menu::Page;
 use xe_machine::pad;
@@ -108,7 +108,9 @@ impl Mouse {
             self.seen = now;
         }
         let menu = now - self.seen < NONE;
-        let at = ctx.pointer_latest_pos().filter(|p| below_bar(*p));
+        // Not where something of the window lies over the picture.
+        let free = |p: &Pos2| below_bar(*p) && ctx.layer_id_at(*p).is_none_or(|l| l.order == Order::Background);
+        let at = ctx.pointer_latest_pos().filter(free);
         let clicked = ctx.input(|i| i.pointer.primary_pressed());
         let takes =
             self.way == settings::Mouse::Stick && !self.taken && clicked && menu && at.zip(shown).is_some_and(|(p, r)| r.contains(p));
@@ -120,12 +122,18 @@ impl Mouse {
             (self.pointer, self.presses, self.stick) = Default::default();
         }
         self.lock(ctx, works && self.taken);
-        self.buttons(ctx, shown.is_some() && (self.locked || at.is_some()), takes, now, c);
+        self.buttons(ctx, shown.is_some() && (self.locked || at.is_some()), page.menu && !takes, now, c);
         if !works {
             return false;
         }
         if self.locked {
             ctx.set_cursor_icon(CursorIcon::None);
+        }
+        if !page.menu {
+            // Either between two pages, or a game that has just begun or gone on.
+            return takes;
+        }
+        if self.locked {
             self.push(ctx, c);
         } else {
             let at = at.zip(shown).filter(|(p, r)| r.contains(*p)).map(|(p, r)| ((p - r.min) / r.size()).into());
@@ -159,14 +167,14 @@ impl Mouse {
         }
     }
 
-    fn buttons(&mut self, ctx: &Context, here: bool, takes: bool, now: f64, c: &mut Controls) {
+    /// Without `all` only the one for the Guide.
+    fn buttons(&mut self, ctx: &Context, here: bool, all: bool, now: f64, c: &mut Controls) {
         for ((from, to), since) in BUTTONS.into_iter().zip(&mut self.since) {
             let ours = match from {
                 PointerButton::Middle => true,
-                // The pointer has its own idea of a left click, and the one that takes the
-                // mouse is not for the console.
-                PointerButton::Primary => self.locked && !takes,
-                _ => self.works,
+                // The pointer has its own idea of a left click.
+                PointerButton::Primary => self.locked && all,
+                _ => self.works && all,
             };
             let (pressed, down) = ctx.input(|i| (i.pointer.button_pressed(from), i.pointer.button_down(from)));
             if !(here && ours) {
@@ -200,7 +208,7 @@ fn below_bar(p: Pos2) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Event, RawInput, pos2};
+    use eframe::egui::{Area, Event, Id, RawInput, pos2};
 
     use super::*;
 
@@ -208,13 +216,15 @@ mod tests {
         ctx: Context,
         mouse: Mouse,
         page: Page,
+        /// Something of the window lies over the middle of the picture.
+        message: bool,
         now: f64,
     }
 
     impl Desk {
         fn new(way: settings::Mouse, menu: bool) -> Desk {
             let page = Page { menu, ..Page::default() };
-            Desk { ctx: Context::default(), mouse: Mouse::new(way), page, now: 10.0 }
+            Desk { ctx: Context::default(), mouse: Mouse::new(way), page, message: false, now: 10.0 }
         }
 
         fn read(&mut self, events: Vec<Event>) -> Controls {
@@ -224,6 +234,11 @@ mod tests {
             let picture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
             let _ = self.ctx.run_ui(raw, |ui| {
                 self.mouse.read(ui.ctx(), &self.page, Some(picture), &mut c);
+                if self.message {
+                    Area::new(Id::unique("message"))
+                        .fixed_pos(pos2(400.0, 200.0))
+                        .show(ui.ctx(), |ui| ui.allocate_space(vec2(200.0, 200.0)));
+                }
             });
             c
         }
@@ -258,6 +273,29 @@ mod tests {
             assert_eq!(d.read(push()), Controls::default());
             assert!(!d.mouse.works(&d.ctx));
         }
+    }
+
+    #[test]
+    fn a_game_gets_nothing_right_after_the_guide_either() {
+        for way in [settings::Mouse::Pointer, settings::Mouse::Stick] {
+            let mut d = Desk::new(way, true);
+            d.click(PointerButton::Primary);
+            d.page.menu = false;
+            assert_eq!([PointerButton::Secondary, PointerButton::Primary].map(|b| d.click(b)), [0; 2]);
+            d.page.menu = true;
+            d.click(PointerButton::Primary);
+            d.page.menu = false;
+            assert_eq!(d.read(push()), Controls::default());
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_message_is_not_for_the_console() {
+        let mut d = Desk::new(settings::Mouse::Pointer, true);
+        d.message = true;
+        // It is only measured at first, and then shown.
+        (d.read(Vec::new()), d.read(Vec::new()));
+        assert_eq!([PointerButton::Primary, PointerButton::Secondary].map(|b| d.click(b)), [0; 2]);
     }
 
     #[test]

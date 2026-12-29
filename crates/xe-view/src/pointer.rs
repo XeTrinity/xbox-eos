@@ -7,9 +7,10 @@ use xe_machine::pad;
 
 /// Seconds the selection may take to answer a press.
 const ANSWER: f64 = 0.35;
-/// Presses without an answer, and presses in all, until it gives up.
+/// Presses without an answer, and presses in all, until it gives up. From one corner of the
+/// keyboard to the other takes 14.
 const FAILURES: u32 = 3;
-const PRESSES: u32 = 12;
+const PRESSES: u32 = 20;
 /// Seconds without a selection until there really is none. It goes for a moment while
 /// pages change.
 const NONE: f64 = 0.6;
@@ -123,7 +124,7 @@ impl Pointer {
         }
         if tab.is_some() || self.turn.is_some() {
             self.over = tab.is_some();
-            self.seeking = false;
+            (self.seeking, self.click) = (false, None);
             return self.turn(page, now);
         }
         // These come to the selection. If pointing at one was enough, the next would be under
@@ -134,7 +135,7 @@ impl Pointer {
         }
         if lead.is_some() || self.lead.is_some() {
             self.over = lead.is_some();
-            self.seeking = false;
+            (self.seeking, self.click) = (false, None);
             let (button, times, last) = self.lead.as_mut()?;
             if now - *last < CARD {
                 return None;
@@ -343,6 +344,27 @@ mod tests {
         assert_eq!(c.pointer.follow(&c.page, Some([0.3, 0.29]), false, true, c.now), None);
         c.page.selected = selected;
         assert_eq!(c.go([0.3, 0.29], false), [pad::DOWN, pad::A]);
+    }
+
+    #[test]
+    fn a_click_reaches_the_far_end() {
+        let row = |n| Area::new(0.1, 0.2 + 0.05 * n as f32, 0.5, 0.25 + 0.05 * n as f32);
+        let mut c = Console::new((0..14).map(row).collect());
+        assert_eq!(c.go([0.3, 0.875], true).last(), Some(&pad::A));
+    }
+
+    #[test]
+    fn a_click_is_forgotten_once_the_pointer_goes_to_a_tab_or_a_card() {
+        for page in [
+            Page { tabs: vec![Area::new(0.1, 0.05, 0.3, 0.1)], tab: Some(0), ..Page::default() },
+            Page { leads: vec![(Area::new(0.0, 0.0, 0.3, 0.15), pad::UP, 1)], ..Page::default() },
+        ] {
+            let mut c = Console::tiles();
+            (c.page.tabs, c.page.tab, c.page.leads) = (page.tabs, page.tab, page.leads);
+            c.pointer.follow(&c.page, Some([0.7, 0.8]), true, true, c.now);
+            c.go([0.2, 0.08], false);
+            assert!(!c.go([0.45, 0.3], false).contains(&pad::A));
+        }
     }
 
     #[test]
