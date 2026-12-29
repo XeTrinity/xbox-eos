@@ -29,6 +29,7 @@ sudo apt install libxkbcommon-x11-0 mesa-vulkan-drivers pipewire-alsa
 
 Choosing files also takes `xdg-desktop-portal` or `zenity`. WSL is good for building and the tests,
 but Ubuntu's packages have no Vulkan driver for the graphics card there, and there is no sound.
+Without a card, `xe-view` only starts the console with `--renderer software`.
 
 ## Layout
 
