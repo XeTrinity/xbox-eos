@@ -287,7 +287,7 @@ fn open(
         new.device_descriptor = Arc::new(move |a| if host::suits(a).is_ok() { host::descriptor(a) } else { usual(a) });
         new.native_adapter_selector = Some(Arc::new(move |all, surface| {
             let shows = |a: &&wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
-            let best = all.iter().filter(shows).min_by_key(|a| (suits(a).is_err(), host::rank(a)));
+            let best = all.iter().filter(shows).min_by_key(|a| (host::suits(a).is_err(), host::rank(a)));
             let best = best.ok_or("no graphics card found")?;
             let can = |s: &wgpu::Surface| s.get_capabilities(best).present_modes.contains(&mode);
             if mode == wgpu::PresentMode::Mailbox && !surface.is_some_and(can) {
@@ -308,6 +308,9 @@ fn open(
             Some(r) => suits(&r.adapter).map(|()| host::Card::shared(&r.adapter, &r.device, &r.queue)),
             None => Err("no graphics card found".into()),
         };
+        if let Err(e) = &card {
+            eprintln!("no graphics card to draw with: {e}");
+        }
         let options = options.lock().unwrap().take().ok_or("the app is open already")?;
         Ok(Box::new(app::App::new(cc, options, card, its)) as Box<dyn eframe::App>)
     });
