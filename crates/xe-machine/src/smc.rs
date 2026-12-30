@@ -24,6 +24,26 @@ pub const INT_REPLY: u32 = 0x1000_0000;
 /// The bridge interrupt line the SMC drives.
 pub const IRQ: u64 = 3;
 
+/// What can turn the console on (Free60 wiki, "SMC Command 0x01").
+const POWER_BUTTON: u8 = 0x11;
+pub const EJECT_BUTTON: u8 = 0x12;
+
+/// The power LED is to be off, whatever the SMC would show (libxenon).
+const LED_OFF: u8 = 3;
+
+/// What the SMC does with the console's power.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    Off,
+    /// Off and on again. The number is what the SMC then says turned the
+    /// console on.
+    Restart(u8),
+}
+
+/// The kernel still sends a message after the one about the power (observed),
+/// so that has to come through. How long a console really takes is not known.
+const POWER_DELAY: u64 = 10 * MILLISECOND;
+
 const READY: u32 = 0x4;
 
 /// One exchanged message, for logs and the viewer.
@@ -77,8 +97,9 @@ pub struct Smc {
     rx_pos: usize,
     rx_open: bool,
     pub log: Vec<SmcMessage>,
-    /// Set when the CPU asks the SMC to power off or reboot.
-    pub power_request: Option<[u8; 16]>,
+    /// When the power goes: the reason to turn it on again, if it is to, and
+    /// the time base ticks until then.
+    power: Option<(Option<u8>, u64)>,
     pub int_status: u32,
     /// Set when the SMC wants to interrupt the CPU; the SoC raises the
     /// bridge interrupt and clears it.
@@ -89,7 +110,8 @@ pub struct Smc {
     pub tray: crate::tray::Tray,
     /// Time base ticks since [`EPOCH`], once someone has set the clock.
     clock: Option<u64>,
-    pub by_eject: bool,
+    /// What turned the console on, if not the power button.
+    pub cause: Option<u8>,
 }
 
 /// Where the clock counts from: 2001-11-15 00:00 UTC, in Unix milliseconds.
@@ -204,14 +226,24 @@ impl Smc {
         if let Some(state) = self.tray.tick(ticks) {
             self.reply(&[0x83, state]);
         }
+        if let Some((_, wait)) = &mut self.power {
+            *wait = wait.saturating_sub(ticks);
+        }
+    }
+
+    pub fn next_event(&self) -> Option<u64> {
+        self.tray.next_event().into_iter().chain(self.power.map(|p| p.1).filter(|&w| w > 0)).min()
+    }
+
+    /// What happens to the console's power now.
+    pub fn power(&self) -> Option<Power> {
+        self.power.filter(|p| p.1 == 0).map(|p| p.0.map_or(Power::Off, Power::Restart))
     }
 
     fn command(&mut self, msg: [u8; 16]) {
         self.log.push(SmcMessage { to_smc: true, bytes: msg });
         match msg[0] {
-            // 0x11 is the power button, 0x12 the eject button (Free60 wiki,
-            // "SMC Command 0x01").
-            0x01 => self.reply(&[0x01, if self.by_eject { 0x12 } else { 0x11 }]),
+            0x01 => self.reply(&[0x01, self.cause.unwrap_or(POWER_BUTTON)]),
             0x04 => {
                 // The kernel only takes the time when bit 0 of the last byte
                 // says the clock is set, and starts in 2005 otherwise.
@@ -239,7 +271,13 @@ impl Smc {
                 ms[..5].copy_from_slice(&msg[1..6]);
                 self.clock = Some(u64::from_le_bytes(ms) * MILLISECOND);
             }
-            0x82 => self.power_request = Some(msg),
+            // 0x01 turns it off, 0x04 restarts it for the reason in the next
+            // byte (libxenon).
+            0x82 => self.power = Some(((msg[1] == 0x04).then_some(msg[2]), POWER_DELAY)),
+            // The dashboard turns the console off by a restart with the power
+            // LED off (observed). A console then downloads things before it is
+            // really off.
+            0x8C if msg[1] == LED_OFF && self.power.is_some() => self.power = Some((None, POWER_DELAY)),
             id if id & 0x80 != 0 => {} // settings: no reply
             id => self.reply(&[id]),
         }
@@ -247,7 +285,7 @@ impl Smc {
 }
 
 xe_state::state!(SmcMessage { to_smc, bytes });
-xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power_request, int_status, irq_request, more, tray, clock, by_eject });
+xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power, int_status, irq_request, more, tray, clock, cause });
 
 #[cfg(test)]
 mod tests {
@@ -289,8 +327,8 @@ mod tests {
 
     #[test]
     fn says_which_button_turned_the_console_on() {
-        for (by_eject, reason) in [(false, 0x11), (true, 0x12)] {
-            let mut s = Smc { by_eject, ..Default::default() };
+        for (cause, reason) in [(None, 0x11), (Some(EJECT_BUTTON), 0x12)] {
+            let mut s = Smc { cause, ..Default::default() };
             let mut q = [0u8; 16];
             q[0] = 0x01;
             send(&mut s, q);
@@ -364,15 +402,33 @@ mod tests {
     }
 
     #[test]
-    fn settings_have_no_reply_and_power_is_recorded() {
+    fn settings_have_no_reply() {
         let mut s = Smc::default();
         let mut q = [0u8; 16];
         q[0] = 0x99;
         send(&mut s, q);
         assert!(recv(&mut s).is_none());
-        q[0] = 0x82;
-        q[1] = 0x04;
-        send(&mut s, q);
-        assert_eq!(s.power_request.unwrap()[1], 0x04);
+    }
+
+    #[test]
+    fn the_power_goes_a_moment_after_the_message() {
+        let light_off = [0x8C, 3, 0];
+        let cases: [(&[[u8; 3]], Power); 4] = [
+            (&[[0x82, 0x01, 0]], Power::Off),
+            (&[[0x82, 0x04, 0x30]], Power::Restart(0x30)),
+            (&[[0x82, 0x04, 0x33], light_off], Power::Off),
+            (&[light_off, [0x82, 0x04, 0x33]], Power::Restart(0x33)),
+        ];
+        for (messages, what) in cases {
+            let mut s = Smc::default();
+            for m in messages {
+                let mut q = [0; 16];
+                q[..3].copy_from_slice(m);
+                send(&mut s, q);
+            }
+            assert_eq!(s.power(), None);
+            s.tick(s.next_event().unwrap());
+            assert_eq!((s.power(), s.next_event()), (Some(what), None));
+        }
     }
 }

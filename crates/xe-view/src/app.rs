@@ -14,6 +14,7 @@ use xe_boot::shelf::{self, Shelf};
 use xe_boot::{BootConfig, drives};
 use xe_gpu::host::Card;
 use xe_machine::disc::Disc;
+use xe_machine::smc::{EJECT_BUTTON, Power};
 use xe_machine::{Stage, menu};
 use xe_probe::Recording;
 
@@ -96,7 +97,8 @@ pub struct App {
     usb: Vec<PathBuf>,
     picking_disc: Option<Picked>,
     question: Option<Question>,
-    by_eject: bool,
+    /// What turns the console on, if not the power button.
+    cause: Option<u8>,
     toast: Option<Toast>,
     /// The last message of the emulator that was shown.
     told: Arc<str>,
@@ -150,7 +152,7 @@ impl App {
             usb: Vec::new(),
             picking_disc: None,
             question: None,
-            by_eject: options.eject,
+            cause: options.eject.then_some(EJECT_BUTTON),
             toast: None,
             told: Arc::default(),
             overlay: Overlay::default(),
@@ -192,7 +194,7 @@ impl App {
             }
         }
         b.strict = o.strict;
-        b.eject = self.by_eject;
+        b.cause = self.cause;
         b.trace_len = 0;
         b.disc = self.tray.clone();
         b.hdd = self.drive();
@@ -209,10 +211,7 @@ impl App {
             match order {
                 Order::Pause => self.console.send(Cmd::Pause),
                 Order::Run => self.console.send(Cmd::Run),
-                Order::Restart => {
-                    (self.question, self.by_eject) = (None, false);
-                    self.start(ctx, None);
-                }
+                Order::Restart => self.restart(ctx, None),
                 Order::Off => self.leave(ctx),
             }
         }
@@ -236,6 +235,11 @@ impl App {
             let names: Vec<_> = left_out.iter().map(|d| d.file_stem().unwrap_or_default().to_string_lossy()).collect();
             self.say(format!("Left out, as this dashboard cannot read it: {}", names.join(", ")), true);
         }
+    }
+
+    fn restart(&mut self, ctx: &egui::Context, cause: Option<u8>) {
+        (self.question, self.cause) = (None, cause);
+        self.start(ctx, None);
     }
 
     fn start(&mut self, ctx: &egui::Context, resume: Option<PathBuf>) {
@@ -661,10 +665,8 @@ impl App {
         }
         match q {
             Question::Stop => self.leave(ctx),
-            Question::Restart | Question::RestartByEject => {
-                self.by_eject = q == Question::RestartByEject;
-                self.start(ctx, None);
-            }
+            Question::Restart => self.restart(ctx, None),
+            Question::RestartByEject => self.restart(ctx, Some(EJECT_BUTTON)),
         }
     }
 
@@ -799,6 +801,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.screenshot(ctx);
         self.console.update(ctx, frame, &self.sound.queue);
+        match self.console.snap.power {
+            Some(Power::Off) if !self.closing => self.leave(ctx),
+            Some(Power::Restart(cause)) => self.restart(ctx, Some(cause)),
+            _ => {}
+        }
         self.obey(ctx);
         self.sound.update();
         let asked = self.options.bench.is_some() || self.options.record.is_some();

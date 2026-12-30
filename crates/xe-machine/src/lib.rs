@@ -62,7 +62,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_0039;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_003A;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -279,6 +279,9 @@ pub enum Stop {
     Breakpoint(u64),
     /// Every thread is suspended and nothing is set to wake one.
     AllSuspended,
+    /// The console has turned itself off, or is to start anew. This machine
+    /// does not go on.
+    Power(smc::Power),
 }
 
 impl Machine {
@@ -383,6 +386,9 @@ impl Machine {
             }
         }
         while self.icount < end && self.ticks < self.until {
+            if let Some(what) = self.soc.smc.power() {
+                return Stop::Power(what);
+            }
             let Some(t) = self.pick() else {
                 self.finish_graphics();
                 if !self.idle() {

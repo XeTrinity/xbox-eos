@@ -71,6 +71,19 @@ fn a_masked_clock_cannot_wake_anything() {
 }
 
 #[test]
+fn a_console_can_turn_itself_off() {
+    use xe_machine::smc::{Power, TX_DATA, TX_STATUS};
+    let mut m = machine(&[b(0)]);
+    for (at, word) in [(TX_STATUS, 4), (TX_DATA, 0x8201_0000), (TX_DATA, 0), (TX_DATA, 0), (TX_DATA, 0), (TX_STATUS, 0u32)] {
+        m.soc.smc.write32(at, word);
+    }
+    assert!(matches!(m.run(10, &[]), Stop::Limit));
+    for _ in 0..2 {
+        assert!(matches!(m.run(100_000_000, &[]), Stop::Power(Power::Off)));
+    }
+}
+
+#[test]
 fn breakpoints_do_not_lose_time() {
     let prog = vec![addi(3, 3, 1); 2000];
     let mut whole = machine(&prog);

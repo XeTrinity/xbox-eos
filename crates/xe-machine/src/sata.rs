@@ -56,7 +56,7 @@ impl Soc {
 
     pub fn sata_next_event(&self) -> Option<u64> {
         let swap = self.dvd.unit.next.as_ref().map(|_| 1).filter(|_| self.smc.tray.next_event().is_none());
-        [swap, self.hdd.next_event(), self.dvd.next_event(), self.smc.tray.next_event()].into_iter().flatten().min()
+        [swap, self.hdd.next_event(), self.dvd.next_event(), self.smc.next_event()].into_iter().flatten().min()
     }
 
     /// The eject button on the console's front.

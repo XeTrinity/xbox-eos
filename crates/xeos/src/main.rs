@@ -408,7 +408,7 @@ fn parse_time(s: &str) -> Result<u64, String> {
 }
 
 fn boot(o: &Opts) -> Result<(), String> {
-    use xe_machine::{Stop, Watch};
+    use xe_machine::{Stop, Watch, smc::Power};
 
     let mut cfg = xe_boot::BootConfig {
         nand: match o.get("nand") {
@@ -425,7 +425,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         hdd_scratch: o.get("hdd-scratch").is_some(),
         fast_drives: o.get("fast-drives").is_some(),
         rtc: o.get("rtc").map(parse_time).transpose()?,
-        eject: o.get("eject").is_some(),
+        cause: o.get("eject").map(|_| xe_machine::smc::EJECT_BUTTON),
         ..Default::default()
     };
     for (name, v) in &o.flags {
@@ -593,6 +593,8 @@ fn boot(o: &Opts) -> Result<(), String> {
         Stop::Limit => println!("STOPPED: step limit"),
         Stop::Breakpoint(a) => println!("STOPPED: breakpoint {a:#x} on thread {}", m.cur),
         Stop::AllSuspended => println!("STOPPED: every thread suspended, nothing set to wake one"),
+        Stop::Power(Power::Off) => println!("STOPPED: the console turned itself off"),
+        Stop::Power(Power::Restart(cause)) => println!("STOPPED: the console restarts, reason {cause:#x}"),
     }
     if !m.soc.post.is_empty() {
         println!("\n-- POST codes");

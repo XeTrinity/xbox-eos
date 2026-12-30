@@ -12,7 +12,7 @@ use crate::perf::{Made, Meter, Ran, SoundState};
 use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
-use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, menu, tray};
+use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, menu, smc::Power, tray};
 use xe_probe::Track;
 
 pub enum Cmd {
@@ -69,6 +69,8 @@ pub struct Snapshot {
     pub state: RunState,
     pub error: Option<String>,
     pub stop: Option<String>,
+    /// What the console did with its own power.
+    pub power: Option<Power>,
     pub chain: String,
     pub notes: Vec<String>,
     pub icount: u64,
@@ -136,6 +138,7 @@ impl Default for Snapshot {
             state: RunState::Starting,
             error: None,
             stop: None,
+            power: None,
             chain: String::new(),
             notes: Vec::new(),
             icount: 0,
@@ -540,7 +543,7 @@ fn run(
                 frames = (Instant::now(), swaps, time);
             }
             note_stop(&mut s, stop);
-            if s.stop.is_some() {
+            if s.stop.is_some() || s.m.soc.smc.power().is_some() {
                 running = false;
             }
             if s.m.soc.gpu.swaps != s.drawn.0 {
@@ -604,7 +607,7 @@ fn note_stop(s: &mut Session, stop: Stop) {
         Stop::Halt(h) => Some(format!("thread {t}: {h}")),
         Stop::Breakpoint(a) => Some(format!("breakpoint {a:#x}")),
         Stop::AllSuspended => Some("every thread suspended".into()),
-        Stop::Limit => None,
+        Stop::Limit | Stop::Power(_) => None,
     };
 }
 
@@ -634,6 +637,7 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         state,
         error: None,
         stop: s.stop.clone(),
+        power: m.soc.smc.power(),
         chain: s.chain.clone(),
         notes: s.notes.clone(),
         icount: m.icount,
