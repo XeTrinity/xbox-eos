@@ -79,7 +79,7 @@ pub struct App {
     home: PathBuf,
     settings: Settings,
     options: Options,
-    card: Option<Card>,
+    card: Result<Card, String>,
     console: Console,
     sound: Sound,
     input: Input,
@@ -124,7 +124,7 @@ fn texture(ctx: &egui::Context, png: &[u8]) -> Option<TextureHandle> {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, options: Options, card: Option<Card>, step: Arc<Step>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, options: Options, card: Result<Card, String>, step: Arc<Step>) -> Self {
         let ctx = &cc.egui_ctx;
         step.open(ctx);
         theme::install(ctx);
@@ -231,7 +231,7 @@ impl App {
         }
         let game = self.tray.as_ref().and_then(|d| self.shelf.entry(d));
         self.art = game.and_then(|e| shelf::picture(&self.home, e)).and_then(|png| texture(ctx, &png));
-        let card = self.card.clone().filter(|_| !self.options.software);
+        let card = if self.options.software { Ok(None) } else { self.card.clone().map(Some) };
         self.menu = false;
         self.moved = Instant::now();
         // The console before may still write to its own.
@@ -573,7 +573,8 @@ impl App {
         let no_files = [&boot.nand, &boot.keys, &boot.fuses].iter().any(|p| !p.exists());
         let no_drive = boot.hdd.iter().chain(&boot.usb).any(|p| !p.exists());
         let no_disc = boot.disc.is_some_and(|p| !p.exists());
-        let gone = [(no_files, Gone::Files), (no_drive, Gone::Drive), (no_disc, Gone::Disc)];
+        let no_card = self.card.is_err() && !self.options.software;
+        let gone = [(no_card, Gone::Card), (no_files, Gone::Files), (no_drive, Gone::Drive), (no_disc, Gone::Disc)];
         let gone = gone.into_iter().find(|g| g.0).map(|g| g.1);
         let (title, text) = explain(&why, self.console.never_started(), gone);
         let ctx = ui.ctx().clone();
@@ -596,10 +597,10 @@ impl App {
                     });
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(theme::primary("Start again")).clicked() {
+                        if !no_card && ui.add(theme::primary("Start again")).clicked() {
                             acts.push(Act::Start);
                         }
-                        if self.quick().exists() && ui.button("Load the quick save").clicked() {
+                        if !no_card && self.quick().exists() && ui.button("Load the quick save").clicked() {
                             acts.push(Act::Load);
                         }
                         if ui.button("Turn it off").clicked() {
@@ -700,6 +701,7 @@ impl App {
 }
 
 enum Gone {
+    Card,
     Drive,
     Disc,
     Files,
@@ -752,6 +754,9 @@ fn explain(why: &str, never_started: bool, gone: Option<Gone>) -> (&'static str,
             "The 1BL key is missing or wrong, so the first bootloader stays closed."
         } else if let Some(gone) = gone {
             match gone {
+                Gone::Card => {
+                    "xbox-eos found no graphics card that can draw for the console. If this PC has one with Vulkan or Direct3D 12, install its current driver and try again."
+                }
                 Gone::Drive => {
                     "One of its drives is not where it was. Connect another one on the launcher's page \"Drives\", or disconnect it."
                 }
@@ -784,12 +789,12 @@ impl eframe::App for App {
         self.sound.update();
         let asked = self.options.bench.is_some() || self.options.record.is_some();
         let watched = asked || self.options.stats != crate::perf::Panel::Off;
-        if let Some(c) = &self.card {
+        if let Ok(c) = &self.card {
             c.timings.measure.store(watched, std::sync::atomic::Ordering::Relaxed);
         }
         if watched && self.measured.elapsed() > Duration::from_millis(500) {
             self.measured = Instant::now();
-            let memory = Memory::now(self.card.as_ref());
+            let memory = Memory::now(self.card.as_ref().ok());
             if let Some(mut m) = self.console.meter() {
                 m.memory = memory;
             }
@@ -959,7 +964,7 @@ mod tests {
         let bench = Some(crate::bench::Bench::new(0.0, 0.0, out.clone()));
         let ctx = egui::Context::default();
         let options = Options { home: home.clone(), mute: true, bench, ..Default::default() };
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options, None, Arc::default());
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options, Err(String::new()), Arc::default());
         // eframe calls nothing but this for a window that is minimized.
         let mut tick = || ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
         tick();
@@ -1001,7 +1006,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let options = Options { home: home.clone(), mute: true, ..Default::default() };
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        (App::new(&cc, options, None, Arc::default()), home)
+        (App::new(&cc, options, Err(String::new()), Arc::default()), home)
     }
 
     #[test]

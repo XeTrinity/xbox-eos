@@ -22,7 +22,7 @@ pub struct Launch {
     pub resume: Option<PathBuf>,
     pub paused: bool,
     pub parallel: bool,
-    pub card: Option<Card>,
+    pub card: Result<Option<Card>, String>,
     pub script: Vec<(f64, String, i32)>,
     pub menu: Option<menu::Shown>,
 }

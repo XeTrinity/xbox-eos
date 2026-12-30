@@ -57,7 +57,7 @@ pub const STORES: Features = Features::VERTEX_WRITABLE_STORAGE;
 
 /// OpenGL cannot do it, and NVIDIA's driver may hang when it is started while
 /// a thread ends.
-pub const BACKENDS: Backends = Backends::VULKAN.union(Backends::DX12).union(Backends::METAL);
+pub const BACKENDS: Backends = Backends::VULKAN.union(Backends::DX12);
 
 /// Whether an adapter can do what the renderer needs, or what it lacks.
 pub fn suits(adapter: &wgpu::Adapter) -> Result<(), String> {

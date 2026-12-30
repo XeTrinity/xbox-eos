@@ -176,8 +176,8 @@ impl Default for Snapshot {
 /// How to start a machine.
 pub struct Config {
     pub boot: BootConfig,
-    /// The graphics card to draw with; none to draw in software.
-    pub card: Option<Card>,
+    /// The graphics card to draw with, none to draw in software, or why there is no card.
+    pub card: Result<Option<Card>, String>,
     /// Run the CPU threads at the same time.
     pub parallel: bool,
     /// Controls to move by themselves: seconds of the console's time from
@@ -230,7 +230,7 @@ pub fn spawn(
     let its = shown.clone();
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let shared = snap.clone();
-    let meter = Arc::new(Mutex::new(Meter::new(cfg.card.as_ref().map(|c| c.timings.clone()))));
+    let meter = Arc::new(Mutex::new(Meter::new(cfg.card.iter().flatten().next().map(|c| c.timings.clone()))));
     let measured = meter.clone();
     let thread = std::thread::Builder::new()
         .name("emulator".into())
@@ -256,13 +256,14 @@ struct Session {
 }
 
 fn start(cfg: &Config) -> Result<Session, String> {
+    let card = cfg.card.clone()?;
     let mut p = xe_boot::prepare(&cfg.boot)?;
     p.machine.soc.plug_pad(true);
     p.machine.parallel = cfg.parallel;
     p.machine.real_time = true;
     p.machine.soc.gpu.menu = cfg.menu.clone().map(menu::Watch::new);
-    if let Some(c) = &cfg.card {
-        p.machine.soc.gpu.renderer.use_card(c.clone());
+    if let Some(c) = card {
+        p.machine.soc.gpu.renderer.use_card(c);
         p.machine.soc.gpu.renderer.remember(cfg.boot.cache.as_deref());
         p.machine.soc.gpu.renderer.hasty(true);
     }
@@ -693,5 +694,17 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
                 m.soc.hdd.unit.trouble.iter().chain(&m.soc.dvd.unit.trouble).chain(usb).cloned().collect()
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_graphics_card_the_console_does_not_start() {
+        let boot = BootConfig::in_folder("no console".as_ref());
+        let cfg = Config { boot, card: Err("no card".into()), menu: None, parallel: false, script: Vec::new() };
+        assert_eq!(start(&cfg).err().as_deref(), Some("no card"));
     }
 }

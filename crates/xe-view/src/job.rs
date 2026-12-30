@@ -44,8 +44,7 @@ pub fn take<T: Send + 'static>(slot: &mut Option<Job<T>>) -> Option<T> {
 pub type Picked = Job<Option<PathBuf>>;
 
 pub fn pick_file(ctx: &Context, frame: &eframe::Frame, title: &str, (name, endings): (&str, &[&str])) -> Picked {
-    // The dialog is made on the window's thread, as macOS wants, and waited for
-    // on another.
+    // The dialog is made here, where the window is, and waited for on another thread.
     let picked = AsyncFileDialog::new().set_parent(frame).set_title(title).add_filter(name, endings).pick_file();
     Job::new(ctx, move || pollster::block_on(picked).map(|f| f.path().to_path_buf()))
 }

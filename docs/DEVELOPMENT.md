@@ -29,6 +29,7 @@ sudo apt install libxkbcommon-x11-0 mesa-vulkan-drivers pipewire-alsa
 
 Choosing files also takes `xdg-desktop-portal` or `zenity`. WSL is good for building and the tests,
 but Ubuntu's packages have no Vulkan driver for the graphics card there, and there is no sound.
+Without a card, `xe-view` only starts the console with `--renderer software`.
 
 ## Layout
 
@@ -111,6 +112,8 @@ was. The start of the file has all options and tells how to describe a scene.
   13599, 13604, 14719, 15574, 16202, 17511 and 17559. Pages with a layout of their own only have the
   buttons, such as the tabs in the network settings.
 - **`xeos nand`:** does not decrypt CG.
+- **Consoles:** the emulator has the devices of a slim Xbox 360 and supports 16 MB of flash or
+  the Corona's 4 GB. See [which consoles and dashboards we tried](CONSOLES.md#what-we-tried).
 
 ## Releases
 

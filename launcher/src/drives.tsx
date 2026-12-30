@@ -521,7 +521,7 @@ function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
         </div>
         {usb && (
           <p className="text-pretty text-muted">
-            The console takes two of these besides its hard drive, and uses up to 32 GB of each. Format it on the console: Settings, System, Storage.
+            The console takes two of these besides its hard drive, and uses up to 32 GB of each. Choose 16 GB or less for dashboard 15574 or older. Format it on the console: Settings, System, Storage.
           </p>
         )}
         <label className="block space-y-1.5">

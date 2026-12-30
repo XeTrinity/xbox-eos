@@ -59,6 +59,9 @@ pub enum HookKind {
     /// project stands in the signature's place, return 1 (valid);
     /// otherwise run the routine.
     TrustOwnDisk,
+    /// The same for the older kernels' [`DISK_VERIFY_STEPS`], with the signature
+    /// in r3: go on at the look at the result, with 1 (valid).
+    TrustOwnDiskSteps,
     /// Where CB_A looks at the result (r3) of comparing the hash of CB_B with
     /// its own. If they differ, make it 0 (equal), as a glitch chip does.
     Glitch,
@@ -180,14 +183,47 @@ fn find_disk_verify(code: &[u8]) -> Option<usize> {
     words.windows(START.len()).position(|w| w.iter().zip(START).all(|(&w, s)| s.is_none_or(|s| s == w))).map(|i| 4 * i)
 }
 
+const OWN_DISK: &str = "kernel: hard drive made by xbox-eos, not signed; reported as signed";
+
+/// Kernels up to 12625 have no such routine for drives. They copy the sector to the
+/// stack, decrypt the signature there at r1+0xDC and compare 0x100 bytes of it. These are the
+/// steps from the first with the signature in r3 to the look at the result; the
+/// calls differ. Seen in 9199, 12416 and 12625.
+const DISK_VERIFY_STEPS: [Option<u32>; 16] = [
+    None,
+    Some(0x38A1_0280), // addi r5,r1,0x280
+    Some(0x3881_00DC), // addi r4,r1,0xDC
+    Some(0x3861_00DC), // addi r3,r1,0xDC
+    None,
+    Some(0x2C03_0000), // cmpwi r3,0
+    Some(0x4182_005C), // beq +0x5C
+    Some(0x38A0_0020), // li r5,0x20
+    Some(0x3881_00DC),
+    Some(0x3861_00DC),
+    None,
+    Some(0x38A0_0100), // li r5,0x100
+    Some(0x3881_00DC),
+    Some(0x3861_0060), // addi r3,r1,0x60
+    None,
+    Some(0x2C03_0000),
+];
+
+fn find_disk_verify_steps(code: &[u8]) -> Option<usize> {
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w)).collect();
+    let fits = |w: &[u32]| w.iter().zip(DISK_VERIFY_STEPS).all(|(&w, s)| s.is_none_or(|s| s == w));
+    words.windows(DISK_VERIFY_STEPS.len()).position(fits).map(|i| 4 * i)
+}
+
 /// Called on first arrival in the kernel.
 pub fn trust_own_disk(m: &mut Machine) {
     let image = &m.soc.ram[KERNEL_PHYS..KERNEL_PHYS + KERNEL_SIZE];
-    match find_disk_verify(image) {
-        Some(off) => {
+    let steps = || Some((find_disk_verify_steps(image)?, HookKind::TrustOwnDiskSteps));
+    match find_disk_verify(image).map(|off| (off, HookKind::TrustOwnDisk)).or_else(steps) {
+        Some((off, kind)) => {
+            let word = u32::from_be_bytes(image[off..off + 4].try_into().unwrap());
             let phys = (KERNEL_PHYS + off) as u64;
             if !m.hooks.iter().any(|h| h.phys == phys) {
-                m.hooks.push(Hook { phys, word: MFLR_R12, kind: HookKind::TrustOwnDisk, hits: 0 });
+                m.hooks.push(Hook { phys, word, kind, hits: 0 });
             }
         }
         None => m.hle_log.push((
@@ -333,7 +369,15 @@ pub(crate) fn fire(m: &mut Machine, t: usize, pc: u64) -> bool {
                 return false;
             }
             skip(m, t, idx, 1);
-            m.hle_log.push((m.icount, "kernel: hard drive made by xbox-eos, not signed; reported as signed".into()));
+            m.hle_log.push((m.icount, OWN_DISK.into()));
+        }
+        HookKind::TrustOwnDiskSteps => {
+            if !has_note(m, t, m.cpus[t].gpr[3], crate::disk::NOTE) {
+                return false;
+            }
+            skip(m, t, idx, 1);
+            m.cpus[t].pc = pc + 4 * (DISK_VERIFY_STEPS.len() as u64 - 1);
+            m.hle_log.push((m.icount, OWN_DISK.into()));
         }
         HookKind::RsaVerify { what, valid } => {
             let c = &m.cpus[t];
@@ -433,6 +477,43 @@ mod tests {
         m.run(20, &[BACK]);
         assert_eq!(m.cpus[0].pc, BACK);
         (m.cpus[0].gpr[3], m.hle_log.len())
+    }
+
+    /// What an older kernel makes of a drive with this in place of a signature, and
+    /// how often that was a stand-in. Its last routine finds every signature bad.
+    fn old_kernel_accepts(signature: &[u8]) -> (u64, usize) {
+        use crate::soc::Soc;
+        const AT: usize = KERNEL_PHYS + 0x100;
+        const STACK: u64 = 0x1000;
+        let bad = DISK_VERIFY_STEPS.len();
+        let compare = bad - 2;
+        let mut code = Vec::new();
+        for (i, w) in DISK_VERIFY_STEPS.iter().enumerate() {
+            let to = if i == compare { bad } else { bad + 1 };
+            code.push(w.unwrap_or(0x4800_0001 | (4 * (to - i)) as u32)); // bl
+        }
+        code.extend([0x3860_0000, 0x4E80_0020]); // li r3,0; blr
+        let mut m = Machine::new(Soc::new(vec![0; 0x1000], [0; 12]));
+        for (i, w) in code.iter().enumerate() {
+            m.soc.ram[AT + 4 * i..][..4].copy_from_slice(&w.to_be_bytes());
+        }
+        let at = STACK + 0xDC;
+        m.soc.ram[at as usize..][..signature.len()].copy_from_slice(signature);
+        trust_own_disk(&mut m);
+        let c = &mut m.cpus[0];
+        c.sprs[xe_cpu::spr::HRMOR as usize] = 0;
+        c.context_sync();
+        (c.pc, c.gpr[1], c.gpr[3]) = (AT as u64, STACK, at);
+        let answer = (AT + 4 * (bad - 1)) as u64;
+        m.run(100, &[answer]);
+        assert_eq!(m.cpus[0].pc, answer);
+        (m.cpus[0].gpr[3], m.hle_log.len())
+    }
+
+    #[test]
+    fn an_older_kernel_takes_own_drives_and_no_others() {
+        assert_eq!(old_kernel_accepts(crate::disk::NOTE), (1, 1));
+        assert_eq!(old_kernel_accepts(&[0xA5; 0x100]), (0, 0), "a signature goes through the kernel's own check");
     }
 
     #[test]

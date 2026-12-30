@@ -263,6 +263,14 @@ pub fn run(args: impl Iterator<Item = String>) {
     fail("The window could not be opened.\n\nxbox-eos needs a graphics card with Vulkan or Direct3D 12, and a current driver.");
 }
 
+fn suits(adapter: &wgpu::Adapter) -> Result<(), String> {
+    let i = adapter.get_info();
+    if i.device_type == wgpu::DeviceType::Cpu {
+        return Err(format!("{} is not a graphics card", i.name));
+    }
+    host::suits(adapter)
+}
+
 /// Open the window and stay until it is closed. The app takes the `options`, unless the
 /// graphics card cannot show frames in this `mode`.
 fn open(
@@ -298,13 +306,13 @@ fn open(
     let native = eframe::NativeOptions { wgpu_options, viewport, ..Default::default() };
     let its = step.clone();
     let made = Box::new(move |cc: &eframe::CreationContext| {
-        let card = cc.wgpu_render_state.as_ref().and_then(|r| match host::suits(&r.adapter) {
-            Ok(()) => Some(host::Card::shared(&r.adapter, &r.device, &r.queue)),
-            Err(e) => {
-                eprintln!("drawing in software: {e}");
-                None
-            }
-        });
+        let card = match &cc.wgpu_render_state {
+            Some(r) => suits(&r.adapter).map(|()| host::Card::shared(&r.adapter, &r.device, &r.queue)),
+            None => Err("no graphics card found".into()),
+        };
+        if let Err(e) = &card {
+            eprintln!("no graphics card to draw with: {e}");
+        }
         let options = options.lock().unwrap().take().ok_or("the app is open already")?;
         Ok(Box::new(app::App::new(cc, options, card, its)) as Box<dyn eframe::App>)
     });

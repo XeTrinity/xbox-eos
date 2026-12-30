@@ -9,8 +9,9 @@ code and no games**, and does not say where to download any.
 
 ## What works
 
-- The dashboard, with sound, a controller, profiles, a hard drive and USB drives. Tried with
-  backups of a Corona with 16 MB, a Corona with 4 GB and a Trinity.
+- The dashboard, with sound, a controller, profiles, a hard drive and USB drives.
+  We tried ten dashboard versions on a Trinity with 16 MB, a Corona with 16 MB and a Corona
+  with 4 GB. [Which ones worked and which ones still need testing](docs/CONSOLES.md).
 - These games, from dumps of their discs. Nobody has played any of them for long.
 
 | Game | How far | Pictures per second | Known problems |
