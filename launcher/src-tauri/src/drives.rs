@@ -13,6 +13,7 @@ use xe_boot::drives::{self, Drive};
 use xe_boot::settings::Settings;
 
 use crate::console::Console;
+use crate::setup::Known;
 use crate::{Home, lock};
 
 const OFF_FIRST: &str = "Turn the console off first.";
@@ -76,9 +77,9 @@ fn paths(picked: Vec<FilePath>) -> Vec<PathBuf> {
 }
 
 #[tauri::command(async)]
-pub fn drives(home: State<'_, Home>, console: State<'_, Console>, drives: State<'_, Drives>) -> Vec<Drive> {
+pub fn drives(home: State<'_, Home>, console: State<'_, Console>, drives: State<'_, Drives>, known: State<'_, Known>) -> Vec<Drive> {
     let _looking = lock(&drives.looking);
-    drives::look(&home.0, &Settings::load(&home.0).0, console.on())
+    drives::look(&home.0, &Settings::load(&home.0).0, console.drives().as_deref(), || known.dashboard(&home.0))
 }
 
 #[tauri::command(async)]

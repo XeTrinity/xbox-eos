@@ -108,18 +108,28 @@ type Stamps = [(PathBuf, Option<SystemTime>); 3];
 #[derive(Default)]
 pub struct Known(Mutex<Option<(Stamps, Option<About>)>>);
 
+impl Known {
+    fn about(&self, home: &Path) -> Option<About> {
+        let b = BootConfig::in_folder(home);
+        let files = [b.nand, b.keys, b.fuses].map(|p| {
+            let changed = p.metadata().and_then(|m| m.modified()).ok();
+            (p, changed)
+        });
+        let mut known = lock(&self.0);
+        match &*known {
+            Some((then, about)) if *then == files => about.clone(),
+            _ => known.insert((files, About::in_folder(home))).1.clone(),
+        }
+    }
+
+    pub fn dashboard(&self, home: &Path) -> Option<u16> {
+        self.about(home)?.dashboard
+    }
+}
+
 #[tauri::command(async)]
 pub fn about_console(home: State<'_, Home>, known: State<'_, Known>) -> Option<About> {
-    let b = BootConfig::in_folder(&home.0);
-    let files = [b.nand, b.keys, b.fuses].map(|p| {
-        let changed = p.metadata().and_then(|m| m.modified()).ok();
-        (p, changed)
-    });
-    let mut known = lock(&known.0);
-    match &*known {
-        Some((then, about)) if *then == files => about.clone(),
-        _ => known.insert((files, About::in_folder(&home.0))).1.clone(),
-    }
+    known.about(&home.0)
 }
 
 #[tauri::command(async)]
