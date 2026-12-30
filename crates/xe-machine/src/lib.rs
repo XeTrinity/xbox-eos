@@ -26,6 +26,7 @@ pub mod game_disc;
 pub mod gpu;
 pub mod hle;
 pub mod iic;
+pub mod menu;
 pub mod pace;
 pub mod package;
 pub mod pad;

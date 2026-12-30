@@ -12,7 +12,7 @@ use crate::perf::{Made, Meter, Ran, SoundState};
 use crate::sound::Queue;
 use xe_boot::BootConfig;
 use xe_gpu::host::Card;
-use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, tray};
+use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, menu, tray};
 use xe_probe::Track;
 
 pub enum Cmd {
@@ -183,6 +183,7 @@ pub struct Config {
     /// Controls to move by themselves: seconds of the console's time from
     /// the start, name and position.
     pub script: Vec<(f64, String, i32)>,
+    pub menu: Option<menu::Shown>,
 }
 
 pub struct Worker {
@@ -260,6 +261,7 @@ fn start(cfg: &Config) -> Result<Session, String> {
     p.machine.soc.plug_pad(true);
     p.machine.parallel = cfg.parallel;
     p.machine.real_time = true;
+    p.machine.soc.gpu.menu = cfg.menu.clone().map(menu::Watch::new);
     if let Some(c) = card {
         p.machine.soc.gpu.renderer.use_card(c);
         p.machine.soc.gpu.renderer.remember(cfg.boot.cache.as_deref());
@@ -702,7 +704,7 @@ mod tests {
     #[test]
     fn without_a_graphics_card_the_console_does_not_start() {
         let boot = BootConfig::in_folder("no console".as_ref());
-        let cfg = Config { boot, card: Err("no card".into()), parallel: false, script: Vec::new() };
+        let cfg = Config { boot, card: Err("no card".into()), menu: None, parallel: false, script: Vec::new() };
         assert_eq!(start(&cfg).err().as_deref(), Some("no card"));
     }
 }

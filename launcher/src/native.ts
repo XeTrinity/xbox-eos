@@ -35,6 +35,7 @@ export const onConsoleState = (then: () => void) => listen("console-state", then
 export const order = (order: "pause" | "run" | "restart" | "off") => invoke<void>("order", { order });
 
 export type View = "cards" | "covers" | "list";
+export type Mouse = "off" | "pointer" | "stick";
 /** What the page may change by itself. Colours are `#rrggbb`. */
 export type Settings = {
   accent: string;
@@ -45,6 +46,7 @@ export type Settings = {
   fullscreen: boolean;
   /** Whether the console's drives are quicker than real ones. */
   fast_drives: boolean;
+  mouse: Mouse;
 };
 export type Preferences = Settings & {
   on_accent: string;

@@ -21,6 +21,7 @@ use xe_gpu::{Graphics, Indices};
 
 use crate::display::{self, Display};
 use crate::edram_link::{Link, Port};
+use crate::menu::Watch;
 
 pub const BASE: u64 = 0x200_EC80_0000;
 pub const SIZE: u64 = 0x2_0000;
@@ -255,6 +256,7 @@ pub struct Gpu {
     /// When each new picture came, and the console's time then, if anyone
     /// wants to know.
     pub flips: Option<Vec<(std::time::Instant, u64)>>,
+    pub menu: Option<Watch>,
     /// Tile predication: packets with the predicate bit run only while
     /// these share a bit.
     bin_mask: u64,
@@ -294,6 +296,7 @@ impl Default for Gpu {
             display: Display::default(),
             swaps: 0,
             flips: None,
+            menu: None,
             bin_mask: !0,
             bin_select: !0,
             ana: BTreeMap::new(),
@@ -970,6 +973,9 @@ impl Gpu {
                     self.last_draws.pop_front();
                 }
                 self.last_draws.push_back(Draw { prim: init & 0x3F, count: init >> 16, indexed: (init >> 6) & 3 == 0 });
+                if let Some(menu) = &mut self.menu {
+                    menu.draw(&self.regs, init, self.swaps, ram);
+                }
                 if self.blind {
                     return true;
                 }
@@ -1025,7 +1031,7 @@ xe_state::state!(Frame { base, size, pos, ring });
 xe_state::state!(Gpu {
     regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
     cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
-} skip { last_draws, blind, capture, capture_images, defer, kicked, behind, beside, announced, flips });
+} skip { last_draws, blind, capture, capture_images, defer, kicked, behind, beside, announced, flips, menu });
 
 #[cfg(test)]
 mod tests {

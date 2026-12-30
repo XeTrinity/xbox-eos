@@ -7,6 +7,7 @@ import { size } from "./game";
 import * as native from "./native";
 import { Column, Group, Page, Row } from "./page";
 import { Button } from "./ui/button";
+import { Choice } from "./ui/choice";
 import { Slider } from "./ui/slider";
 import { Switch } from "./ui/switch";
 
@@ -20,6 +21,12 @@ const accents = [
   ["Teal", "#2dd4bf"],
   ["White", "#ededed"],
 ] as const;
+
+const mice = [
+  { value: "off", name: "Off", what: "The mouse only brings up the bar." },
+  { value: "pointer", name: "Pointer", what: "What you point at is selected. Click to open it." },
+  { value: "stick", name: "Stick", what: "Click the picture, and the mouse is the left stick. Esc gives it back." },
+] as const satisfies { value: native.Mouse; [more: string]: unknown }[];
 
 export function SettingsPage({ prefs, running, change, tell, attempt }: PageProps) {
   const flip = (name: string, which: "mute" | "fullscreen" | "fast_drives") => (
@@ -49,6 +56,18 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
         </Group>
         <Group name="Controller">
           <Controller tell={tell} />
+        </Group>
+        <Group name="Mouse">
+          <Row
+            name={
+              <>
+                In the dashboard and the Guide
+                <p className="mt-0.5 font-normal text-pretty text-muted">{mice.find((m) => m.value === prefs.mouse)?.what}</p>
+              </>
+            }
+          >
+            <Choice name="Mouse in the dashboard and the Guide" value={prefs.mouse} options={[...mice]} onChange={(mouse) => change({ mouse })} />
+          </Row>
         </Group>
         <Group name="Game folders">
           {prefs.folders.map((f) => (

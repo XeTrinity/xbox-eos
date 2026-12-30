@@ -2,19 +2,19 @@
 //! there. The launcher has the rest.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, TextureHandle, Ui, pos2, vec2};
 use xe_boot::about::About;
 use xe_boot::controls::{CONTROLS, key_label};
-use xe_boot::settings::Settings;
+use xe_boot::settings::{self, Settings};
 use xe_boot::shelf::{self, Shelf};
 use xe_boot::{BootConfig, drives};
 use xe_gpu::host::Card;
-use xe_machine::Stage;
 use xe_machine::disc::Disc;
+use xe_machine::{Stage, menu};
 use xe_probe::Recording;
 
 use crate::bar;
@@ -22,6 +22,7 @@ use crate::console::{Console, Launch};
 use crate::input::{Controls, Input};
 use crate::job::{self, Job, Picked};
 use crate::memory::Memory;
+use crate::mouse::Mouse;
 use crate::overlay::Overlay;
 use crate::remote::{Order, Remote};
 use crate::sound::Sound;
@@ -83,6 +84,8 @@ pub struct App {
     console: Console,
     sound: Sound,
     input: Input,
+    mouse: Mouse,
+    page_shown: menu::Shown,
     /// What the console was told last.
     controls: Controls,
     shelf: Shelf,
@@ -138,6 +141,8 @@ impl App {
             console: Console::new(step),
             sound,
             input: Input::new(&settings),
+            mouse: Mouse::new(settings.mouse),
+            page_shown: menu::Shown::default(),
             controls: Controls::default(),
             shelf: Shelf::empty(&home),
             art: None,
@@ -243,6 +248,8 @@ impl App {
         let card = if self.options.software { Ok(None) } else { self.card.clone().map(Some) };
         self.menu = false;
         self.moved = Instant::now();
+        // The console before may still write to its own.
+        self.page_shown = menu::Shown::default();
         self.console.start(Launch {
             boot: self.boot(),
             resume,
@@ -250,6 +257,7 @@ impl App {
             parallel: !self.options.one_thread,
             card,
             script: self.options.script.clone(),
+            menu: (self.settings.mouse != settings::Mouse::Off).then(|| self.page_shown.clone()),
         });
     }
 
@@ -475,8 +483,14 @@ impl App {
     /// Hand the controls to the console, but only while its picture has the
     /// user's attention.
     fn drive_controller(&mut self, ctx: &egui::Context) {
-        let read = self.input.read(ctx);
+        let mut read = self.input.read(ctx);
         let attends = self.question.is_none() && !self.menu;
+        let clear = attends && self.console.running() && !egui::Popup::is_any_open(ctx);
+        let page = self.page_shown.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if self.mouse.read(ctx, &page, self.console.shown_at.filter(|_| clear), &mut read) {
+            self.moved = Instant::now() - Duration::from_secs(60);
+            self.say("Esc gives the mouse back.", false);
+        }
         if attends {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -831,7 +845,7 @@ impl eframe::App for App {
             }
         }
         self.hear();
-        if ctx.input(|i| i.pointer.delta() != vec2(0.0, 0.0) || i.pointer.any_down()) {
+        if !self.mouse.works(&ctx) && ctx.input(|i| i.pointer.delta() != vec2(0.0, 0.0) || i.pointer.any_down()) {
             self.moved = Instant::now();
         }
 
@@ -885,7 +899,9 @@ impl App {
         let covered = bar::HEIGHT * t;
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.watch_page(ui, frame, covered));
         if t == 0.0 {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
+            if !self.mouse.points() {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            }
             return Vec::new();
         }
         let at = Rect::from_min_size(pos2(rect.left(), rect.top() + covered - bar::HEIGHT), vec2(rect.width(), bar::HEIGHT));
@@ -912,6 +928,8 @@ impl App {
     }
 
     fn developer_view(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        // Only one of the pages has the picture.
+        self.console.shown_at = None;
         let side = egui::Frame::new().fill(GROUND).inner_margin(12);
         let time = self.t0.elapsed().as_secs_f32();
         egui::Panel::top("machine").frame(egui::Frame::new().fill(GROUND).inner_margin(12)).show(ui, |ui| {
