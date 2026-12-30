@@ -174,12 +174,12 @@ fn vertex(@builtin(vertex_index) n: u32) -> Out {
     var o: Out;
     var t = vec2f(0.0, 1.0);
     if mode(CLIP) {
-        let from = vec3f(p[0].w - 1e-6, near(p[0]), p[0].w - p[0].z);
-        let to = vec3f(p[1].w - 1e-6, near(p[1]), p[1].w - p[1].z);
+        let first = vec3f(p[0].w - 1e-6, near(p[0]), p[0].w - p[0].z);
+        let last = vec3f(p[1].w - 1e-6, near(p[1]), p[1].w - p[1].z);
         for (var k = 0u; k < 3u; k++) {
-            if from[k] < 0.0 && to[k] < 0.0 { return o; }
-            if from[k] < 0.0 { t.x = max(t.x, from[k] / (from[k] - to[k])); }
-            if to[k] < 0.0 { t.y = min(t.y, from[k] / (from[k] - to[k])); }
+            if first[k] < 0.0 && last[k] < 0.0 { return o; }
+            if first[k] < 0.0 { t.x = max(t.x, first[k] / (first[k] - last[k])); }
+            if last[k] < 0.0 { t.y = min(t.y, first[k] / (first[k] - last[k])); }
         }
         if t.x >= t.y { return o; }
     }

@@ -924,6 +924,24 @@ fn user_clip_planes_cut_triangles() {
 }
 
 #[test]
+fn a_line_is_one_pixel_wide_and_ends_at_the_edge_of_clip_space() {
+    both(|new| {
+        let mut s = new(32, 32);
+        clip_space(&mut s);
+        // Along the middle of row 8, from the left half to far past the right
+        // edge.
+        let y = 1.0 - 8.5 / 16.0;
+        s.draw(2, &[[-0.5, y, 1.0, 1.0], [5.0, y, 1.0, 1.0]]);
+        s.regs[0x2204] = 0x9_0000;
+        s.regs[0x2206] = 0x300;
+        for (n, v) in s.resolve(32, 32).into_iter().enumerate() {
+            let (x, y) = (n % 32, n / 32);
+            assert_eq!(v != 0, x >= 8 && y == 8, "pixel {x}, {y}, software {}", s.software);
+        }
+    });
+}
+
+#[test]
 fn a_rectangle_with_w_zero_covers_everything() {
     both(|new| {
         let mut s = new(32, 32);
