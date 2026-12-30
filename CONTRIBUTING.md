@@ -1,7 +1,8 @@
 # Contributing
 
 The most useful thing you can do here needs no code: run a game or a console that nobody has
-tried, and [say what happened](#report-a-problem).
+tried, and [say what happened](#report-a-problem). See [which consoles and dashboard versions
+we still need](docs/CONSOLES.md#what-we-still-need).
 
 Code is welcome when it fixes a bug.
 

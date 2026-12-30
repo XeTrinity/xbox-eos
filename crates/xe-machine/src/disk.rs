@@ -4,7 +4,7 @@
 //! model, size), carries the hash of the 0xC00 bytes after it and is signed.
 //! Microsoft signed that sector for the drives it sold. The images made here
 //! have the same sector with a plain note where the signature belongs, and
-//! [`crate::hle::HookKind::TrustOwnDisk`] tells the kernel it is valid. A
+//! [`crate::hle::trust_own_disk`] has the kernel told that it is valid. A
 //! sector without the note goes through the kernel's own check.
 
 use crate::ata::{ABORT, MICROSECOND, Reply, Task, Unit, fast};
