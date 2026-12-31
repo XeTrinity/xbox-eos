@@ -6,6 +6,7 @@
 //! asked for. Nothing pretends to work.
 
 mod crypt;
+mod drivers;
 mod errors;
 mod hardware;
 mod hash;
@@ -19,12 +20,15 @@ mod short;
 mod signatures;
 mod text;
 mod threads;
+mod volumes;
 
 use std::collections::HashMap;
 
 pub(crate) use crypt::rot_sum_sha;
+pub(crate) use drivers::{Reply, Request, asked, served};
 pub(crate) use errors::Scopes;
 pub(crate) use hardware::{Devices, controller_turn, device_interrupt, forget_title};
+pub(crate) use nt::take_message;
 pub(crate) use short::place as place_short;
 pub(crate) use short::posted::{handle, waits};
 #[cfg(test)]
@@ -36,8 +40,9 @@ use crate::objects::types;
 pub(crate) type Table = &'static [(u32, &'static str, Call)];
 
 pub(crate) fn all() -> HashMap<u32, (&'static str, Call)> {
-    let tables: [Table; 13] = [
+    let tables: [Table; 15] = [
         crypt::TABLE,
+        drivers::TABLE,
         errors::TABLE,
         hardware::TABLE,
         hash::TABLE,
@@ -50,6 +55,7 @@ pub(crate) fn all() -> HashMap<u32, (&'static str, Call)> {
         signatures::TABLE,
         text::TABLE,
         threads::TABLE,
+        volumes::TABLE,
     ];
     tables.into_iter().flatten().map(|&(ordinal, name, call)| (ordinal, (name, call))).collect()
 }
@@ -119,6 +125,7 @@ pub(crate) fn has_hard_drive(k: &mut Kernel) {
 pub(crate) fn set_variables(k: &mut Kernel) {
     use crate::threads::kind;
     k.start_types();
+    k.start_files();
     let set = |k: &mut Kernel, ordinal: u32, words: &[u32]| {
         let at = k.variable(ordinal);
         k.words(at, words);

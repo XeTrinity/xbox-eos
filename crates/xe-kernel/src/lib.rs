@@ -12,13 +12,18 @@
 
 mod after;
 mod calls;
+mod drive;
+pub mod files;
 mod guest;
+mod installed;
 pub mod kernel;
+mod layout;
 pub mod lzx;
 pub mod memory;
 pub mod modules;
 pub mod objects;
 pub mod package;
+mod plugs;
 mod prologue;
 mod public_key;
 pub mod storage;

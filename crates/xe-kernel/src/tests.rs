@@ -1,13 +1,21 @@
 //! Small programs that call the kernel, as games do.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod states;
+
+use crate::drive::tests::Folder;
+use crate::files::{About, Data, Entry};
 use crate::kernel::{Kernel, status};
 use crate::memory;
 use crate::modules::Module;
 use crate::objects::{Body, types};
 use crate::threads::{Start, State, THREAD_SIZE, Tls, kind};
 use crate::update::Update;
+use xe_machine::disc::{BLOCK, Disc};
+use xe_machine::disc_volume::MAGIC;
+use xe_machine::disk_image::{DiskImage, SECTOR};
 use xe_machine::{Stop, smc::Power};
 
 /// Numbers of the functions that are called here.
@@ -758,6 +766,77 @@ fn a_call_through_nothing_stops_the_machine() {
     assert!(c.k.threads.values().any(|t| !matches!(t.state, State::Ended) && t.priority == 13));
 }
 
+/// A driver whose files hold at every offset the offset itself. Like those of
+/// games it moves a file on by itself.
+fn counting_driver(c: &mut Console) -> u32 {
+    const KINDS: u32 = 11;
+    const READ: u32 = 2;
+    // mr r30, r4 / mr r3, r30
+    const KEEP: u32 = 0x7C9E_2378;
+    const TAKE: u32 = 0x7FC3_F378;
+    let answers = |c: &Console, more: &dyn Fn(&mut Program)| {
+        let mut p = Program::new();
+        p.code.push(KEEP);
+        p.set(12, 0);
+        p.store(12, 0x10, 30);
+        p.store(12, 0x14, 30);
+        more(&mut p);
+        p.code.push(TAKE);
+        p.set(4, 0);
+        p.go(&c.k, call::COMPLETE_REQUEST);
+        p.set(3, 0);
+        p.end()
+    };
+    let agrees = answers(c, &|_| ());
+    let agrees = c.code(&agrees);
+    let reads = answers(c, &|p| {
+        // The part for the driver has the size, the offset and the file.
+        p.load(11, 0x50, 30);
+        p.load(10, 4, 11);
+        p.load(9, 0x10, 11);
+        p.load(8, 0x18, 11);
+        p.load(7, 0x1C, 30);
+        p.store(9, 0, 7);
+        p.store(10, 0x14, 30);
+        // add r9, r9, r10
+        p.code.push(0x7D29_5214);
+        p.store(12, 0x14, 8);
+        p.store(9, 0x18, 8);
+    });
+    let reads = c.code(&reads);
+    let driver = c.room(0xC + 4 * KINDS);
+    for kind in 0..KINDS {
+        c.k.w32(driver + 0xC + 4 * kind, if kind == READ { reads } else { agrees });
+    }
+    driver
+}
+
+#[test]
+fn files_of_a_programs_driver_are_read_one_part_after_the_other() {
+    const READS: u32 = 0x8010_0000;
+    const WAIT_QUIETLY: u32 = 0x20;
+    let mut c = Console::new();
+    let driver = counting_driver(&mut c);
+    let (device, path) = (c.text("\\Device\\Mine"), c.text("\\Device\\Mine\\file"));
+    let attributes = c.room(0xC);
+    c.k.words(attributes, &[0, path, 0x40]);
+    let (made, handle, result) = (c.room(4), c.room(4), c.room(8));
+    let parts = [c.room(0x20), c.room(0x20), c.room(0x20)];
+    let kind = 7;
+    let mut p = Program::new();
+    p.call(&c.k, call::CREATE_DEVICE, &[Is(driver), Is(0), Is(device), Is(kind), Is(0), Is(made)]);
+    p.call(&c.k, call::OPEN_FILE, &[Is(handle), Is(READS), Is(attributes), Is(result), Is(1), Is(WAIT_QUIETLY)]);
+    for buffer in parts {
+        p.call(&c.k, call::READ_FILE, &[At(handle), Is(0), Is(0), Is(0), Is(result), Is(buffer), Is(0x20), Is(0)]);
+    }
+    p.call(&c.k, call::CLOSE, &[At(handle)]);
+    c.start(4, 13, p);
+    c.run();
+    assert_eq!(parts.map(|at| c.k.r32(at)), [0, 0x20, 0x40]);
+    assert_eq!([c.k.r32(result), c.k.r32(result + 4)], [status::SUCCESS, 0x20]);
+    assert!(c.k.handles.is_empty());
+}
+
 #[test]
 fn calls_that_worked_say_so() {
     let mut c = Console::new();
@@ -857,6 +936,43 @@ fn older_updates_ask_for_the_fewest_pages_of_only_two() {
     let sizes = c.room(0x10);
     assert_eq!(answers(&mut c, &[(call::RESET_FEWEST_PAGES, &[Is(sizes), Is(sizes + 4), UNUSED, UNUSED])]), [status::SUCCESS]);
     assert!(c.k.r32(sizes) != 0 && c.k.r32(sizes + 4) != 0);
+}
+
+#[test]
+fn objects_can_be_asked_what_they_are_like() {
+    const DUE: i64 = -100_000;
+    let mut c = Console::new();
+    let handles: [u32; 5] = std::array::from_fn(|_| c.room(4));
+    let [event, mutant, semaphore, queue, timer] = handles;
+    let (due, out) = (c.room(8), c.room(0x60));
+    c.k.w64(due, DUE as u64);
+    let calls: [(u32, &[Arg]); 13] = [
+        (call::CREATE_EVENT, &[Is(event), Is(0), Is(1), Is(1)]),
+        (call::CREATE_MUTANT, &[Is(mutant), Is(0), Is(1)]),
+        (call::CREATE_SEMAPHORE, &[Is(semaphore), Is(0), Is(3), Is(7)]),
+        (call::CREATE_COMPLETION, &[Is(queue), Is(0), Is(0), Is(0)]),
+        (call::CREATE_TIMER, &[Is(timer), Is(0), Is(1)]),
+        (call::SET_COMPLETION, &[At(queue), Is(1), Is(2), Is(3), Is(4)]),
+        (call::NT_SET_TIMER, &[At(timer), Is(due), Is(0), Is(0), Is(0), Is(0), Is(0), Is(0)]),
+        (call::QUERY_EVENT, &[At(event), Is(out)]),
+        (call::QUERY_MUTANT, &[At(mutant), Is(out + 0x10)]),
+        (call::QUERY_SEMAPHORE, &[At(semaphore), Is(out + 0x20)]),
+        (call::QUERY_COMPLETION, &[At(queue), Is(out + 0x30)]),
+        (call::QUERY_TIMER, &[At(timer), Is(out + 0x40)]),
+        (call::QUERY_TIMER, &[At(event), Is(out + 0x50)]),
+    ];
+    let got = answers(&mut c, &calls);
+    assert_eq!(got[..12], [status::SUCCESS; 12]);
+    assert_eq!(got[12], status::OBJECT_TYPE_MISMATCH);
+    // It goes off by itself and is set.
+    assert_eq!([c.k.r32(out), c.k.r32(out + 4)], [1, 1]);
+    // It is taken, by the one that asks.
+    assert_eq!([c.k.r32(out + 0x10), c.k.r8(out + 0x14).into()], [0, 1]);
+    assert_eq!([c.k.r32(out + 0x20), c.k.r32(out + 0x24)], [3, 7]);
+    assert_eq!(c.k.r32(out + 0x30), 1);
+    let left = c.k.r64(out + 0x40) as i64;
+    assert!((0..=-DUE).contains(&left), "{left}");
+    assert_eq!(c.k.r8(out + 0x48), 0);
 }
 
 #[test]
@@ -1045,4 +1161,318 @@ fn what_an_obscured_key_locks_it_opens() {
     assert_ne!(c.k.bytes(obscured, 0x10), bytes[..0x10]);
     assert_ne!(c.k.bytes(locked, 0x20), bytes[0x10..]);
     assert_eq!(c.k.bytes(again, 0x20), bytes[0x10..]);
+}
+
+/// A blank drive that is gone after the test.
+fn blank_drive(test: &str, make: impl Fn(&Path, u64) -> std::io::Result<()>) -> (Folder, DiskImage) {
+    let folder = Folder::new(test);
+    let path = folder.0.join("drive.img");
+    make(&path, 8_000_000_000 / SECTOR as u64).unwrap();
+    let disk = DiskImage::open(&path, false).unwrap();
+    (folder, disk)
+}
+
+#[test]
+fn a_part_of_a_drive_can_be_used_before_it_is_formatted() {
+    const READ_AND_WRITE: u32 = 0xC010_0000;
+    const WAIT_QUIETLY: u32 = 0x20;
+    const DEVICE: u32 = 4;
+    const DIVISION: u32 = 0x7_0042;
+    const BOUNDS: u32 = 0x7_4004;
+    let (_folder, disk) = blank_drive("blank", DiskImage::create);
+    let mut c = Console::new();
+    c.k.machine.soc.hdd.unit.image = Some(disk);
+    let path = c.text("\\Device\\Harddisk0\\TitleURLCachePartition");
+    let (attributes, handle) = (c.room(0xC), c.room(4));
+    c.k.words(attributes, &[0, path, 0x40]);
+    let (result, kind, bounds, data) = (c.room(8), c.room(8), c.room(0x10), c.room(0x200));
+    c.k.fill(data, 0x200, 0xE5);
+    let answers = [c.room(4), c.room(4), c.room(4), c.room(4), c.room(4)];
+    let untouched = c.room(8);
+    c.k.words(untouched, &[1, 2]);
+    let mut p = Program::new();
+    p.call(&c.k, call::OPEN_FILE, &[Is(handle), Is(READ_AND_WRITE), Is(attributes), Is(result), Is(3), Is(WAIT_QUIETLY)]);
+    p.keep(answers[0]);
+    p.call(&c.k, call::VOLUME, &[At(handle), Is(result), Is(kind), Is(8), Is(DEVICE)]);
+    p.keep(answers[1]);
+    for (what, out, room, result, answer) in [(BOUNDS, bounds, 0x10, result, answers[2]), (DIVISION, 0, 0, untouched, answers[3])] {
+        // The last two are on the stack.
+        for (at, v) in [(0x54, out), (0x5C, room)] {
+            p.set(12, v);
+            p.store(12, at, 1);
+        }
+        p.call(&c.k, call::CONTROL, &[At(handle), Is(0), Is(0), Is(0), Is(result), Is(what), Is(0), Is(0)]);
+        p.keep(answer);
+    }
+    p.call(&c.k, call::WRITE_FILE, &[At(handle), Is(0), Is(0), Is(0), Is(result), Is(data), Is(0x200), Is(0)]);
+    p.keep(answers[4]);
+    p.call(&c.k, call::CLOSE, &[At(handle)]);
+    c.start(0, 13, p);
+    c.run();
+    assert_eq!(answers.map(|at| c.k.r32(at)), [0, 0, 0, status::DISK_CORRUPT, 0]);
+    assert_eq!([kind, bounds, bounds + 4, bounds + 8, bounds + 12].map(|at| c.k.r32(at)), [7, 1, 0x608_0000, 0, 0x200_0000]);
+    assert_eq!([untouched, untouched + 4].map(|at| c.k.r32(at)), [1, 2], "what does not work is only in the result");
+    let mut sector = [0; SECTOR];
+    c.k.machine.soc.hdd.unit.image.as_mut().unwrap().read(0x1_0608_0000 / SECTOR as u64, &mut sector).unwrap();
+    assert_eq!(sector, [0xE5; SECTOR]);
+}
+
+/// A disc with a game of two layers of `layer` blocks, which starts at block
+/// `start`. Behind it is more, which the drive does not show with it.
+fn game_disc(folder: &Folder, start: u32, layer: u32) -> Disc {
+    const FIRST: u32 = 0x3_0000;
+    const HASH: usize = 0x4CB;
+    let game = start as usize * BLOCK;
+    let mut image = vec![0; game + (2 * layer as usize + 10) * BLOCK];
+    image[game + 32 * BLOCK..][..MAGIC.len()].copy_from_slice(MAGIC);
+    let mut sector = [0; BLOCK];
+    for (at, v) in [(4, FIRST + start), (12, FIRST + start + layer - 1), (0x100, 0x30)] {
+        sector[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    sector[0x108..0x11C].fill(0xAB);
+    let hash = xe_crypto::sha1(&[&(HASH as u32).to_le_bytes(), &sector[..HASH]]);
+    sector[HASH..HASH + 20].copy_from_slice(&hash);
+    let path = folder.0.join(format!("{start}.iso"));
+    std::fs::write(&path, image).unwrap();
+    std::fs::write(path.with_extension("ss"), sector).unwrap();
+    Disc::open(&path).unwrap()
+}
+
+/// The dashboard asks both when it installs a game.
+#[test]
+fn the_disc_drive_tells_how_a_disc_is_laid_out() {
+    const READ: u32 = 0x8010_0000;
+    const WAIT_QUIETLY: u32 = 0x20;
+    const LAYOUT: u32 = 0x2_4090;
+    const FORMAT: u32 = 0x2_40A8;
+    const LAYER: u32 = 0x1010;
+    let folder = Folder::new("disc-layout");
+    for (start, kind, last) in [(0, 1, LAYER), (0x4100, 5, 0x10)] {
+        let mut c = Console::new();
+        c.k.machine.soc.dvd.unit.disc = Some(game_disc(&folder, start, LAYER));
+        let path = c.text("\\Device\\CdRom0");
+        let (attributes, handle, result) = (c.room(0xC), c.room(4), c.room(8));
+        c.k.words(attributes, &[0, path, 0x40]);
+        let (layout, format) = (c.room(0x28), c.room(0x10));
+        let answers = [c.room(4), c.room(4), c.room(4)];
+        let mut p = Program::new();
+        p.call(&c.k, call::OPEN_FILE, &[Is(handle), Is(READ), Is(attributes), Is(result), Is(3), Is(WAIT_QUIETLY)]);
+        p.keep(answers[0]);
+        for (what, out, room, answer) in [(LAYOUT, layout, 0x28, answers[1]), (FORMAT, format, 0x10, answers[2])] {
+            // The last two are on the stack.
+            for (at, v) in [(0x54, out), (0x5C, room)] {
+                p.set(12, v);
+                p.store(12, at, 1);
+            }
+            p.call(&c.k, call::CONTROL, &[At(handle), Is(0), Is(0), Is(0), Is(result), Is(what), Is(0), Is(0)]);
+            p.keep(answer);
+        }
+        c.start(0, 13, p);
+        c.run();
+        assert_eq!(answers.map(|at| c.k.r32(at)), [status::SUCCESS; 3]);
+        assert_eq!([0, 0xC, 0x10, 0x14].map(|i| c.k.r32(layout + i)), [0x30, LAYER, last, 0xABAB_ABAB]);
+        assert_eq!(c.k.r16(layout + 4), kind);
+        assert_eq!([0, 4, 8, 12].map(|i| c.k.r32(format + i)), [2, 2, 4, 0]);
+    }
+}
+
+#[test]
+fn the_disc_drive_checks_a_disc_that_is_mounted() {
+    const DISMOUNT: u32 = 0x3D;
+    const ASK: u32 = 0x4B;
+    const FORGET: u32 = 0x2_40E0;
+    const CHECK: u32 = 0x2_4080;
+    const KIND: u32 = 0x2_40CC;
+    const LAYOUT: u32 = 0x2_4090;
+    let folder = Folder::new("disc-check");
+    let mut c = Console::new();
+    c.k.machine.soc.dvd.unit.disc = Some(game_disc(&folder, 0, 20));
+    let (name, drive) = (c.text("\\Device\\CdRom0"), c.k.names["\\device\\cdrom0"]);
+    let kinds = [c.room(4), c.room(4), c.room(4)];
+    let kind = |at| (ASK, [KIND, drive, 0, 0, at, 4, 0]);
+    let send = |what| (ASK, [what, drive, 0, 0, 0, 0, 0]);
+    let dismount = (DISMOUNT, [name, 0, 0, 0, 0, 0, 0]);
+    let run = |c: &mut Console, calls: &[(u32, [u32; 7])]| {
+        let calls: Vec<_> = calls.iter().map(|(call, args)| (*call, args.map(Is))).collect();
+        answers(c, &calls.iter().map(|(call, args)| (*call, &args[..])).collect::<Vec<_>>())
+    };
+
+    c.k.open("\\Device\\CdRom0").unwrap();
+    let given = run(&mut c, &[kind(kinds[0]), send(FORGET), kind(kinds[1]), send(LAYOUT), dismount, dismount]);
+    assert_eq!(given, [0, 0, 0, status::NOT_CHECKED, 0, status::NOT_MOUNTED]);
+    c.k.open("\\Device\\CdRom0").unwrap();
+    assert_eq!(run(&mut c, &[kind(kinds[2]), send(LAYOUT)]), [0, 0]);
+    assert_eq!(kinds.map(|at| c.k.r32(at)), [3, 0, 3]);
+    assert_eq!(run(&mut c, &[send(FORGET), send(CHECK), send(LAYOUT)]), [0, 0, 0]);
+
+    c.k.machine.soc.dvd.unit.disc = None;
+    assert_eq!(run(&mut c, &[kind(kinds[0]), send(FORGET), send(CHECK), send(LAYOUT)]), [0, 0, status::NO_MEDIA, status::NOT_CHECKED]);
+    assert_eq!(c.k.r32(kinds[0]), 0);
+    let sense = c.room(18);
+    assert_eq!(run(&mut c, &[(ASK, [0x2_40E4, drive, 0, 0, sense, 18, 0])]), [0]);
+    assert_eq!(c.k.bytes(sense, 3), [0x70, 0, 5]);
+    assert!(c.k.open("\\Device\\CdRom0").is_ok(), "the drive is there without a disc");
+    assert_eq!(c.k.open("\\Device\\CdRom0\\").err(), Some(status::NO_MEDIA));
+}
+
+/// What a console answers without a hard drive.
+#[test]
+fn programs_are_told_why_there_is_no_file() {
+    let mut c = Console::new();
+    c.k.link("\\??\\D:", "\\Device\\Flash");
+    for (path, why) in [
+        ("\\Device\\Nope", status::OBJECT_NAME_NOT_FOUND),
+        ("\\Device\\Nope\\x", status::OBJECT_PATH_NOT_FOUND),
+        ("\\??\\Q:", status::OBJECT_NAME_NOT_FOUND),
+        ("\\??\\Q:\\x", status::OBJECT_PATH_NOT_FOUND),
+        ("\\Nope", status::OBJECT_NAME_NOT_FOUND),
+        ("\\Nope\\x", status::OBJECT_PATH_NOT_FOUND),
+        ("\\Device\\Harddisk0", status::OBJECT_TYPE_MISMATCH),
+        ("\\Device\\Harddisk0\\Nope\\x", status::OBJECT_PATH_NOT_FOUND),
+        ("\\Device\\Harddisk0\\Partition1\\x", status::NO_SUCH_DEVICE),
+        ("\\Device\\HddVdRom\\x", status::DEVICE_NOT_READY),
+        ("\\Device\\Mu0\\x", status::DEVICE_REMOVED),
+        ("\\??\\D:\\nope", status::OBJECT_NAME_NOT_FOUND),
+        ("\\??\\D:\\nope\\x", status::OBJECT_NAME_INVALID),
+    ] {
+        assert_eq!(c.k.open(path).err(), Some(why), "{path}");
+    }
+}
+
+#[test]
+fn programs_get_a_name_with_one_byte_for_each_letter() {
+    let mut c = Console::new();
+    let at = c.room(0x60);
+    c.k.put_entry(at, &Entry { name: "Caf\u{E9}".into(), about: About { unit: 1, ..About::default() } });
+    assert_eq!(c.k.r32(at + 0x3C), 4);
+    assert_eq!(c.k.bytes(at + 0x40, 5), b"Caf\xE9\0");
+}
+
+#[test]
+fn nothing_on_a_disc_can_be_opened_to_change_it() {
+    const NONE: u32 = 0x8010_0000;
+    let folder = Folder::new("disc-changes");
+    let mut c = Console::new();
+    c.k.machine.soc.dvd.unit.disc = Some(game_disc(&folder, 0, 20));
+    let mut open = |path: &str, access: u32, disposition: u32| {
+        let (name, attributes, handle, result) = (c.text(path), c.room(0xC), c.room(4), c.room(8));
+        c.k.words(attributes, &[0, name, 0x40]);
+        let mut p = Program::new();
+        // The last one is on the stack.
+        p.set(12, 0x20);
+        p.store(12, 0x54, 1);
+        let args = [handle, access, attributes, result, 0, 0x80, 3, disposition].map(Is);
+        p.call(&c.k, call::CREATE_FILE, &args);
+        p.keep(result);
+        c.start(0, 13, p);
+        c.run();
+        c.k.r32(result)
+    };
+    for changes in [0x4010_0000, 0x1010_0000, 0x10_0002, 0x10_0004, 0x10_0010, 0x10_0040, 0x10_0100, 0x11_0000, 0x14_0000] {
+        assert_eq!(open("\\Device\\CdRom0\\nope", changes, 1), status::ACCESS_DENIED, "{changes:#x}");
+    }
+    for (disposition, answer) in [0, 1, 2, 3, 4, 5].into_iter().zip([true, false, true, false, true, true]) {
+        let given = ["\\Device\\CdRom0\\nope", "\\Device\\Flash\\nope"].map(|path| open(path, NONE, disposition));
+        assert_eq!(given, [if answer { status::ACCESS_DENIED } else { status::OBJECT_NAME_NOT_FOUND }; 2], "{disposition}");
+    }
+}
+
+/// The answers are those of a console. xam puts the folder of a program in
+/// front of a name for which there is none.
+#[test]
+fn programs_can_ask_what_a_name_stands_for() {
+    const TRANSLATE: u32 = 0x113;
+    const DOS_DEVICES: u32 = 0xFFFF_FFFD;
+    let mut c = Console::new();
+    c.k.link("\\??\\D:", "\\Device\\Flash");
+    let mut ask = |root: u32, name: &str, room: u32| {
+        let (name, attributes, out, text) = (c.text(name), c.room(0xC), c.room(8), c.room(0x40));
+        c.k.words(attributes, &[root, name, 0x40]);
+        c.k.words(out, &[room, text]);
+        c.k.fill(text, 0x40, 0xEE);
+        let given = answers(&mut c, &[(TRANSLATE, &[Is(attributes), Is(out)])])[0];
+        let length = c.k.r16(out) as u32;
+        assert_eq!(c.k.bytes(text + length, 1), [0xEE], "no zero follows");
+        (given, String::from_utf8(c.k.bytes(text, length as usize)).unwrap())
+    };
+    for (name, path) in [
+        ("\\??\\d:\\X\\y", "\\Device\\Flash\\X\\y"),
+        ("\\??\\D:\\", "\\Device\\Flash"),
+        ("\\SystemRoot\\x.xex", "\\Device\\Flash\\x.xex"),
+        ("\\Device\\CdRom0\\", "\\Device\\CdRom0"),
+        ("\\Device\\Harddisk0\\Partition1\\x", "\\Device\\Harddisk0\\Partition1\\x"),
+        ("\\Device\\Mu0\\x", "\\Device\\Mu0\\x"),
+        ("\\??\\", "\\??"),
+    ] {
+        assert_eq!(ask(0, name, 0x40), (0, path.into()));
+    }
+    for (name, directory) in
+        [("\\??\\a.xex", "\\??"), ("\\Device\\Nope", "\\Device"), ("\\Device\\Harddisk0\\Nope\\x", "\\Device\\Harddisk0")]
+    {
+        assert_eq!(ask(0, name, 0x40), (status::OBJECT_NAME_NOT_FOUND, directory.into()));
+    }
+    assert_eq!(ask(DOS_DEVICES, "D:\\x", 0x40), (0, "\\Device\\Flash\\x".into()));
+    assert_eq!(ask(DOS_DEVICES, "a.xex", 0x40), (status::OBJECT_NAME_NOT_FOUND, String::new()));
+    assert_eq!(ask(0, "\\SystemRoot", 8), (0, "\\Device\\".into()));
+}
+
+#[test]
+fn a_disc_is_as_large_as_its_security_sector_says() {
+    const LAYER: u32 = 20;
+    let folder = Folder::new("disc-size");
+    let mut c = Console::new();
+    c.k.machine.soc.dvd.unit.disc = Some(game_disc(&folder, 0, LAYER));
+    let blocks = 2 * LAYER as usize;
+    assert_eq!(c.k.room("\\device\\cdrom0\\").map(|r| r.units), Ok(blocks as u64));
+    let whole = c.k.open("\\Device\\CdRom0").unwrap();
+    assert_eq!(whole.about.size, (blocks * BLOCK) as u64);
+    let data = c.k.read_file(&whole.data, &whole.about, 0, 50 * BLOCK).unwrap();
+    assert_eq!(data.len(), blocks * BLOCK);
+}
+
+#[test]
+fn programs_are_told_about_usb_drives_that_come_and_go() {
+    let (folder, disk) = blank_drive("news", DiskImage::create_usb);
+    let mut c = Console::new();
+    let told = c.room(0xC);
+    let [came, went] = [1, 2].map(|change| told + 4 * change);
+    // Keeps the change in the word with that number:
+    // slwi r12, r4, 2; stwx r4, r12, r11
+    let mut p = Program::new();
+    p.set(11, told);
+    p.code.extend([0x548C_103A, 0x7C8C_592E]);
+    let listener = c.code(&p.end());
+    let records = [c.room(0x20), c.room(0x20), c.room(0x20)];
+    let answers = [c.room(4), c.room(4), c.room(4)];
+    let next = |p: &mut Program, k: &Kernel, i: usize| {
+        p.call(k, call::NEXT_DRIVE, &[Is(records[i])]);
+        p.keep(answers[i]);
+    };
+    let mut p = Program::new();
+    p.call(&c.k, call::ON_DRIVES, &[Is(listener)]);
+    p.until(came, |_| ());
+    next(&mut p, &c.k, 0);
+    next(&mut p, &c.k, 1);
+    let asked = c.room(4);
+    p.put(asked, 1);
+    p.until(went, |_| ());
+    next(&mut p, &c.k, 2);
+    c.start(0, 13, p);
+    assert!(matches!(c.k.run(1_000_000, &[]), Stop::Limit));
+    c.k.machine.soc.usb.disks[0].image = Some(disk);
+    while c.k.r32(asked) == 0 {
+        assert!(matches!(c.k.run(100_000, &[]), Stop::Limit));
+    }
+    c.k.machine.soc.usb.disks[0].image = None;
+    c.run();
+    assert_eq!(answers.map(|at| c.k.r32(at)), [status::SUCCESS, status::NO_MORE_ENTRIES, status::SUCCESS]);
+    for (record, change) in [(records[0], 1), (records[2], 2)] {
+        assert_eq!(c.k.counted(record + 8), b"\\Device\\Mass0");
+        assert_eq!([c.k.r32(record + 0x10), c.k.r32(record + 0x14)], [change, 0x10]);
+    }
+    assert_eq!(c.k.open("\\Device\\Mass0").err(), Some(status::DEVICE_REMOVED));
+    // It can be plugged in again.
+    c.k.machine.soc.usb.disks[0].image = Some(DiskImage::open(&folder.0.join("drive.img"), false).unwrap());
+    c.k.notice_drives();
+    assert!(c.k.open("\\Device\\Mass0").is_ok());
 }

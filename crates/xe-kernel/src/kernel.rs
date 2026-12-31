@@ -19,10 +19,13 @@ use xe_machine::{CLOCK_IRQ, INSNS_PER_TICK, Machine, Stage, Stop, iic, phys, soc
 use xe_state::{State, bad};
 
 use crate::calls;
+use crate::drive::Drive;
+use crate::files::{Disc, Mounted, MountedDisc, PARTS};
 use crate::guest::latin;
 use crate::memory::{self, Memory, PAGE};
 use crate::modules::{Module, RECORD};
 use crate::objects::Object;
+use crate::plugs::Plugs;
 use crate::threads::{Cpu, Thread, Timer};
 use crate::update::Update;
 
@@ -196,6 +199,19 @@ pub struct Kernel {
     pub handles: BTreeMap<u32, u32>,
     pub names: BTreeMap<String, u32>,
     pub modules: Vec<Module>,
+    pub(crate) disc: Option<Disc>,
+    /// How many discs there have been in the drive.
+    pub(crate) discs: u32,
+    /// The files in each part of the drives, once somebody has asked for them.
+    pub(crate) drives: [Option<Drive>; PARTS.len()],
+    pub(crate) plugs: Plugs,
+    /// The names of the update's files by where on that they belong.
+    pub(crate) system_paths: BTreeMap<String, String>,
+    /// By the addresses of their devices.
+    pub(crate) packages: BTreeMap<u32, Mounted>,
+    pub(crate) installed: BTreeMap<u32, MountedDisc>,
+    /// What the title's drivers are to do, by address.
+    pub(crate) requests: BTreeMap<u32, calls::Request>,
     /// Opens the programs on Microsoft's discs. It is in no update: consoles
     /// make it from a value in their processor, so only a user who has one can
     /// bring it.
@@ -243,10 +259,10 @@ pub struct Kernel {
 // What is skipped is opened or made again by who starts the console, or is
 // dealt with in [`Kernel::save_state`].
 xe_state::state!(Kernel {
-    memory, cpus, threads, ended, timers, objects, handles, names, modules, fault, turns,
+    memory, cpus, threads, ended, timers, objects, handles, names, modules, disc, discs, drives, plugs, packages, installed, requests, fault, turns,
     reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop,
 } skip {
-    machine, update, game_key, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
+    machine, update, system_paths, game_key, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
     log, trace, calls, variables, short, posted, stubs,
 });
 
@@ -263,6 +279,7 @@ impl Kernel {
         let mut k = Kernel {
             machine,
             memory: Memory::default(),
+            system_paths: Kernel::system_paths(&update),
             update,
             cpus: Vec::new(),
             threads: BTreeMap::new(),
@@ -272,6 +289,13 @@ impl Kernel {
             handles: BTreeMap::new(),
             names: BTreeMap::new(),
             modules: Vec::new(),
+            disc: None,
+            discs: 0,
+            drives: Default::default(),
+            plugs: Plugs::default(),
+            packages: BTreeMap::new(),
+            installed: BTreeMap::new(),
+            requests: BTreeMap::new(),
             game_key: None,
             fault: None,
             turns: 0,
@@ -399,10 +423,12 @@ impl Kernel {
     }
 
     pub(crate) fn save_state(&mut self, w: &mut dyn io::Write) -> io::Result<()> {
+        self.settle_files().map_err(|e| io::Error::other(format!("the hard drive cannot be written to ({e:#x})")))?;
         self.machine.settle();
         self.update.version.save(w)?;
         self.layout()?.save(w)?;
         self.ticks().save(w)?;
+        self.disc_date().save(w)?;
         State::save(self, w)?;
         self.machine.save(w)
     }
@@ -418,12 +444,16 @@ impl Kernel {
             return Err(bad("made by another version"));
         }
         let ticks: u64 = xe_state::read(r)?;
+        let disc_date: Option<u64> = xe_state::read(r)?;
         State::load(self, r)?;
         self.machine.resume(r)?;
+        if self.disc_date() != disc_date {
+            return Err(bad("made with another disc"));
+        }
         self.earlier = ticks.wrapping_sub(self.machine.ticks);
         // Those that were kept last can be from after the state.
         self.devices.unkept = true;
-        Ok(())
+        if self.reopen_files() { Ok(()) } else { Err(bad("the hard drive has other volumes now")) }
     }
 
     /// Where programs find what they use of this kernel. They remember that, so
@@ -477,6 +507,7 @@ impl Kernel {
         let end = self.machine.icount.saturating_add(max);
         let until = self.machine.until;
         self.machine.until = until.min(self.machine.ticks.saturating_add(max.div_ceil(INSNS_PER_TICK)));
+        self.notice_drives();
         self.end_reservations();
         self.schedule();
         self.show_pending();
@@ -495,6 +526,7 @@ impl Kernel {
             }
         }
         self.machine.until = until;
+        self.remember_drives();
         stop
     }
 
@@ -663,6 +695,7 @@ impl Kernel {
                 iic::prio::CLOCK => {
                     self.tick();
                     calls::controller_turn(self);
+                    self.storage_turn();
                 }
                 // Another processor's program has interrupts on again.
                 iic::prio::IPI1 => {}

@@ -82,6 +82,7 @@ pub(crate) fn end_threads(k: &mut Kernel) {
         if let Out::Value(_) = k.wait(Vec::new(), false, false, Some(until)) {}
         return;
     }
+    k.forget_drivers();
     const TITLES: u32 = 0xF8;
     let handles: Vec<u32> = k.handles.keys().copied().filter(|h| h >> 24 == TITLES).collect();
     for h in handles {

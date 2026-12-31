@@ -1,7 +1,8 @@
 //! Loading programs and asking about them.
 
-use super::{TITLE_HANDLE, Table};
-use crate::kernel::{Kernel, Out, status};
+use super::{COMMAND_LINE, TITLE_HANDLE, Table};
+use crate::guest::latin;
+use crate::kernel::{Args, Kernel, Out, status};
 use crate::memory::{KERNEL, KERNEL_END};
 use crate::xex::header;
 
@@ -70,6 +71,16 @@ pub(super) const TABLE: Table = &[
         k.w32(a[2], found.unwrap_or(0));
         if found.is_some() { status::SUCCESS } else { missing }.into()
     }),
+    (0x199, "XexLoadImage", |k, a| {
+        // (path, flags, version, out). A title's library can have no path.
+        const TITLES: u32 = 1;
+        let mut path = k.string(a[0]);
+        k.note(format!("load {path}"));
+        if a[1] & TITLES != 0 && !path.contains('\\') {
+            path.insert_str(0, "GAME:\\");
+        }
+        k.load_library(&path, a[3])
+    }),
     // The title itself stays until its process has ended (observed), as other
     // threads can still run in it.
     (0x1A3, "XexUnloadTitleModules", |_, _| status::SUCCESS.into()),
@@ -84,6 +95,29 @@ pub(super) const TABLE: Table = &[
         Out::Nothing
     }),
     (0x1A9, "RtlImageNtHeader", |k, a| windows_header(k, a[0]).unwrap_or(0).into()),
+    (0x19B, "XexLoadImageHeaders", |k, a| {
+        // (path, out, room)
+        let path = latin(&k.counted(a[0]));
+        k.note(format!("look at {path}"));
+        let room = a[2] as usize;
+        let data = match k.read_path(&path, room.max(0x1000)) {
+            Ok(data) => data,
+            Err(e) => return e.into(),
+        };
+        let size = crate::xex::word(&data, HEADER_SIZE as usize).unwrap_or(0) as usize;
+        if !data.starts_with(MAGIC) {
+            return status::INVALID_IMAGE_FORMAT.into();
+        }
+        if size > room {
+            return status::BUFFER_TOO_SMALL.into();
+        }
+        let Some(header) = data.get(..size) else { return status::INVALID_IMAGE_FORMAT.into() };
+        k.write(a[1], header);
+        // In memory this is an address, and only in a file an offset (observed).
+        let security = k.r32(a[1] + SECURITY);
+        k.w32(a[1] + SECURITY, a[1] + security);
+        status::SUCCESS.into()
+    }),
     (0x1A4, "XexVerifyImageHeaders", |k, a| {
         // (header, its size): whether it is whole. Who signed it is not
         // looked at, as on consoles that run everything.
@@ -103,6 +137,7 @@ pub(super) const TABLE: Table = &[
         k.write(a[0] + KEY, &own);
         status::SUCCESS.into()
     }),
+    (0x198, "XexLoadExecutable", load_title),
     // Tells a debugger what was loaded in the meantime.
     (0x19F, "XexSendDeferredNotifications", |_, _| Out::Nothing),
     (0x344, "XexShimLock", |_, _| status::SUCCESS.into()),
@@ -121,6 +156,25 @@ fn windows_header(k: &mut Kernel, image: u32) -> Option<u32> {
     }
     let at = image.wrapping_add(k.r32(image.wrapping_add(AT)).swap_bytes());
     (k.bytes(at, 4) == b"PE\0\0").then_some(at)
+}
+
+fn load_title(k: &mut Kernel, a: &Args) -> Out {
+    let path = k.string(a[0]);
+    k.note(format!("load the title {path}"));
+    match k.load_image(&path) {
+        Ok(handle) => {
+            // Its name in quotes (observed).
+            let name = path.rsplit('\\').next().unwrap_or(&path);
+            let line = k.variable(COMMAND_LINE);
+            k.write(line, &[b"\"", name.as_bytes(), b"\"\0"].concat());
+            k.modules.iter_mut().filter(|m| m.handle == handle).for_each(|m| m.system = false);
+            let title = k.variable(TITLE_HANDLE);
+            k.w32(title, handle);
+            k.w32_opt(a[1], handle);
+            status::SUCCESS.into()
+        }
+        Err(e) => e.into(),
+    }
 }
 
 impl Kernel {

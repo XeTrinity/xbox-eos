@@ -3,7 +3,7 @@
 //!
 //! These are data and not closures, so that a saved state can have them.
 
-use crate::calls::Scopes;
+use crate::calls::{self, Reply, Scopes};
 use crate::kernel::Kernel;
 use crate::title::{self, Steps};
 use crate::unwind::{Left, Search};
@@ -19,6 +19,14 @@ pub(crate) enum After {
     /// Drop a reference to this object, or the last one there was.
     Release(u32),
     ReleaseLast(u32),
+    /// Give a program a message from this queue: where its first two words go,
+    /// and the others.
+    TakeMessage {
+        queue: u32,
+        first: u32,
+        second: u32,
+        block: u32,
+    },
     /// Go on with the end of the title.
     EndTitle(Steps),
     EndThreads,
@@ -40,6 +48,18 @@ pub(crate) enum After {
     Filtered(Scopes, u32),
     /// What is after `__finally` is done.
     Tidied(Scopes),
+    /// A driver has been given a request.
+    Asked {
+        request: u32,
+        waits: bool,
+        reply: Reply,
+    },
+    /// The wait for it is over. `answer` is what the driver returned.
+    Served {
+        request: u32,
+        answer: u32,
+        reply: Reply,
+    },
 }
 
 xe_state::state_enum!(After {
@@ -48,6 +68,7 @@ xe_state::state_enum!(After {
     Free(at),
     Release(at),
     ReleaseLast(at),
+    TakeMessage { queue, first, second, block },
     EndTitle(steps),
     EndThreads,
     Attached { handle, out },
@@ -56,6 +77,8 @@ xe_state::state_enum!(After {
     Left(left),
     Filtered(scopes, target),
     Tidied(scopes),
+    Asked { request, waits, reply },
+    Served { request, answer, reply },
 });
 
 impl After {
@@ -69,6 +92,10 @@ impl After {
             }
             After::Release(at) => k.release_object(at),
             After::ReleaseLast(at) => k.release_last(at),
+            After::TakeMessage { queue, first, second, block } => {
+                calls::take_message(k, queue, [first, second, block], value);
+                k.answer(value);
+            }
             After::EndTitle(steps) => k.go_through(steps),
             After::EndThreads => title::end_threads(k),
             After::Attached { handle, out } => k.attached(handle, out, value),
@@ -81,6 +108,8 @@ impl After {
             After::Left(left) => k.left(left, value),
             After::Filtered(scopes, target) => scopes.filtered(k, target, value),
             After::Tidied(scopes) => scopes.tidied(k),
+            After::Asked { request, waits, reply } => calls::asked(k, request, waits, reply, value),
+            After::Served { request, answer, reply } => calls::served(k, request, answer, reply),
         }
     }
 }

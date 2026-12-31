@@ -4,9 +4,10 @@
 //! on a disc that is made only for downloads. This one starts it, as the
 //! kernels of images made by xeBuild do. Signatures are not checked either.
 
-use crate::kernel::{Kernel, status};
+use crate::after::After;
+use crate::kernel::{Kernel, Out, status};
 use crate::memory::{Area, LARGE, PAGE, protect};
-use crate::xex::{Kind, Xex};
+use crate::xex::{Kind, Xex, flags, header};
 
 /// What the kernel is called where programs import from it, and the highest
 /// number that something in it has.
@@ -86,6 +87,15 @@ impl Kernel {
         sections.into_iter().find(|s| ea.wrapping_sub(s.start) < s.size).map(|s| s.kind == Kind::Data)
     }
 
+    /// Load a program from a path, without starting it. Returns its handle.
+    pub fn load_image(&mut self, path: &str) -> Result<u32, u32> {
+        // A name alone is one of the system's own.
+        let whole = if path.contains('\\') { self.on_drive(path.to_owned()) } else { format!("\\SystemRoot\\{path}") };
+        let data = self.read_path(&whole, usize::MAX)?;
+        let name = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+        self.load_program(&name, &data).inspect_err(|e| self.note(format!("{path} was not loaded: {e:#x}")))
+    }
+
     pub fn load_program(&mut self, name: &str, data: &[u8]) -> Result<u32, u32> {
         let xex = Xex::parse(data, self.game_key.as_ref()).map_err(|e| {
             self.note(format!("{name}: {e}"));
@@ -159,6 +169,32 @@ impl Kernel {
         Ok(())
     }
 
+    /// Load a library for a program that asked for it, and let it set itself
+    /// up. The handle goes to `out`.
+    pub fn load_library(&mut self, path: &str, out: u32) -> Out {
+        let name = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+        if name == KERNEL {
+            self.w32_opt(out, self.kernel_module);
+            return status::SUCCESS.into();
+        }
+        if let Some(m) = self.modules.iter_mut().find(|m| m.name == name) {
+            m.count += 1;
+            let handle = m.handle;
+            self.w32_opt(out, handle);
+            return status::SUCCESS.into();
+        }
+        let handle = match self.load_image(path) {
+            Ok(h) => h,
+            Err(e) => return e.into(),
+        };
+        let m = self.module(handle).unwrap();
+        let entry = m.xex.entry.filter(|_| m.xex.flags & flags::DLL != 0);
+        self.w32_opt(out, handle);
+        let Some(entry) = entry else { return status::SUCCESS.into() };
+        self.call(entry, &[handle, ATTACH, 0], After::Attached { handle, out });
+        Out::Nothing
+    }
+
     /// A library's entry has returned: 0 if it does not want to be loaded.
     pub(crate) fn attached(&mut self, handle: u32, out: u32, ok: u32) {
         self.answer(if ok != 0 { status::SUCCESS } else { status::UNSUCCESSFUL });
@@ -211,6 +247,29 @@ impl Kernel {
             }
         }
         0
+    }
+
+    /// Start the update's system layer: load it and call its entry on a
+    /// thread of the system.
+    pub fn start_system(&mut self) -> Result<(), String> {
+        if self.machine.soc.hdd.unit.image.is_some() {
+            crate::calls::has_hard_drive(self);
+        }
+        let failed = |k: &Kernel, e| format!("the system layer was not loaded ({e:#x}): {:?}", k.log.last());
+        let handle = self.load_image(SYSTEM).map_err(|e| failed(self, e))?;
+        let entry = self.module(handle).unwrap().xex.find(header::ENTRY).ok_or("the system layer has no entry")?;
+        let start =
+            crate::threads::Start { system: true, suspended: false, stack: 0x1_0000, pc: 0, args: [0, 0], cpu: 0, tls: Default::default() };
+        let kind = self.variable(crate::objects::types::THREAD);
+        let at = self.create_object(kind, crate::threads::THREAD_SIZE, crate::objects::Body::Plain).ok_or("no memory")?;
+        if !self.start_thread(at, start) {
+            return Err("no memory for the first thread".into());
+        }
+        let context = &mut self.thread(at).unwrap().context;
+        context.pc = entry as u64;
+        context.gpr[3..6].copy_from_slice(&[handle as u64, ATTACH as u64, 0]);
+        self.tidy();
+        Ok(())
     }
 }
 

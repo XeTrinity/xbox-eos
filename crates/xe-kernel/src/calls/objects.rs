@@ -66,6 +66,28 @@ pub(super) const TABLE: Table = &[
         k.w32(a[1], handle);
         status::SUCCESS.into()
     }),
+    (0x103, "ObCreateSymbolicLink", |k, a| {
+        let [link, target] = [a[0], a[1]].map(|s| latin(&k.counted(s)));
+        k.note(format!("{link} stands for {target}"));
+        if k.link(&link, &target) { status::SUCCESS } else { status::OBJECT_NAME_COLLISION }.into()
+    }),
+    (0x113, "ObTranslateSymbolicLink", |k, a| {
+        // (attributes, text {length, room, address}). Without room it gives the
+        // start of the path, and never a zero behind it (observed).
+        let Some((name, _)) = k.attributes(a[0]) else { return status::INVALID_PARAMETER.into() };
+        let text = k.r32(a[0] + 4);
+        let below_root = !k.counted(text).starts_with(b"\\");
+        let (path, answer) = match k.translate(&name) {
+            Ok(path) => (path, status::SUCCESS),
+            Err(_) if below_root => (String::new(), status::OBJECT_NAME_NOT_FOUND),
+            Err(directory) => (directory.to_owned(), status::OBJECT_NAME_NOT_FOUND),
+        };
+        let (room, at) = (k.r16(a[1] + 2) as usize, k.r32(a[1] + 4));
+        let path = &path.as_bytes()[..path.len().min(room)];
+        k.write(at, path);
+        k.w16(a[1], path.len() as u16);
+        answer.into()
+    }),
     (0x104, "ObDeleteSymbolicLink", |k, a| {
         let link = latin(&k.counted(a[0])).to_lowercase();
         match k.names.get(&link).copied() {
@@ -83,7 +105,7 @@ fn by_name(k: &mut Kernel, name: &str, kind: u32) -> Result<u32, u32> {
     let name = name.to_lowercase();
     let at = match k.names.get(&name) {
         Some(&at) => at,
-        None => return Err(status::OBJECT_NAME_NOT_FOUND),
+        None => *k.names.get(&k.resolve(&name).to_lowercase()).ok_or(status::OBJECT_NAME_NOT_FOUND)?,
     };
     if kind != 0 && k.objects[&at].kind != kind {
         let link = k.variable(types::LINK);

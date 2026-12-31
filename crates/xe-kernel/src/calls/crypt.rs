@@ -162,6 +162,12 @@ pub(super) const TABLE: Table = &[
         k.w32_opt(a[2], own as u32);
         true.into()
     }),
+    (0x2B2, "XeKeysGetMediaID", |k, a| {
+        // Of the disc in the drive.
+        let id = k.disc().ok().and_then(|d| d.volume.as_mut()?.media_id().ok()?);
+        k.write(a[0], &id.unwrap_or_default());
+        status::SUCCESS.into()
+    }),
     (0x246, "XeKeysGetConsoleID", |k, a| {
         // (out: the number, out: the same as text)
         if a[0] != 0 {

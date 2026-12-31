@@ -11,6 +11,8 @@ use xe_machine::smc::{RX_DATA, RX_STATUS, TX_DATA, TX_STATUS};
 use super::Table;
 use crate::after::After;
 use crate::kernel::{Kernel, Out, status};
+use crate::objects::Body;
+use crate::plugs::LISTENER;
 
 const ON_CONTROLLER: u32 = 0x27;
 const ON_POWER_DOWN: u32 = 0x2BD;
@@ -141,15 +143,44 @@ pub(super) const TABLE: Table = &[
     (0x2A5, "HalRegisterBackgroundModeTransitionCallback", |k, a| listen(k, 0x2A5, a[0])),
     (ON_POWER_DOWN, "HalRegisterXamPowerDownCallback", |k, a| listen(k, ON_POWER_DOWN, a[0])),
     (0x27D, "HalRegisterPowerDownCallback", |k, a| listen(k, 0x27D, a[0])),
+    (LISTENER, "DrvSetContentStorageCallback", |k, a| listen(k, LISTENER, a[0])),
     (0x28F, "DrvSetDeviceConfigChangeCallback", |k, a| listen(k, 0x28F, a[0])),
     (0x328, "DrvSetMicArrayStartCallback", |k, a| listen(k, 0x328, a[0])),
     (0x35B, "DrvSetAudioLatencyCallback", |k, a| listen(k, 0x35B, a[0])),
     (0x374, "UsbdNatalHubRegisterNotificationCallback", |k, a| listen(k, 0x374, a[0])),
+    (0x210, "DrvGetContentStorageNotification", |k, a| k.next_drive(a[0]).into()),
     (0x317, "HalGetNotedArgonErrors", |_, _| 0.into()),
     // Whether the power was lost: xam then does not start the dashboard
     // (observed).
     (0x2BA, "HalFinalizePowerLossRecovery", |_, _| 0.into()),
     (0x2A9, "HalNotifyAddRemoveBackgroundTask", |_, _| Out::Nothing),
+    (0x4B, "IoSynchronousDeviceIoControlRequest", |k, a| {
+        // (what to do, device, data, its size, out, room, out: how much)
+        const CALL_FOR_PACKAGE: u32 = 0x9_2000;
+        if a[0] == CALL_FOR_PACKAGE && k.with_package(a[1], |_, _| Ok(())).is_ok() {
+            // {function, its argument}: it writes a package's descriptor back
+            // (observed), as `StfsControlDevice` tells.
+            let (function, argument) = (k.r32(a[2]), k.r32(a[2] + 4));
+            k.call(function, &[argument], After::Nothing);
+            return status::SUCCESS.into();
+        }
+        let answer = match k.objects.get(&a[1]).map(|o| &o.body) {
+            Some(&Body::Absent(status)) => return status.into(),
+            Some(Body::DiscDrive) => ask_drive(k, a[0]),
+            Some(&Body::Part(part)) => super::volumes::ask_part(k, part, a[0]),
+            _ => None,
+        };
+        match answer {
+            Some(Ok(answer)) => {
+                let part = &answer[..answer.len().min(a[5] as usize)];
+                k.write(a[4], part);
+                k.w32_opt(a[6], part.len() as u32);
+                status::SUCCESS.into()
+            }
+            Some(Err(e)) => e.into(),
+            None => Out::Stop("this device cannot do that yet".into()),
+        }
+    }),
     // No music player, camera or other extra is plugged in. The results are
     // those of a console without them.
     (0x214, "MtpdGetCurrentDevices", |k, a| {
@@ -285,6 +316,79 @@ fn setting(id: (u16, u16), size: usize) -> Vec<u8> {
 /// A user's setting of 32 bits, if there is one.
 pub(super) fn user_setting(k: &Kernel, id: u16) -> Option<u32> {
     k.devices.settings.get(&(USER, id))?.as_slice().try_into().ok().map(u32::from_be_bytes)
+}
+
+/// What the disc drive can be asked for.
+mod drive {
+    pub const IS_READY: u32 = 0x2_4800;
+    pub const KIND: u32 = 0x2_40CC;
+    /// How the game on a disc is laid out.
+    pub const LAYOUT: u32 = 0x2_4090;
+    /// Asked before a game is installed. What the answer means is not known.
+    pub const FORMAT: u32 = 0x2_40A8;
+    /// Sent without data after a title asked for another disc. xam goes on with
+    /// the disc only if the drive accepts this.
+    pub const ACCEPT: u32 = 0x2_4080;
+    /// Before a title starts, xam sets something with each of these. What for
+    /// is not known; it makes no difference to what can be read.
+    pub const SET: [u32; 3] = [0x2_4084, 0x2_40C4, 0x2_40D0];
+    /// Sent without data when the disc may turn at its normal speed, and when
+    /// a title asks for another disc. Nothing turns here.
+    pub const SPIN: [u32; 2] = [0x2_4094, 0x2_4098];
+    /// Sent with a 1 when an installed game starts: the drive forgets what kind
+    /// of disc is in it.
+    pub const FORGET: u32 = 0x2_40E0;
+    /// Why the last command failed, as SCSI's REQUEST SENSE tells it. The
+    /// dashboard asks when it finds no disc.
+    pub const SENSE: u32 = 0x2_40E4;
+}
+
+/// Ask the disc drive for something. None if it is not known what that is.
+pub(super) fn ask_drive(k: &mut Kernel, what: u32) -> Option<Result<Vec<u8>, u32>> {
+    // For a disc of the second generation and one of the third.
+    const KINDS: [u32; 2] = [3, 4];
+    // The same for all of twelve discs of both.
+    const FORMAT: [u32; 4] = [2, 2, 4, 0];
+    // A command that the drive does not know, which is what a console answers
+    // with and without a disc. The dashboard looks for one that is scratched.
+    const SENSE: [u8; 18] = [0x70, 0, 5, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x24, 0, 0, 0, 0, 0];
+    let game = k.disc_game().map(|g| g.sector);
+    let disc = k.disc();
+    // Only of a disc that the drive has checked.
+    let third = disc.as_ref().ok().filter(|d| d.checked).map(|d| d.volume.as_ref().is_some_and(|v| v.third_generation()));
+    let answer = match what {
+        drive::IS_READY => disc.map(|_| Vec::new()),
+        what if what == drive::SPIN[0] => disc.map(|_| Vec::new()),
+        what if drive::SET.contains(&what) || drive::SPIN.contains(&what) => Ok(Vec::new()),
+        drive::KIND => Ok(third.map_or(0, |third| KINDS[third as usize]).to_be_bytes().to_vec()),
+        drive::FORMAT => Ok(FORMAT.map(u32::to_be_bytes).concat()),
+        drive::SENSE => Ok(SENSE.to_vec()),
+        drive::LAYOUT => third.zip(game).map(|(third, sector)| layout(&sector, third)).ok_or(status::NOT_CHECKED),
+        drive::ACCEPT => disc.and_then(|d| {
+            d.checked = game.is_some();
+            game.map(|_| Vec::new()).ok_or(status::UNRECOGNIZED_VOLUME)
+        }),
+        drive::FORGET => {
+            disc.into_iter().for_each(|d| d.checked = false);
+            Ok(Vec::new())
+        }
+        _ => Err(disc.err()?),
+    };
+    Some(answer)
+}
+
+/// {block of the tables of hashes, two words, blocks in the first layer and in
+/// the second, hash of the first table}, from a disc's security sector.
+/// Observed with twelve discs. The first of the two words tells the generations
+/// apart. The other differs a little each time the console is turned on, and
+/// what it means is not known.
+fn layout(sector: &[u8], third: bool) -> Vec<u8> {
+    const VARIES: u32 = 0x1EC;
+    let word = |at: usize| u32::from_be_bytes(*sector[at..].first_chunk().unwrap());
+    let layer = word(12).wrapping_sub(word(4)).wrapping_add(1);
+    let (kind, less) = if third { (0x5_0000, 0x1000) } else { (0x1_0000, 0) };
+    let words = [word(0x100), kind, VARIES, layer, layer.wrapping_sub(less)];
+    [words.map(u32::to_be_bytes).as_flattened(), &sector[0x108..0x11C]].concat()
 }
 
 /// Tell xam what the system controller has to say by itself, like that the tray

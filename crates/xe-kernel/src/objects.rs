@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 
 use crate::after::After;
 use crate::calls;
+use crate::files::File;
 use crate::kernel::{Kernel, status};
 use crate::threads::kind;
 
@@ -62,14 +63,20 @@ pub enum Body {
     /// All there is of it is in memory.
     #[default]
     Plain,
+    File(File),
     Link(String),
     /// A device that can answer nothing but this status.
     Absent(u32),
+    DiscDrive,
+    /// This part of a USB drive.
+    Part(usize),
+    /// A device whose driver a program brought.
+    Driven,
     /// Messages that wait for a thread: four words each.
     Completion(VecDeque<[u32; 4]>),
 }
 
-xe_state::state_enum!(Body { Plain, Link(to), Absent(status), Completion(messages) });
+xe_state::state_enum!(Body { Plain, File(file), Link(to), Absent(status), DiscDrive, Part(part), Driven, Completion(messages) });
 
 #[derive(Default)]
 pub struct Object {
@@ -118,12 +125,24 @@ impl Kernel {
         if n != 0 {
             return;
         }
+        if self.leave_driver(at, true, After::ReleaseLast(at)) {
+            return;
+        }
         let o = self.objects.remove(&at).unwrap();
         if let Some(name) = o.name {
             self.names.remove(&name);
         }
         self.timers.remove(&at);
         self.ended.remove(&at);
+        if let Body::File(File { data, port, device, .. }) = o.body {
+            self.leave(&data);
+            if let Some(device) = device {
+                self.release_object(device);
+            }
+            if let Some((queue, _)) = port {
+                self.release_object(queue);
+            }
+        }
         let delete = self.r32(kind + record::DELETE);
         if delete != 0 {
             self.call(delete, &[at], After::Free(at - HEADER));
@@ -178,7 +197,7 @@ impl Kernel {
         let close = self.r32(kind + record::CLOSE);
         if n == 0 && close != 0 {
             self.call(close, &[at], After::Release(at));
-        } else {
+        } else if n != 0 || !self.leave_driver(at, false, After::Release(at)) {
             self.release_object(at);
         }
         Ok(())
@@ -193,6 +212,14 @@ impl Kernel {
         match kind {
             Some(k) if self.objects.get(&at).is_none_or(|o| o.kind != k) => Err(status::OBJECT_TYPE_MISMATCH),
             _ => Ok(at),
+        }
+    }
+
+    pub fn file(&mut self, handle: u32) -> Result<(u32, &mut File), u32> {
+        let at = self.object(handle, None)?;
+        match self.objects.get_mut(&at).map(|o| &mut o.body) {
+            Some(Body::File(f)) => Ok((at, f)),
+            _ => Err(status::OBJECT_TYPE_MISMATCH),
         }
     }
 
