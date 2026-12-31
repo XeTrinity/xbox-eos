@@ -54,6 +54,8 @@ pub const IRQ: u64 = 13;
 
 pub const PAGE: usize = 0x200;
 pub const SPARE: usize = 0x10;
+/// Pages in a block, which can only be erased as a whole.
+const PAGES: usize = 0x20;
 
 /// Geometry bits of CONFIG for a 16 MB small-block part on the newer
 /// controller (libxenon: bits 17..18 = 1, bits 4..5 = 1, meta type 1).
@@ -102,8 +104,10 @@ impl Default for Sfcx {
 
 /// What the flash holds: logical bytes and per-page spare.
 pub struct Flash<'a> {
-    pub data: &'a [u8],
-    pub spare: &'a [[u8; SPARE]],
+    pub data: &'a mut [u8],
+    pub spare: &'a mut [[u8; SPARE]],
+    /// Set by every write and erase.
+    pub changed: &'a mut bool,
 }
 
 impl Flash<'_> {
@@ -118,6 +122,30 @@ impl Flash<'_> {
             Some(s) => out[PAGE..].copy_from_slice(s),
             None => out[PAGE..].fill(0xFF),
         }
+        true
+    }
+
+    /// Writing can only clear bits.
+    fn program(&mut self, page: usize, data: &[u8], spare: &[u8]) -> bool {
+        let off = page * PAGE;
+        let Some(old) = self.data.get_mut(off..off + PAGE) else { return false };
+        old.iter_mut().zip(data).for_each(|(o, n)| *o &= n);
+        if let Some(old) = self.spare.get_mut(page) {
+            old.iter_mut().zip(spare).for_each(|(o, n)| *o &= n);
+        }
+        *self.changed = true;
+        true
+    }
+
+    /// Erasing the block a page is in sets them all.
+    fn erase(&mut self, page: usize) -> bool {
+        let first = page - page % PAGES;
+        let Some(data) = self.data.get_mut(first * PAGE..(first + PAGES) * PAGE) else { return false };
+        data.fill(0xFF);
+        if let Some(spare) = self.spare.get_mut(first..first + PAGES) {
+            spare.fill([0xFF; SPARE]);
+        }
+        *self.changed = true;
         true
     }
 }
@@ -143,7 +171,7 @@ impl Sfcx {
 
     /// Write a register. Commands run against `flash` and may DMA into
     /// `ram`.
-    pub fn write(&mut self, addr: u64, v: u32, flash: &Flash, ram: &mut dyn Dma) {
+    pub fn write(&mut self, addr: u64, v: u32, flash: &mut Flash, ram: &mut dyn Dma) {
         match addr - BASE {
             CONFIG => self.config = (v & !0x0006_0030) | (self.config & 0x0006_0030),
             // Writing a status bit clears it (drivers write back what
@@ -164,7 +192,7 @@ impl Sfcx {
         (((self.config & CONFIG_DMA_LEN) >> 6) + 1) as usize
     }
 
-    fn command(&mut self, c: u32, flash: &Flash, ram: &mut dyn Dma) {
+    fn command(&mut self, c: u32, flash: &mut Flash, ram: &mut dyn Dma) {
         self.commands += 1;
         if self.log.len() < 4096 && c != cmd::PAGE_BUF_TO_REG && c != cmd::REG_TO_PAGE_BUF {
             self.log.push((c, self.address));
@@ -220,9 +248,34 @@ impl Sfcx {
                     }
                 }
             }
-            // Writes and erases are accepted and dropped: the user's dump
-            // stays untouched.
-            cmd::WRITE_PAGE_TO_PHY | cmd::BLOCK_ERASE | cmd::DMA_RAM_TO_PHY | cmd::UNLOCK_0 | cmd::UNLOCK_1 => {}
+            cmd::WRITE_PAGE_TO_PHY => {
+                if !flash.program(page, &self.buf[..PAGE], &self.buf[PAGE..]) {
+                    self.status |= STATUS_ADDR_ER;
+                }
+            }
+            cmd::DMA_RAM_TO_PHY => {
+                for i in 0..self.dma_pages() {
+                    let d = (self.dphys as usize & 0x1FFF_FFFF) + i * PAGE;
+                    let m = (self.mphys as usize & 0x1FFF_FFFF) + i * SPARE;
+                    let mut b = [0xFF; PAGE + SPARE];
+                    if let Some(src) = ram.get(d..d + PAGE) {
+                        b[..PAGE].copy_from_slice(src);
+                    }
+                    if let Some(src) = ram.get(m..m + SPARE) {
+                        b[PAGE..].copy_from_slice(src);
+                    }
+                    if !flash.program(page + i, &b[..PAGE], &b[PAGE..]) {
+                        self.status |= STATUS_ADDR_ER;
+                    }
+                }
+            }
+            cmd::BLOCK_ERASE => {
+                let erased = flash.erase(page);
+                if !erased {
+                    self.status |= STATUS_ADDR_ER;
+                }
+            }
+            // The unlock sequence before a write or an erase, too.
             _ => {}
         }
         self.status |= STATUS_PIN_BY_N;
@@ -243,25 +296,60 @@ mod tests {
     fn logical_read_through_data_register() {
         let mut data = vec![0u8; PAGE * 4];
         data[PAGE..PAGE + 4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-        let spare = vec![[0x11u8; SPARE]; 4];
-        let flash = Flash { data: &data, spare: &spare };
+        let mut spare = vec![[0x11u8; SPARE]; 4];
+        let mut flash = Flash { data: &mut data, spare: &mut spare, changed: &mut false };
         let mut ram = vec![0u8; 0x10000];
         let mut s = Sfcx::default();
-        s.write(BASE + ADDRESS, PAGE as u32, &flash, &mut ram);
-        s.write(BASE + COMMAND, cmd::LOG_PAGE_TO_BUF, &flash, &mut ram);
+        s.write(BASE + ADDRESS, PAGE as u32, &mut flash, &mut ram);
+        s.write(BASE + COMMAND, cmd::LOG_PAGE_TO_BUF, &mut flash, &mut ram);
         assert_eq!(s.read(BASE + STATUS) & STATUS_BUSY, 0);
-        s.write(BASE + ADDRESS, 0, &flash, &mut ram);
-        s.write(BASE + COMMAND, cmd::PAGE_BUF_TO_REG, &flash, &mut ram);
+        s.write(BASE + ADDRESS, 0, &mut flash, &mut ram);
+        s.write(BASE + COMMAND, cmd::PAGE_BUF_TO_REG, &mut flash, &mut ram);
         assert_eq!(s.read(BASE + DATA).to_le_bytes(), [0xDE, 0xAD, 0xBE, 0xEF]);
         // DMA two pages with their spare.
-        s.write(BASE + CONFIG, 1 << 6, &flash, &mut ram);
-        s.write(BASE + ADDRESS, PAGE as u32, &flash, &mut ram);
-        s.write(BASE + DPHYSADDR, 0x1000, &flash, &mut ram);
-        s.write(BASE + MPHYSADDR, 0x3000, &flash, &mut ram);
-        s.write(BASE + COMMAND, cmd::DMA_PHY_TO_RAM, &flash, &mut ram);
+        s.write(BASE + CONFIG, 1 << 6, &mut flash, &mut ram);
+        s.write(BASE + ADDRESS, PAGE as u32, &mut flash, &mut ram);
+        s.write(BASE + DPHYSADDR, 0x1000, &mut flash, &mut ram);
+        s.write(BASE + MPHYSADDR, 0x3000, &mut flash, &mut ram);
+        s.write(BASE + COMMAND, cmd::DMA_PHY_TO_RAM, &mut flash, &mut ram);
         assert_eq!(&ram[0x1000..0x1004], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(ram[0x3000], 0x11);
         assert_eq!(ram[0x3010], 0x11);
         assert_eq!(s.read(BASE + CONFIG) & 0x0006_0030, CONFIG_16MB_SMALL_BLOCK, "geometry is read-only");
+    }
+
+    #[test]
+    fn a_block_can_be_erased_and_written_anew() {
+        let mut data = vec![0x0F; 3 * PAGES * PAGE];
+        let mut spare = vec![[0x22; SPARE]; 3 * PAGES];
+        let mut changed = false;
+        let mut ram = vec![0u8; 0x4000];
+        ram[0x1000..0x1000 + 2 * PAGE].fill(0x3C);
+        ram[0x3000..0x3000 + 2 * SPARE].fill(0x77);
+        let mut s = Sfcx::default();
+        let mut go = |s: &mut Sfcx, command: u32, page: usize| {
+            let mut flash = Flash { data: &mut data, spare: &mut spare, changed: &mut changed };
+            for (register, v) in [
+                (CONFIG, 1 << 6),
+                (DPHYSADDR, 0x1000),
+                (MPHYSADDR, 0x3000),
+                (ADDRESS, (page * PAGE) as u32),
+                (COMMAND, cmd::UNLOCK_0),
+                (COMMAND, cmd::UNLOCK_1),
+                (COMMAND, command),
+            ] {
+                s.write(BASE + register, v, &mut flash, &mut ram);
+            }
+        };
+        go(&mut s, cmd::DMA_RAM_TO_PHY, 1);
+        go(&mut s, cmd::BLOCK_ERASE, PAGES + 5);
+        go(&mut s, cmd::DMA_RAM_TO_PHY, PAGES + 1);
+        assert_eq!(s.read(BASE + STATUS) & STATUS_ADDR_ER, 0);
+        go(&mut s, cmd::BLOCK_ERASE, 3 * PAGES);
+        assert_ne!(s.read(BASE + STATUS) & STATUS_ADDR_ER, 0, "there is no such block");
+        let seen = [0, 1, 2, 3, PAGES, PAGES + 1, PAGES + 2, PAGES + 3, 2 * PAGES].map(|p| (data[p * PAGE], spare[p][0]));
+        let (old, over, erased, new) = ((0x0F, 0x22), (0x0C, 0x22), (0xFF, 0xFF), (0x3C, 0x77));
+        assert_eq!(seen, [old, over, over, old, erased, new, new, erased, old]);
+        assert!(changed);
     }
 }

@@ -7,8 +7,7 @@
 //! the host bridge has revision [`BRIDGE_REVISION`] or later.
 //!
 //! Model: commands complete instantly. The chip ends where the image does, so
-//! the console finds its system and no room for the user's own files. Writes
-//! last as long as the machine.
+//! the console finds its system and no room for the user's own files.
 
 use crate::dma::Dma;
 pub use crate::sfcx::{BASE, IRQ, SIZE};

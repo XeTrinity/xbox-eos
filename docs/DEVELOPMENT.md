@@ -162,9 +162,10 @@ was. The start of the file has all options and tells how to describe a scene.
 - **Mouse:** the menus are found by what they draw. That was checked with dashboards 9199, 12416, 12625,
   13599, 13604, 14719, 15574, 16202, 17511 and 17559. Pages with a layout of their own only have the
   buttons, such as the tabs in the network settings.
-- **Cable:** a console with a NAND dump has a composite and S-Video cable, so its picture has 480 lines.
-  With HDMI the real kernel waits forever for a chip that is missing here. It does work with VGA, up to
-  1080p, but nothing lets you choose that.
+- **Cable:** a console with a NAND dump has a VGA cable. With HDMI the real kernel does not start, and
+  we do not know what it waits for. The picture starts at 1280x720, and the dashboard's settings go up to 1080p.
+- **System updates** that a console with a NAND dump installs are gone at its next start, since burnt
+  fuses are not kept.
 - **Drives:** both kernels notice USB drives that come and go, but the launcher and the console window
   only change drives while the console is off. A real kernel does not notice a hard drive that comes or
   goes, and neither does ours. Drives that the console formatted as a USB storage device, with its

@@ -28,6 +28,10 @@ pub const IRQ: u64 = 3;
 const POWER_BUTTON: u8 = 0x11;
 pub const EJECT_BUTTON: u8 = 0x12;
 
+/// The kernel takes this for a VGA cable (observed). With HDMI, the other one
+/// tried with a picture of up to 1080 lines, it does not start.
+const VGA_CABLE: u8 = 0x5B;
+
 /// The power LED is to be off, whatever the SMC would show (libxenon).
 const LED_OFF: u8 = 3;
 
@@ -256,7 +260,7 @@ impl Smc {
             // board), 8.8 fixed point around 45 C.
             0x07 => self.reply(&[0x07, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D]),
             0x0A => self.reply(&[0x0A, self.tray.state]),
-            0x0F => self.reply(&[0x0F, 0x54]),
+            0x0F => self.reply(&[0x0F, VGA_CABLE]),
             0x11 => self.reply(&[0x11, 0x00]),
             0x12 => self.reply(&[0x12, 0x41, 0x02, 0x03]),
             0x16 => self.reply(&[0x16, 0x0F]),

@@ -243,8 +243,27 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   ends after 48 MB, which the kernel accepts: it makes no storage of less than
   0x18_0000 blocks (768 MB, 0x8008_EC08), and storage settings show only the hard
   drive.
-- **Writes** change the machine's copy and saved states, never the file. Console
-  settings changed in the dashboard are gone at the next power-on.
+
+## What the console writes to its flash (kernels 17511 and 17559)
+
+- **Settings** are a record of 0x800 bytes. At each change the console adds a new
+  copy, in the next free place. On raw NAND its pages have block type 0x31, and
+  the block with the highest sequence number in its spare bytes is the newest. On
+  eMMC each copy has a block of its own. The sectors at 0x2FE_8000 and 0x2FE_C000
+  tell by turns where the newest is: a SHA-1 of the rest, a version at 0x18, then
+  block and size of the file system (type 0x30), the settings (0x31) and more.
+- **Screen.** The width and height for a VGA screen are at 0x164 of that record.
+  Zero or 640x480 is a console that was never on one. It asks the SMC for the
+  cable with message 0x0F: 0x54 is composite and S-Video with 480 lines, 0x5B VGA.
+  With HDMI (0x1C, 0x1E, 0x1F) it does not start: 17559 stops at POST 0x6A,
+  before it draws. What it waits for there is not known; it has not asked for an
+  HDMI chip by then.
+- **Where it goes.** The dump stays as it is, and `xe-boot/src/flash.rs` keeps what
+  is different for the next start. **Tradeoff:** not after a change to the
+  programs that start the console. That is a system update, which also burns
+  fuses, and those are not kept.
+- An image made for a glitch chip writes a file and a new list of files at its
+  first start.
 
 ## Drives (kernel 17511)
 

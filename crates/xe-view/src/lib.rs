@@ -40,8 +40,8 @@ It starts your console as the launcher has set it up. Options for this once:
   --hdd FILE           with this hard drive
   --usb FILE           with this USB drive, twice for two. With either of these
                        the USB drives in the settings are left out
-  --hdd-scratch        and leave the drives' files as they are, and keep what the
-                       console writes in saved states
+  --hdd-scratch        and leave the files of the drives and the console's settings
+                       as they are, and keep what it writes in saved states
   --fast-drives        with drives quicker than real ones, for shorter loads
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE

@@ -99,6 +99,10 @@ These need an image made for a console with a glitch chip (RGH).
 
 ## Your files
 
+Your NAND backup is never written to. What your console changes, such as its settings, is kept in your
+`user` folder in a `console-settings-….bin` for each backup. Delete it while the console is off to have
+the console as it is in the backup. A system update that the console installs does not last.
+
 Removing a console deletes nothing: its files stay in your `user` folder, with `-old-1` in their
 names. System updates are in its folder `updates`, and you can delete them on the console setup page. To
 take everything with you, make a folder called `user` next to the program, and it is kept

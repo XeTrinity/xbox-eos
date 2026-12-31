@@ -7,11 +7,52 @@ use std::path::{Path, PathBuf};
 use xe_kernel::{kernel::Kernel, update::Update};
 use xe_machine::{Machine, Stop};
 
+use crate::flash::Kept;
+
 pub enum Console {
     /// Starts from a NAND dump and runs the kernel in it.
-    Nand(Box<Machine>),
+    Nand(Box<Dumped>),
     /// Starts from a system update, with our own kernel.
     Update(Box<Updated>),
+}
+
+pub struct Dumped {
+    machine: Machine,
+    kept: Kept,
+    /// The console has changed its flash since that was last saved.
+    unsaved: bool,
+}
+
+impl Dumped {
+    pub(crate) fn new(machine: Machine, kept: Kept) -> Dumped {
+        Dumped { machine, kept, unsaved: false }
+    }
+
+    fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
+        let stop = self.machine.run(max, breakpoints);
+        let changed = std::mem::take(&mut self.machine.soc.nand_changed);
+        self.unsaved |= changed;
+        // A record takes the console a few writes.
+        if self.unsaved && (!changed || matches!(stop, Stop::Power(_))) {
+            self.save();
+        }
+        stop
+    }
+
+    fn save(&mut self) {
+        self.unsaved = false;
+        if let Err(e) = self.kept.save(&self.machine.soc) {
+            eprintln!("the console's settings are not kept: {e}");
+        }
+    }
+}
+
+impl Drop for Dumped {
+    fn drop(&mut self) {
+        if self.unsaved || self.machine.soc.nand_changed {
+            self.save();
+        }
+    }
 }
 
 pub struct Updated {
@@ -65,14 +106,14 @@ impl Console {
     /// As [`Machine::run`].
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         match self {
-            Console::Nand(m) => m.run(max, breakpoints),
+            Console::Nand(d) => d.run(max, breakpoints),
             Console::Update(u) => u.run(max, breakpoints),
         }
     }
 
     pub fn save_file(&mut self, path: &Path) -> io::Result<()> {
         match self {
-            Console::Nand(m) => m.save_file(path),
+            Console::Nand(d) => d.machine.save_file(path),
             Console::Update(u) => u.kernel.save_file(path),
         }
     }
@@ -80,7 +121,7 @@ impl Console {
     /// As [`Machine::load_file`].
     pub fn load_file(&mut self, path: &Path) -> io::Result<()> {
         match self {
-            Console::Nand(m) => m.load_file(path),
+            Console::Nand(d) => d.machine.load_file(path),
             Console::Update(u) => {
                 u.kernel.load_file(path)?;
                 u.started = !u.kernel.modules.is_empty();
@@ -102,7 +143,7 @@ impl Deref for Console {
     type Target = Machine;
     fn deref(&self) -> &Machine {
         match self {
-            Console::Nand(m) => m,
+            Console::Nand(d) => &d.machine,
             Console::Update(u) => &u.kernel.machine,
         }
     }
@@ -111,7 +152,7 @@ impl Deref for Console {
 impl DerefMut for Console {
     fn deref_mut(&mut self) -> &mut Machine {
         match self {
-            Console::Nand(m) => m,
+            Console::Nand(d) => &mut d.machine,
             Console::Update(u) => &mut u.kernel.machine,
         }
     }

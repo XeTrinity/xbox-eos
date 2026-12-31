@@ -158,6 +158,8 @@ pub struct Soc {
     pub dvd: crate::ata::Port<crate::dvd::Dvd>,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
+    /// The console has written to its flash since this was last cleared.
+    pub nand_changed: bool,
     pub code: crate::code::CodeMap,
 }
 
@@ -200,6 +202,7 @@ impl Soc {
             hdd: crate::ata::Port::new(Default::default()),
             dvd: crate::ata::Port::new(Default::default()),
             nand_spare: Vec::new(),
+            nand_changed: false,
             code: Default::default(),
         };
         s.init_status();
@@ -435,7 +438,9 @@ impl Soc {
             let offset = addr - crate::emmc::BASE;
             let value = if write {
                 let v = u32::from_le_bytes(data.try_into().unwrap());
+                let written = emmc.written_bytes;
                 emmc.write(offset, v, &mut self.nand, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
+                self.nand_changed |= emmc.written_bytes != written;
                 v
             } else {
                 let v = emmc.read(offset);
@@ -454,8 +459,8 @@ impl Soc {
         if crate::sfcx::Sfcx::handles(addr) && size == 4 {
             let value = if write {
                 let v = u32::from_le_bytes(data.try_into().unwrap());
-                let flash = crate::sfcx::Flash { data: &self.nand, spare: &self.nand_spare };
-                self.sfcx.write(addr, v, &flash, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
+                let mut flash = crate::sfcx::Flash { data: &mut self.nand, spare: &mut self.nand_spare, changed: &mut self.nand_changed };
+                self.sfcx.write(addr, v, &mut flash, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
                 v
             } else {
                 let v = self.sfcx.read(addr);
@@ -850,4 +855,4 @@ impl Bus for Soc {
 
 xe_state::state!(Soc {
     rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, emmc, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, code,
-} skip { strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });
+} skip { nand_changed, strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

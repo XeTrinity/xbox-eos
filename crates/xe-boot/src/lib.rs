@@ -9,6 +9,7 @@ pub mod cache;
 pub mod console;
 pub mod controls;
 pub mod drives;
+mod flash;
 pub mod games;
 pub mod settings;
 pub mod setup;
@@ -21,7 +22,7 @@ use xe_machine::disk_image::{DiskImage, Kind};
 use xe_machine::{Machine, Soc, disc::Disc, fuses, usb::DISKS};
 use xe_nand::{Keys, Nand};
 
-use console::{Console, Updated};
+use console::{Console, Dumped, Updated};
 
 /// Where the user's files are. Defaults match the repo's gitignored
 /// `user/` folder.
@@ -33,7 +34,8 @@ pub struct BootConfig {
     /// Microsoft's system update, to start with our own kernel from that. The
     /// NAND dump and the fuses are not used then, nor most of the keys.
     pub update: Option<PathBuf>,
-    /// With an update: a file that keeps the console's settings.
+    /// A file that keeps the console's settings. With a NAND dump it is one
+    /// beside it, whose name also has an ID of the dump.
     pub settings: Option<PathBuf>,
     /// Stop on accesses to devices that are not modeled (off: log them
     /// and read zero).
@@ -46,7 +48,8 @@ pub struct BootConfig {
     pub hdd: Option<PathBuf>,
     /// USB drives made by [`DiskImage::create_usb`], up to [`DISKS`].
     pub usb: Vec<PathBuf>,
-    /// Keep the drives' files as they are; writes last as long as the machine.
+    /// Keep the files of the drives and the settings as they are; writes last
+    /// as long as the machine.
     pub hdd_scratch: bool,
     /// The disc in the drive: a file of 2048 byte blocks, only ever read.
     pub disc: Option<PathBuf>,
@@ -250,6 +253,7 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
     }
+    let kept = flash::Kept::start(n.image, &n.header, cfg.settings.as_deref(), !cfg.hdd_scratch, &mut soc, &mut notes)?;
     let mut m = Machine::new(soc);
     let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
     let key = cb.key.ok_or("CB has no key")?;
@@ -258,7 +262,7 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
     xe_machine::hle::glitch_cb_b_check(&mut m, dec);
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
-    Ok(Prepared { machine: Console::Nand(Box::new(m)), notes, chain })
+    Ok(Prepared { machine: Console::Nand(Box::new(Dumped::new(m, kept))), notes, chain })
 }
 
 /// Connect the drives and put the disc in.

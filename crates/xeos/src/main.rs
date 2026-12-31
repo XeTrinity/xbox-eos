@@ -31,9 +31,9 @@ USAGE:
                       [--hdd FILE] [--usb FILE]... [--hdd-scratch]
                       [--disc FILE.iso] [--fast-drives]
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
-                      [--frames DIR [--every N]]
+                      [--frames DIR [--every N]] [--settings FILE]
                       run the NAND boot chain from CB until it stops
-  xeos boot --update FILE.zip [--settings FILE] ...
+  xeos boot --update FILE.zip ...
                       start with our own kernel from Microsoft's system update
                       for USB sticks, without a NAND dump and fuses
   xeos disk create FILE [--gb N]
@@ -56,10 +56,11 @@ USAGE:
 time. Runs from power-on only repeat exactly with the same --rtc.
 --eject turns the console on with the eject button instead of the power button.
 --usb plugs in a USB drive, twice for two.
---hdd-scratch leaves the drives' files as they are: what the console writes lasts
-until the end of the run (and goes into --save states).
+--hdd-scratch leaves the files of the drives and of --settings as they are: what
+the console writes lasts until the end of the run (and goes into --save states).
 --fast-drives makes the disc and the drives quicker than real ones.
 --settings keeps the console's settings, such as its language, for the next run.
+With a NAND dump they go into a file beside FILE that is for that dump alone.
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch and --interpret run every instruction in the
