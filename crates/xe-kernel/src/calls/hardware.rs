@@ -259,6 +259,13 @@ impl Kernel {
         std::mem::take(&mut self.devices.unkept).then(|| self.devices.settings.iter().flat_map(one).collect())
     }
 
+    /// Whether someone went through the first setup, which leaves this (observed).
+    pub(crate) fn is_set_up(&self) -> bool {
+        const FLAGS: u16 = 12;
+        const DONE: u32 = 0x40;
+        user_setting(self, FLAGS).is_some_and(|flags| flags & DONE != 0)
+    }
+
     /// Start with settings that were kept. What is damaged is left out.
     pub fn use_settings(&mut self, mut kept: &[u8]) {
         while let Some((head, rest)) = kept.split_first_chunk::<6>() {

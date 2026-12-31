@@ -16,6 +16,7 @@ use crate::package::{self, Package};
 use crate::plugs::disk;
 use crate::storage::{Res, Row, Storage, name_bytes};
 use crate::update::Update;
+use crate::xex;
 
 /// Names that stand for others from the start.
 const LINKS: [(&str, &str); 1] = [("\\systemroot", "\\Device\\Flash")];
@@ -332,13 +333,21 @@ pub struct Disc {
     id: [u8; 20],
     /// None if it is no disc of a game.
     pub volume: Option<Volume>,
+    /// Those its game is for, if it could be read: [`xex::regions`].
+    pub regions: Option<u32>,
     mounted: bool,
     /// Whether the drive knows what kind of disc it is.
     pub checked: bool,
 }
 
 // The volume is opened again; see [`Kernel::reopen_files`].
-xe_state::state!(Disc { number, id, mounted, checked } skip { volume });
+xe_state::state!(Disc { number, id, regions, mounted, checked } skip { volume });
+
+/// The regions that the game on a disc is for.
+fn disc_regions(volume: &mut Volume) -> Option<u32> {
+    let [block, _] = volume.find("default.xex").ok()??;
+    xex::regions(|at, size| volume.read_part(block, at as u64, size).ok())
+}
 
 fn open_volume(path: &std::path::Path) -> Option<Volume> {
     Volume::open(path).ok().flatten().filter(|v| !v.original_xbox())
@@ -436,17 +445,27 @@ impl Kernel {
         }
     }
 
+    /// Whether a path is that of one of the system's own files.
+    pub(crate) fn is_systems(&self, path: &str) -> bool {
+        let path = self.resolve(path).to_lowercase();
+        [SYSTEM, FLASH].iter().any(|device| inside(&path, device).is_some())
+    }
+
     /// The disc in the drive, if there is one and the tray is closed.
     pub fn disc(&mut self) -> Result<&mut Disc, u32> {
         let closed = self.machine.soc.smc.tray.state == CLOSED;
         let Some(disc) = self.machine.soc.dvd.unit.disc.as_ref().filter(|_| closed) else {
-            self.disc = None;
+            if self.disc.take().is_some() {
+                self.fit_disc();
+            }
             return Err(status::NO_MEDIA);
         };
         if self.disc.as_ref().is_none_or(|d| d.id != disc.id) {
             self.discs += 1;
-            let volume = open_volume(&disc.path);
-            self.disc = Some(Disc { number: self.discs, id: disc.id, volume, mounted: false, checked: false });
+            let (id, mut volume) = (disc.id, open_volume(&disc.path));
+            let regions = volume.as_mut().and_then(disc_regions);
+            self.disc = Some(Disc { number: self.discs, id, volume, regions, mounted: false, checked: false });
+            self.fit_disc();
         }
         Ok(self.disc.as_mut().unwrap())
     }

@@ -105,6 +105,17 @@ pub struct Xex {
 // With the image, since the file it comes from can be gone by then.
 xe_state::state!(Xex { header, image, base, flags, entry, sections, libraries, exports });
 
+/// The regions that a program is made for, a bit for each. `read` has bytes of its
+/// file from an offset. The Xenia project lists them (`xex2_info.h`): North
+/// America has the lowest byte, Asia the next one with Japan as 0x100, and PAL the
+/// one after that with Australia as 0x1_0000.
+pub fn regions(mut read: impl FnMut(usize, usize) -> Option<Vec<u8>>) -> Option<u32> {
+    const REGIONS: usize = 0x178;
+    let start = read(0, 0x14).filter(|s| s.starts_with(b"XEX2"))?;
+    let security = word(&start, 0x10).ok()? as usize;
+    word(&read(security + REGIONS, 4)?, 0).ok()
+}
+
 impl Xex {
     pub fn parse(file: &[u8]) -> R<Self> {
         if file.get(..4) != Some(b"XEX2") {
@@ -137,13 +148,9 @@ impl Xex {
         find(&self.header, id).ok().flatten()
     }
 
-    /// The regions it is made for, a bit for each. The Xenia project lists them
-    /// (`xex2_info.h`): North America has the lowest byte, Asia the next one with
-    /// Japan as 0x100, and PAL the one after that with Australia as 0x1_0000.
+    /// See [`regions`].
     pub fn regions(&self) -> u32 {
-        const REGIONS: usize = 0x178;
-        let security = word(&self.header, 0x10).unwrap_or(0) as usize;
-        word(&self.header, security + REGIONS).unwrap_or(0)
+        regions(|at, size| self.header.get(at..)?.get(..size).map(<[u8]>::to_vec)).unwrap_or(0)
     }
 
     /// The address of the export with this number.

@@ -52,8 +52,9 @@ It starts your console as the launcher has set it up. Options for this once:
   --update FILE.zip    with our own kernel from Microsoft's system update for USB
                        sticks. Of a NAND dump, if there is one, only the fonts
                        are used
-  --region NAME        with such a kernel, a console for north-america, europe,
-                       australia, japan or korea. It decides which games start
+  --region NAME        with such a kernel, a console for games of this region:
+                       free (any), north-america, europe, australia, japan or
+                       korea
   --eject              turned on with the eject button, which starts XeLL on a
                        console with a glitch chip
   --paused             but do not let it run yet

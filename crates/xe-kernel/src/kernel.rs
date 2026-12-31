@@ -218,7 +218,13 @@ pub struct Kernel {
     pub(crate) pages: Pages,
     /// What the title's drivers are to do, by address.
     pub(crate) requests: BTreeMap<u32, calls::Request>,
+    /// Those it can be for. A real console has one; with more, each title finds
+    /// the console in a region that it is for.
+    regions: Vec<Region>,
+    /// The one it is for now.
     pub(crate) region: Region,
+    /// Whether the title is a game, not one of the system's own.
+    playing: bool,
     /// An address that was used in the current call and is not mapped.
     pub fault: Option<u32>,
     pub(crate) turns: u64,
@@ -263,9 +269,9 @@ pub struct Kernel {
 // dealt with in [`Kernel::save_state`].
 xe_state::state!(Kernel {
     memory, cpus, threads, ended, timers, objects, handles, names, modules, disc, discs, drives, plugs, packages, installed, pages, requests, fault,
-    turns, reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop,
+    turns, reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop, region, playing,
 } skip {
-    machine, update, system_paths, region, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
+    machine, update, system_paths, regions, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
     log, trace, calls, variables, short, posted, stubs,
 });
 
@@ -300,7 +306,9 @@ impl Kernel {
             installed: BTreeMap::new(),
             pages: Pages::default(),
             requests: BTreeMap::new(),
+            regions: vec![Region::default()],
             region: Region::default(),
+            playing: false,
             fault: None,
             turns: 0,
             earlier: 0,
@@ -359,6 +367,49 @@ impl Kernel {
     /// Make it a console for this region. Programs remember what they read of
     /// that, so this comes before the first one starts.
     pub fn set_region(&mut self, region: Region) {
+        self.set_regions(&[region]);
+    }
+
+    /// Make it one that starts every title. It is for the first of these until a
+    /// disc or a title needs another. With only one it is like a real console.
+    pub fn set_regions(&mut self, regions: &[Region]) {
+        self.regions = regions.to_vec();
+        self.enter_region(regions[0]);
+    }
+
+    /// Get ready for a title for the regions `allowed`: one of the system's own,
+    /// or a game. False if it does not start on this console.
+    pub(crate) fn fit_title(&mut self, allowed: u32, game: bool) -> bool {
+        let free = self.regions.len() > 1;
+        let goes_on = game && self.playing && self.region.starts(allowed);
+        let starts = goes_on || self.regions.iter().any(|r| r.starts(allowed));
+        if !starts && !free {
+            return false;
+        }
+        self.playing = game;
+        if !game {
+            self.fit_disc();
+        } else if !goes_on && let Some(&region) = self.regions.iter().find(|r| r.starts(allowed)) {
+            self.enter_region(region);
+        }
+        true
+    }
+
+    /// Be for the region of the disc in the drive, so that the dashboard offers to
+    /// install it. A game that runs keeps the region it was started with, and the
+    /// first setup is not to be in the language of a disc.
+    pub(crate) fn fit_disc(&mut self) {
+        if self.playing || !self.is_set_up() {
+            return;
+        }
+        let allowed = self.disc.as_ref().and_then(|d| d.regions).unwrap_or(u32::MAX);
+        let region = *self.regions.iter().find(|r| r.starts(allowed)).unwrap_or(&self.regions[0]);
+        if region != self.region {
+            self.enter_region(region);
+        }
+    }
+
+    fn enter_region(&mut self, region: Region) {
         self.region = region;
         // 16 bits, then nothing (observed).
         let variable = self.variable(calls::GAME_REGION);
@@ -441,7 +492,7 @@ impl Kernel {
         self.machine.settle();
         self.update.version.save(w)?;
         self.update.sizes().save(w)?;
-        self.region.save(w)?;
+        self.regions.save(w)?;
         self.update.own_fonts.save(w)?;
         self.layout()?.save(w)?;
         self.ticks().save(w)?;
@@ -461,7 +512,7 @@ impl Kernel {
             let then = "Use the same as then: the whole update, or only its package";
             return Err(bad(&format!("made with other files of the system update {ours}. {then}")));
         }
-        if xe_state::read::<Region>(r)? != self.region {
+        if xe_state::read::<Vec<Region>>(r)? != self.regions {
             return Err(bad("made with a console for another region"));
         }
         // Programs keep a font open and read letters when they need them.

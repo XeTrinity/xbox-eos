@@ -29,6 +29,7 @@ const mice = [
 ] as const satisfies { value: native.Mouse; [more: string]: unknown }[];
 
 const regions: { value: native.Region; name: string }[] = [
+  { value: "free", name: "Region free" },
   { value: "north-america", name: "North America" },
   { value: "europe", name: "Europe" },
   { value: "australia", name: "Australia" },
@@ -66,16 +67,18 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
           <Row
             name={
               <>
-                Sold in
+                Console region
                 <p className="mt-0.5 font-normal text-pretty text-muted">
                   {prefs.update === null
                     ? "Only for Microsoft's update. Your own console keeps its region."
-                    : "Games made only for other regions say “Wrong Region” and do not start."}
+                    : prefs.region === "free"
+                      ? "Games from every region start."
+                      : "Games made only for other regions say “Wrong Region” and do not start."}
                 </p>
               </>
             }
           >
-            <Choice name="Where the console was sold" value={prefs.region} options={regions} onChange={(region) => change({ region })} />
+            <Choice name="Console region" value={prefs.region} options={regions} onChange={(region) => change({ region })} />
           </Row>
         </Group>
         <Group name="Controller">

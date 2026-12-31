@@ -1227,8 +1227,8 @@ mod tests {
         app.settings.region = Region::Europe;
         assert_eq!(app.boot().region, Region::Europe);
         assert_ne!(app.quick(), quick);
-        app.options.region = Some(Region::NorthAmerica);
-        assert_eq!((app.boot().region, app.quick()), (Region::NorthAmerica, quick.clone()));
+        app.options.region = Some(Region::Free);
+        assert_eq!((app.boot().region, app.quick()), (Region::Free, quick.clone()));
 
         app.options.nand = Some("other.bin".into());
         assert_ne!(app.quick(), quick, "one does not take the place of the other");
@@ -1397,7 +1397,7 @@ mod tests {
         assert_eq!(state_name(Some("Harbour: Lights"), None, None), "Harbour--Lights.state");
         assert_ne!(state_name(Some("Far"), Some([1, 2]), None), state_name(Some("Far"), Some([2, 2]), None));
         let update = |region| state_name(None, None, Some(("updates/17559.zip".as_ref(), region)));
-        assert_eq!(update(Region::NorthAmerica), "console-update-17559.state");
+        assert_eq!(update(Region::Free), "console-update-17559.state");
         assert_eq!(update(Region::Japan), "console-update-17559-Japan.state");
     }
 }

@@ -161,8 +161,10 @@ fn windows_header(k: &mut Kernel, image: u32) -> Option<u32> {
 fn load_title(k: &mut Kernel, a: &Args) -> Out {
     let path = k.string(a[0]);
     k.note(format!("load the title {path}"));
+    let whole = k.on_drive(path.clone());
+    let game = !k.is_systems(&whole);
     match k.load_image(&path) {
-        Ok(handle) if !k.module(handle).is_some_and(|m| k.region.starts(m.xex.regions())) => {
+        Ok(handle) if !k.module(handle).map(|m| m.xex.regions()).is_some_and(|allowed| k.fit_title(allowed, game)) => {
             k.unload(handle);
             k.note(format!("{path} is not for this console's region"));
             status::WRONG_REGION.into()

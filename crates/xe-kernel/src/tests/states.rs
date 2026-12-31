@@ -78,6 +78,83 @@ impl Files {
         std::fs::write(&path, image).unwrap();
         Disc::open(&path).unwrap()
     }
+
+    /// A disc whose only file is a game for the regions `allowed`.
+    fn for_regions(&self, allowed: u32) -> Disc {
+        const NAME: &[u8] = b"default.xex";
+        let program = crate::modules::tests::title(0x8800_0000, allowed);
+        let numbers = |of: &[u32]| of.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>();
+        // The volume, then its root folder, then the program.
+        let volume = [&MAGIC[..], &numbers(&[33, BLOCK as u32, 1, 0])].concat();
+        let entry = [&[0; 4], &numbers(&[34, program.len() as u32])[..], &[0x80, NAME.len() as u8], NAME].concat();
+        let mut image = vec![0; 34 * BLOCK];
+        image[32 * BLOCK..][..volume.len()].copy_from_slice(&volume);
+        image[33 * BLOCK..].fill(0xFF);
+        image[33 * BLOCK..][..entry.len()].copy_from_slice(&entry);
+        image.extend(&program);
+        image.resize(image.len().next_multiple_of(BLOCK), 0);
+        // Each disc has another id.
+        image[..4].copy_from_slice(&allowed.to_be_bytes());
+        let path = self.0.join(format!("{allowed:x}.iso"));
+        std::fs::write(&path, image).unwrap();
+        Disc::open(&path).unwrap()
+    }
+}
+
+/// The dashboard asks for the region when it offers to install a disc, so that
+/// has to be right before the game starts.
+#[test]
+fn a_console_free_of_regions_goes_to_that_of_the_disc() {
+    const AMERICA: u32 = 0xFF;
+    const PAL: u32 = 0xFE_0000;
+    const JAPANESE: u32 = 0x100;
+    const CHINA: u32 = 0x200;
+    const EVERY: u32 = !0;
+    let files = Files::new("regions");
+    let mut k = files.console();
+    k.set_regions(&[Region::NORTH_AMERICA, EUROPE, JAPAN]);
+    let insert = |k: &mut Kernel, allowed| {
+        k.machine.soc.dvd.unit.disc = None;
+        assert!(k.disc().is_err());
+        k.machine.soc.dvd.unit.disc = Some(files.for_regions(allowed));
+        k.disc().unwrap();
+        k.r16(0x8E03_8602)
+    };
+    assert_eq!(insert(&mut k, JAPANESE), Region::NORTH_AMERICA.games, "the first setup is not in the language of a disc");
+    k.use_settings(&[0, 3, 0, 12, 0, 4, 0, 0, 0, 0x40]);
+    assert_eq!(insert(&mut k, PAL), EUROPE.games);
+    assert_eq!(k.region, EUROPE, "its television and DVDs too");
+    k.machine.soc.dvd.unit.disc = None;
+    assert!(k.disc().is_err());
+    assert_eq!(k.region, Region::NORTH_AMERICA, "the disc is gone");
+
+    assert!(k.fit_title(PAL, true));
+    assert_eq!(k.region, EUROPE, "a game from the hard drive");
+    assert!(k.fit_title(EVERY, true));
+    assert_eq!(k.region, EUROPE, "another program of that game");
+    assert_eq!(insert(&mut k, AMERICA), EUROPE.games, "the game goes on");
+    assert!(k.fit_title(EVERY, false));
+    assert_eq!(k.region, Region::NORTH_AMERICA, "the dashboard, for the disc that is in the drive now");
+    assert!(k.fit_title(CHINA, true), "none of the regions fits, and it starts");
+    assert!(k.fit_title(EVERY, false));
+
+    insert(&mut k, PAL);
+    let path = files.0.join("state");
+    k.save_file(&path).unwrap();
+    let load = |regions: &[Region]| {
+        let mut k = files.console();
+        k.set_regions(regions);
+        k.machine.soc.dvd.unit.disc = Some(files.for_regions(PAL));
+        k.load_file(&path).map(|()| k.region).map_err(|e| e.to_string())
+    };
+    assert_eq!(load(&[Region::NORTH_AMERICA, EUROPE, JAPAN]), Ok(EUROPE));
+    assert!(load(&[EUROPE]).is_err_and(|e| e.contains("region")));
+
+    assert_eq!(insert(&mut k, JAPANESE), JAPAN.games);
+    assert_eq!(insert(&mut k, EVERY), Region::NORTH_AMERICA.games);
+    k.set_region(Region::NORTH_AMERICA);
+    assert_eq!(insert(&mut k, PAL), Region::NORTH_AMERICA.games, "a console sold somewhere stays there");
+    assert!(!k.fit_title(PAL, true));
 }
 
 fn text() -> Vec<u8> {

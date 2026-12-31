@@ -36,9 +36,9 @@ USAGE:
   xeos boot --update FILE.zip [--region NAME] ...
                       start with our own kernel from Microsoft's system update
                       for USB sticks. Needs no NAND dump, keys or fuses, but
-                      uses the fonts of a dump. It is a console for
-                      north-america (the default), europe, australia, japan or
-                      korea
+                      uses the fonts of a dump. It starts games of any region
+                      (free, the default) or only those for north-america,
+                      europe, australia, japan or korea
   xeos disk create FILE [--gb N]
                       make an empty hard drive, by default 20 GB, formatted as
                       the console does it; the file only takes the space that

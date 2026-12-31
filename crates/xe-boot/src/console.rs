@@ -66,7 +66,7 @@ pub struct Updated {
 impl Updated {
     pub(crate) fn new(update: Update, time: u64, region: Region) -> Result<Updated, String> {
         let mut kernel = Kernel::new(update, time)?;
-        kernel.set_region(region.settings());
+        kernel.set_regions(&region.settings());
         Ok(Updated { kernel, settings: None, started: false })
     }
 

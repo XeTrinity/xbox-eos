@@ -84,7 +84,7 @@ pub struct Settings {
     /// The dashboard of the system update that the console starts from. Without
     /// one it starts from the user's NAND dump.
     pub update: Option<u16>,
-    /// Where such a console was sold. The user's own keeps its region.
+    /// Whose games such a console plays. The user's own keeps its region.
     pub region: Region,
     /// Folders with disc images, besides the user's own.
     pub folders: Vec<PathBuf>,
