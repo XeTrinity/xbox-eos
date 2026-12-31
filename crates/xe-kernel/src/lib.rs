@@ -8,9 +8,24 @@
 //! from public documentation, from other open source projects (named where it
 //! matters) and from watching what the real kernel answers.
 
+#![allow(dead_code)]
+
+mod after;
+mod calls;
+mod guest;
 pub mod kernel;
 pub mod lzx;
+pub mod memory;
+pub mod modules;
+pub mod objects;
 pub mod package;
+mod prologue;
+mod public_key;
 pub mod storage;
+#[cfg(test)]
+mod tests;
+pub mod threads;
+mod title;
+mod unwind;
 pub mod update;
 pub mod xex;

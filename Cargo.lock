@@ -4963,7 +4963,9 @@ name = "xe-kernel"
 version = "0.0.1"
 dependencies = [
  "aes",
+ "des",
  "flate2",
+ "xe-cpu",
  "xe-crypto",
  "xe-machine",
  "xe-state",
