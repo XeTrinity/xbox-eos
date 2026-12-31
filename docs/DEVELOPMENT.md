@@ -127,8 +127,9 @@ online, for headsets, and `XexActivation...` for programs that have to be activa
 | `XeKeysQwNeRsaPrvCrypt` | needs the private key of a console |
 | `XexTitleHash` | its key is not known |
 
-Three others only do a part: `XeKeysAesCbc` has two of the console's keys, and `MicDeviceRequest` and
-`RmcDeviceRequest` only say that nothing is connected.
+Four others only do a part: `XeKeysAesCbc` has two of the console's keys, `MicDeviceRequest` and
+`RmcDeviceRequest` only say that nothing is connected, and 0x387, which only the betas 16091 to 16133 use,
+takes a callback that is never called: nobody knows what for.
 
 To write one, start a small program with a NAND dump, see what the real kernel answers, and take it
 off this list.
@@ -178,10 +179,12 @@ was. The start of the file has all options and tells how to describe a scene.
   all count as good. The console is always one for North America; discs only for other regions were not
   tried. The console always has an HDMI cable and a screen that takes any size without interlacing.
   Upper and lower case follow today's Unicode, where the console leaves letters alone that were added
-  later. The dashboard starts with the twelve system updates Microsoft still offers (16547 to 17559), and so do the
-  two or three games tried with each; older ones were not tried. Without
+  later. The dashboard starts with every system update from 16091 to 17559, betas included, and two or
+  three games were tried with each of the twelve Microsoft still offers (16547 to 17559). Older updates
+  [do not start](CONSOLES.md#microsofts-updates): a key or whole files are missing. Without
   [a NAND dump for its fonts](#our-own-kernel), Korean letters and many Chinese and Japanese ones are
-  missing or have another shape. Profiles made here have no signature of a real console.
+  missing or have another shape, and so is most text if the update is only the package for the flash
+  memory. Profiles made here have no signature of a real console.
 - **`xeos nand`:** does not decrypt CG.
 - **Consoles:** the emulator has the devices of a slim Xbox 360 and supports 16 MB of flash or
   the Corona's 4 GB. See [which consoles and dashboards we tried](CONSOLES.md#what-we-tried).

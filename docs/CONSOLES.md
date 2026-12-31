@@ -138,6 +138,28 @@ size limit in the [guide](GUIDE.md#drives).
 
 The [boot log](BOOT_LOG.md#older-kernels) has the details for developers.
 
+### Microsoft's updates
+
+This is about starting from [an update alone](GUIDE.md#two-ways-to-start), without files of a console.
+We tried 92 versions, betas included. **Works** means the same as above.
+
+| Update | Result |
+|---|---|
+| 16091 to 17559, without the next row (32 versions) | Works |
+| 17309, 17335, 17345, 17419 and 17423 (5 versions) | Works if there is also a NAND backup of any console. Without one, most text is missing: we only have these as a package without the font |
+| 12408 to 15574 (28 versions) | Does not start: its system library is encrypted with a key we do not have, which is not the one of game discs |
+| 2241 to 9199 (26 versions) | Does not start: it only has what changed in the system library since 1888 |
+| 1888 | Does not start: these are loose system files, not an update, and the system library has the same encryption |
+
+- The ZIP files for USB sticks and for CDs are whole. The package for the flash memory (`su...`), alone or
+  in a ZIP file, starts too, but most text is missing: it only has what changed in the console's fonts.
+  A NAND backup of any console has the fonts, and then all text is there. Set up your own console in the
+  launcher too, or use `--nand FILE` beside `--update`.
+- The versions that do not start this way need a console's own backup. Those we tried with one are in
+  the table above.
+- The updates up to 9199 can only be completed with the files of 1888. Their patches name exactly those.
+  That still takes the missing key, and no update has `aac.xex` whole.
+
 ## Sources
 
 - Boards and storage: [Free60](https://free60.org/Hardware/Console/Revisions/) and

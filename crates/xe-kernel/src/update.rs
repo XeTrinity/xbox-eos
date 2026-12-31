@@ -2,7 +2,8 @@
 //! xbox.com/system-update-usb: a ZIP file, or the folder in it.
 //!
 //! Most programs in it are plain files. Those the console keeps in its flash
-//! memory are inside a signed package, which is enough to start.
+//! memory are inside a signed package, which is enough to start. It has no font
+//! whole, so most text is missing then without a dump.
 
 use std::collections::BTreeMap;
 use std::fs::File;
