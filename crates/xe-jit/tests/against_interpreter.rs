@@ -537,9 +537,14 @@ fn code_is_found_again_in_whatever_order_it_is_wanted() {
 
     // It may be wanted with floating point or vectors enabled next time.
     let mut jit = Jit::new(2, Some(&dir)).unwrap();
-    while jit.spared() == 0 {
-        run_each(&mut jit, &prog, &up);
-        jit.clear();
+    run_each(&mut jit, &prog, &up);
+    jit.clear();
+    // What is all in the cache wakes no compiler thread, and without one no
+    // job for the next run is done. Something new does.
+    let new = [&[addi(9)], &prog[1..]].concat();
+    run_each(&mut jit, &new, &up[..1]);
+    while jit.spared() < 2 {
+        std::thread::yield_now();
     }
     drop(jit);
     let mut jit = Jit::new(2, Some(&dir)).unwrap();
