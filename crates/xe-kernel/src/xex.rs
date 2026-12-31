@@ -377,7 +377,7 @@ mod tests {
         const FORMAT: usize = 0x20;
         let mut header = vec![0; KEY + 16];
         let words = [0, 0, 0, 0, 0, 1, header::FILE_FORMAT, FORMAT as u32, 8, 1 << 16];
-        header.chunks_exact_mut(4).zip(words).for_each(|(h, w)| h.copy_from_slice(&w.to_be_bytes()));
+        header.as_chunks_mut::<4>().0.iter_mut().zip(words).for_each(|(h, w)| *h = w.to_be_bytes());
         let sealed = [7; 16];
         header[KEY..].copy_from_slice(&sealed);
         let plain = *b"MZ and some more";
