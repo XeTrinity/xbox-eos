@@ -198,6 +198,20 @@ fn power_on(cfg: &BootConfig) -> u64 {
 }
 
 const FEWER_LETTERS: &str = "some Chinese, Japanese and Korean letters are missing or have another shape";
+const LITTLE_TEXT: &str = "most text is missing, because this update is only the package for the flash memory. \
+     The whole update for USB sticks has a font for it, and the NAND dump of any console has all";
+
+/// Where the console's letters are from, or what is wrong with them.
+fn about_fonts(update: &Update, nand: &Path, dump: Result<&[u8], &String>) -> String {
+    let nand = nand.display();
+    // Observed: the second font alone has all English text.
+    let missing = if update.is_whole() || update.own_fonts[1] { FEWER_LETTERS } else { LITTLE_TEXT };
+    match dump {
+        Ok(_) if update.own_fonts == [true; 2] => format!("fonts: from {nand}"),
+        Ok(_) => format!("{nand} does not have both of the console's fonts whole: {missing}"),
+        Err(why) => format!("no NAND dump to take the console's fonts from ({nand}: {why}): {missing}"),
+    }
+}
 
 /// What is in a NAND dump, without spare data and with its blocks in order.
 fn flash_memory(dump: &Path) -> Result<Vec<u8>, String> {
@@ -212,12 +226,7 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     let mut notes = Vec::new();
     let dump = flash_memory(&cfg.nand);
     let update = Update::open(update, dump.as_deref().ok())?;
-    let nand = cfg.nand.display();
-    notes.push(match dump {
-        Ok(_) if update.own_fonts == [true; 2] => format!("fonts: from {nand}"),
-        Ok(_) => format!("{nand} does not have both of the console's fonts whole: {FEWER_LETTERS}"),
-        Err(why) => format!("no NAND dump to take the console's fonts from ({nand}: {why}): {FEWER_LETTERS}"),
-    });
+    notes.push(about_fonts(&update, &cfg.nand, dump.as_deref()));
     let mut machine = Updated::new(update, power_on(cfg))?;
     if let Some(file) = &cfg.settings {
         machine.use_settings(file, !cfg.hdd_scratch)?;

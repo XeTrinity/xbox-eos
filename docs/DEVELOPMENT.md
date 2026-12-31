@@ -107,7 +107,8 @@ Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-
   repeats exactly, and prints what the kernel has to say at the end.
 - What a function does comes from public descriptions and from what the real kernel answers, never
   from its code. Try the same program with a NAND dump to compare.
-- A saved state has the kernel's part and the machine's, and fits only the same version of the update.
+- A saved state has the kernel's part and the machine's, and fits only the same files of the same version
+  of the update: not the package alone if it was made with the whole update, nor the other way around.
   One made with the fonts of a dump needs them again; one made without them goes on without them.
   `state!` does not compile until each field is saved or named in `skip`. What happens after a program
   has waited is therefore data (`After` in `src/after.rs`), not a closure.

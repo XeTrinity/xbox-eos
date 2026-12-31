@@ -422,6 +422,7 @@ impl Kernel {
         self.settle_files().map_err(|e| io::Error::other(format!("the hard drive cannot be written to ({e:#x})")))?;
         self.machine.settle();
         self.update.version.save(w)?;
+        self.update.sizes().save(w)?;
         self.update.own_fonts.save(w)?;
         self.layout()?.save(w)?;
         self.ticks().save(w)?;
@@ -432,10 +433,14 @@ impl Kernel {
 
     pub(crate) fn load_state(&mut self, r: &mut dyn io::Read) -> io::Result<()> {
         let version: u32 = xe_state::read(r)?;
+        let number = |v: u32| v >> 8 & 0xFFFF;
+        let (its, ours) = (number(version), number(self.update.version));
         if version != self.update.version {
-            let number = |v: u32| v >> 8 & 0xFFFF;
-            let (its, ours) = (number(version), number(self.update.version));
             return Err(bad(&format!("made with the system update {its}, and this one is {ours}")));
+        }
+        if xe_state::read::<Vec<(String, u64)>>(r)? != self.update.sizes() {
+            let then = "Use the same as then: the whole update, or only its package";
+            return Err(bad(&format!("made with other files of the system update {ours}. {then}")));
         }
         // Programs keep a font open and read letters when they need them.
         if !fonts::go_back(&mut self.update, xe_state::read(r)?) {

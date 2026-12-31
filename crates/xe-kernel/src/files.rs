@@ -989,9 +989,7 @@ impl Kernel {
             let at = manifest.windows(entry.len()).position(|w| w.eq_ignore_ascii_case(&entry))?;
             manifest[at + entry.len()..].first_chunk().map(|v| u32::from_be_bytes(*v))
         };
-        // The package for the flash memory does not go there.
-        let names = update.files.keys().filter(|name| !name.starts_with("su2"));
-        let places = names.map(|name| {
+        let places = update.files.keys().map(|name| {
             let place = match name.as_str() {
                 "system.manifest" => name.clone(),
                 content if content.starts_with("fffe07df") => format!("content\\0000000000000000\\fffe07df\\00008000\\{content}"),
@@ -1124,7 +1122,7 @@ mod tests {
         // A longer name that ends in another is not that one.
         let manifest =
             [part("Not.New.xex", 0x2041_0000), part("New.xex", 0x2044_9700), part("Old.xex", 0x2041_7F00), b"\0\x08Cut.xex\0\x20".to_vec()];
-        let names = ["system.manifest", "su2_1", "new.xex", "old.xex", "cut.xex", "other.xex", "fffe07df00000001"];
+        let names = ["system.manifest", "new.xex", "old.xex", "cut.xex", "other.xex", "fffe07df00000001"];
         let mut update = Update { version: 0x2044_9700, ..Update::default() };
         update.files = names.iter().map(|n| (n.to_string(), Vec::new())).collect();
         update.files.insert("system.manifest".into(), manifest.concat());

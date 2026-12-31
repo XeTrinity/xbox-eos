@@ -189,6 +189,12 @@ pub fn version(file: &[u8]) -> R<u32> {
     word(file, at.checked_add(4).ok_or("the file ends early")?)
 }
 
+/// Whether a program is encrypted with a key that is not here.
+pub fn is_locked(file: &[u8]) -> R<bool> {
+    let (header, data) = file.split_at_checked(word(file, 8)? as usize).ok_or("the file ends early")?;
+    Ok(half(header, format(header)? + 4)? != 0 && decrypt(header, word(header, 0x10)? as usize, data).is_err())
+}
+
 fn find(header: &[u8], id: u32) -> R<Option<u32>> {
     for i in 0..word(header, 0x14)? as usize {
         if word(header, 0x18 + 8 * i)? == id {

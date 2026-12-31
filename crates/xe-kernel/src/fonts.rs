@@ -21,7 +21,7 @@ type Files = BTreeMap<String, Vec<u8>>;
 const PATCHED: [&str; 2] = ["xenonclatin.xtt", "xenonjklatin.xtt"];
 /// The one that an update has whole: Latin letters, too, but Chinese ones where
 /// the others have Japanese and Korean ones.
-const STAND_IN: &str = "xenonsclatin.xtt";
+pub(crate) const STAND_IN: &str = "xenonsclatin.xtt";
 /// What the name of a font has behind it for its patch on a console.
 pub(crate) const INSTALLED_PATCH: &str = "p1";
 
@@ -60,6 +60,7 @@ pub(crate) fn complete(files: &Files, flash: &mut Files, dump: Option<&[u8]>) ->
 pub(crate) fn go_back(update: &mut Update, had: [bool; 2]) -> bool {
     for ((name, had), own) in PATCHED.into_iter().zip(had).zip(&mut update.own_fonts) {
         if !had && std::mem::take(own) {
+            update.flash.remove(name);
             stand_in(&update.files, &mut update.flash, name);
         }
     }
@@ -255,5 +256,14 @@ mod tests {
         assert!(go_back(&mut update, [true; 2]) && update.flash == with(Some(&dump)).flash);
         assert!(go_back(&mut update, [false; 2]) && update.flash == with(None).flash);
         assert!(!go_back(&mut update, [false, true]));
+
+        // A package alone has no font that could stand in.
+        let bare = |dump: Option<&[u8]>| {
+            let mut flash = patched(&fonts);
+            let own_fonts = complete(&Files::new(), &mut flash, dump);
+            Update { flash, own_fonts, ..Update::default() }
+        };
+        let mut update = bare(Some(&dump));
+        assert!(go_back(&mut update, [false; 2]) && update.flash == bare(None).flash);
     }
 }
