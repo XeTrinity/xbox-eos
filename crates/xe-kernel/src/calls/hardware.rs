@@ -15,6 +15,7 @@ use crate::kernel::{Kernel, Out, status};
 use crate::objects::Body;
 use crate::plugs::LISTENER;
 use crate::region::Region;
+use crate::settings::{self, Settings, USER};
 
 const ON_CONTROLLER: u32 = 0x27;
 const ON_POWER_DOWN: u32 = 0x2BD;
@@ -23,9 +24,6 @@ const OPEN: u32 = 4;
 
 /// A restart into the mode in which a console downloads while it seems off.
 const LOW_POWER: [u8; 3] = [0x04, 0x33, 0];
-
-/// The settings that a user makes.
-const USER: u16 = 3;
 
 /// The Windows error for a device that is not connected.
 const NO_DEVICE: u32 = 1167;
@@ -38,9 +36,8 @@ pub(crate) struct Devices {
     pub title_tls: u64,
     /// Functions to call when something happens, by the call that named them.
     pub listeners: BTreeMap<u32, u32>,
-    /// Settings of the console that a program has changed, by category and
-    /// number.
-    settings: BTreeMap<(u16, u16), Vec<u8>>,
+    /// Those that a program has changed.
+    settings: Settings,
     /// Whether one is not kept yet.
     pub unkept: bool,
     /// What the system controller said that was no answer.
@@ -248,15 +245,9 @@ pub(super) const TABLE: Table = &[
 
 impl Kernel {
     /// The settings of the console that programs have changed, to keep them
-    /// until it is on again: for each its category, its number and its size,
-    /// 16 bits each, and its value. None if they are as they were the last
-    /// time.
+    /// until it is on again. None if they are as they were the last time.
     pub fn new_settings(&mut self) -> Option<Vec<u8>> {
-        let one = |((category, number), value): (&(u16, u16), &Vec<u8>)| {
-            let head = [*category, *number, value.len() as u16].map(u16::to_be_bytes);
-            [head.as_flattened(), value].concat()
-        };
-        std::mem::take(&mut self.devices.unkept).then(|| self.devices.settings.iter().flat_map(one).collect())
+        std::mem::take(&mut self.devices.unkept).then(|| settings::write(&self.devices.settings))
     }
 
     /// Whether someone went through the first setup, which leaves this (observed).
@@ -266,14 +257,9 @@ impl Kernel {
         user_setting(self, FLAGS).is_some_and(|flags| flags & DONE != 0)
     }
 
-    /// Start with settings that were kept. What is damaged is left out.
-    pub fn use_settings(&mut self, mut kept: &[u8]) {
-        while let Some((head, rest)) = kept.split_first_chunk::<6>() {
-            let [category, number, size] = [0, 2, 4].map(|i| u16::from_be_bytes([head[i], head[i + 1]]));
-            let Some((value, rest)) = rest.split_at_checked(size as usize) else { return };
-            self.devices.settings.insert((category, number), value.to_vec());
-            kept = rest;
-        }
+    /// Start with settings that were kept.
+    pub fn use_settings(&mut self, kept: Settings) {
+        self.devices.settings = kept;
     }
 }
 

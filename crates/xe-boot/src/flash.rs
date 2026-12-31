@@ -10,7 +10,9 @@ use std::{fs, io};
 use xe_crypto::sha1;
 use xe_machine::Soc;
 use xe_nand::header::NandHeader;
-use xe_nand::image::{NandImage, PAGE, SPARE, SpareLayout, fix_edc};
+use xe_nand::image::{NandImage, PAGE, SPARE, SpareLayout, edc_ok, fix_edc};
+
+use crate::swap_in;
 
 const MAGIC: &[u8; 8] = b"xeosnand";
 /// A page in the file: its number, data and spare bytes.
@@ -39,28 +41,13 @@ impl Kept {
         let size = if header.patch_slot_size == 0 { 0x1_0000 } else { header.patch_slot_size as usize };
         let updates = size.saturating_mul(header.patch_slots.max(1) as usize);
         let system = updates.saturating_add(header.cf1_offset as usize).min(dump.data.len());
-        let kept = Kept { dump, system, file: None };
-        let file = file.map(|f| kept.beside(f));
-        let mut used = false;
-        if let Some(file) = &file {
-            match fs::read(file) {
-                Ok(pages) if restore(&pages, soc) => used = true,
-                Ok(_) => notes.push(format!("{} is damaged: starting with what is in the dump", file.display())),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", file.display())),
-            }
+        let mut now = Pages { data: std::mem::take(&mut soc.nand), spare: std::mem::take(&mut soc.nand_spare) };
+        let file = file.map(|f| beside(&dump, f));
+        if let Some(damaged) = restore(&dump, file.as_deref(), &mut now)? {
+            notes.push(format!("{damaged}: starting with what is in the dump"));
         }
-        if !used {
-            choose_hd(kept.dump.layout, soc);
-        }
-        Ok(Kept { file: file.filter(|_| keep), ..kept })
-    }
-
-    /// The file for this dump, named after `file`.
-    fn beside(&self, file: &Path) -> PathBuf {
-        let id: String = sha1(&[&self.dump.data])[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let name = file.file_stem().unwrap_or_default().to_string_lossy();
-        file.with_file_name(format!("{name}-{id}.bin"))
+        (soc.nand, soc.nand_spare) = (now.data, now.spare);
+        Ok(Kept { dump, system, file: file.filter(|_| keep) })
     }
 
     pub fn save(&self, soc: &Soc) -> Result<(), String> {
@@ -68,35 +55,122 @@ impl Kept {
         if soc.nand.get(..self.system) != self.dump.data.get(..self.system) {
             return Ok(());
         }
-        let spare = |s: &[[u8; SPARE]], p: usize| s.get(p).copied().unwrap_or([0xFF; SPARE]);
-        let old = self.dump.spare.as_deref().unwrap_or_default();
-        let mut out = MAGIC.to_vec();
-        let (was, is) = (self.dump.data.as_chunks::<PAGE>().0, soc.nand.as_chunks::<PAGE>().0);
-        for (p, (was, is)) in was.iter().zip(is).enumerate() {
-            let now = spare(&soc.nand_spare, p);
-            if was != is || spare(old, p) != now {
-                out.extend((p as u32).to_be_bytes());
-                out.extend(is);
-                out.extend(now);
-            }
-        }
-        let new = file.with_extension("new");
-        fs::write(&new, out).and_then(|()| fs::rename(&new, file)).map_err(|e| format!("{}: {e}", file.display()))
+        save(&self.dump, &soc.nand, &soc.nand_spare, file)
     }
+}
+
+/// The console's settings in its flash, while it is off.
+pub(crate) struct Record {
+    dump: NandImage,
+    now: Pages,
+    file: PathBuf,
+    /// Where they are.
+    at: usize,
+}
+
+impl Record {
+    pub const SIZE: usize = 0x800;
+
+    /// `file` as for [`Kept::start`].
+    pub fn open(dump: NandImage, file: &Path) -> Result<Record, String> {
+        let mut now = Pages { data: dump.data.clone(), spare: dump.spare.clone().unwrap_or_default() };
+        let file = beside(&dump, file);
+        if let Some(damaged) = restore(&dump, Some(&file), &mut now)? {
+            return Err(format!("{damaged}. Delete it to go back to the settings in your NAND backup."));
+        }
+        let at = settings(dump.layout, &now).filter(|at| at + Self::SIZE <= now.data.len());
+        let at = at.ok_or("There are no settings in your NAND backup.")?;
+        let pages = now.data[at..at + Self::SIZE].as_chunks::<PAGE>().0.iter();
+        // On eMMC there is nothing to check them by.
+        if pages.zip(now.spare.iter().skip(at / PAGE)).any(|(page, spare)| !edc_ok(page, spare)) {
+            return Err("The settings of this console are damaged.".into());
+        }
+        Ok(Record { dump, now, file, at })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.now.data[self.at..self.at + Self::SIZE]
+    }
+
+    /// `at` counts from their start.
+    pub fn put(&mut self, at: usize, value: &[u8]) {
+        self.now.put(self.at + at, value);
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        save(&self.dump, &self.now.data, &self.now.spare, &self.file)
+    }
+}
+
+/// What is in the flash.
+struct Pages {
+    data: Vec<u8>,
+    spare: Vec<[u8; SPARE]>,
+}
+
+impl Pages {
+    /// Change something that is in one page.
+    fn put(&mut self, at: usize, value: &[u8]) {
+        self.data[at..at + value.len()].copy_from_slice(value);
+        let page = at / PAGE;
+        if let Some(spare) = self.spare.get_mut(page) {
+            fix_edc(&self.data[page * PAGE..(page + 1) * PAGE], spare);
+        }
+    }
+}
+
+/// The file for this dump, named after `file`.
+fn beside(dump: &NandImage, file: &Path) -> PathBuf {
+    let id: String = sha1(&[&dump.data])[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!("{name}-{id}.bin"))
+}
+
+/// Keep what is not as in the dump.
+fn save(dump: &NandImage, data: &[u8], spares: &[[u8; SPARE]], file: &Path) -> Result<(), String> {
+    let spare = |s: &[[u8; SPARE]], p: usize| s.get(p).copied().unwrap_or([0xFF; SPARE]);
+    let old = dump.spare.as_deref().unwrap_or_default();
+    let mut out = MAGIC.to_vec();
+    let (was, is) = (dump.data.as_chunks::<PAGE>().0, data.as_chunks::<PAGE>().0);
+    for (p, (was, is)) in was.iter().zip(is).enumerate() {
+        let now = spare(spares, p);
+        if was != is || spare(old, p) != now {
+            out.extend((p as u32).to_be_bytes());
+            out.extend(is);
+            out.extend(now);
+        }
+    }
+    swap_in(file, &out)
+}
+
+/// Have the flash as the console left it, or, without a good file, as it is at
+/// the first start. Tells if the file is damaged.
+fn restore(dump: &NandImage, file: Option<&Path>, now: &mut Pages) -> Result<Option<String>, String> {
+    let mut damaged = None;
+    if let Some(file) = file {
+        match fs::read(file) {
+            Ok(pages) if put_back(&pages, now) => return Ok(None),
+            Ok(_) => damaged = Some(format!("{} is damaged", file.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+    }
+    choose_hd(dump.layout, now);
+    Ok(damaged)
 }
 
 /// Put the pages of a file in their places; false, and nothing changed, if it
 /// is damaged.
-fn restore(kept: &[u8], soc: &mut Soc) -> bool {
+fn put_back(kept: &[u8], now: &mut Pages) -> bool {
     let Some(pages) = kept.strip_prefix(MAGIC) else { return false };
     let (pages, rest) = pages.as_chunks::<KEPT>();
     let at = |p: &[u8; KEPT]| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
-    if !rest.is_empty() || pages.iter().any(|p| at(p) >= soc.nand.len() / PAGE) {
+    if !rest.is_empty() || pages.iter().any(|p| at(p) >= now.data.len() / PAGE) {
         return false;
     }
     for p in pages {
-        soc.nand[at(p) * PAGE..][..PAGE].copy_from_slice(&p[4..4 + PAGE]);
-        if let Some(spare) = soc.nand_spare.get_mut(at(p)) {
+        now.data[at(p) * PAGE..][..PAGE].copy_from_slice(&p[4..4 + PAGE]);
+        if let Some(spare) = now.spare.get_mut(at(p)) {
             spare.copy_from_slice(&p[4 + PAGE..]);
         }
     }
@@ -105,19 +179,19 @@ fn restore(kept: &[u8], soc: &mut Soc) -> bool {
 
 /// Where the newest copy of the console's settings is, 0x800 bytes. It adds one
 /// at each change (observed with kernels 17511 and 17559).
-fn settings(layout: Option<SpareLayout>, soc: &Soc) -> Option<usize> {
+fn settings(layout: Option<SpareLayout>, now: &Pages) -> Option<usize> {
     const TYPE: u8 = 0x31;
-    if !soc.nand_spare.is_empty() {
+    if !now.spare.is_empty() {
         // The names are free60's: FsSequence, from its lowest byte.
         let first = if layout? == SpareLayout::SmallBlock { 2 } else { 0 };
         let sequence = |s: &[u8; SPARE]| [6, 4, 3, first].map(|i| s[i]);
-        let copies = soc.nand_spare.iter().enumerate().step_by(0x800 / PAGE).filter(|(_, s)| s[0xC] & 0x3F == TYPE);
+        let copies = now.spare.iter().enumerate().step_by(0x800 / PAGE).filter(|(_, s)| s[0xC] & 0x3F == TYPE);
         return copies.max_by_key(|&(p, s)| (sequence(s), p)).map(|(p, _)| p * PAGE);
     }
     // On eMMC one of two tables tells, by turns: a SHA-1 of the rest of it, a
     // version at 0x18, then block and size of what raw NAND calls type 0x30,
     // 0x31 and so on.
-    let tables = [0x2FE_8000, 0x2FE_C000].into_iter().filter_map(|t| soc.nand.get(t..t + PAGE));
+    let tables = [0x2FE_8000, 0x2FE_C000].into_iter().filter_map(|t| now.data.get(t..t + PAGE));
     let word = |t: &[u8], at: usize| u32::from_be_bytes(t[at..at + 4].try_into().unwrap());
     let newest = tables.filter(|t| sha1(&[&t[0x14..]]) == t[..0x14]).max_by_key(|t| word(t, 0x18))?;
     let block = word(newest, 0x1C + 4 * (TYPE as usize - 0x30)) >> 16;
@@ -126,24 +200,23 @@ fn settings(layout: Option<SpareLayout>, soc: &Soc) -> Option<usize> {
 
 /// Width and height of the picture on a VGA screen in the settings, 16 bits
 /// each (observed).
-const VGA_SIZE: usize = 0x164;
+pub(crate) const VGA_SIZE: usize = 0x164;
 /// What a console has there that was never on such a screen.
 const NEVER_CHOSEN: [u32; 2] = [0, 640 << 16 | 480];
 const HD: u32 = 1280 << 16 | 720;
 
 /// The console has a VGA screen, for want of the chip that HDMI takes, and
 /// starts with the smallest picture on one that is new to it. Choose 1280x720
-/// there, unless its user has chosen another size.
-fn choose_hd(layout: Option<SpareLayout>, soc: &mut Soc) {
-    let Some(at) = settings(layout, soc).map(|s| s + VGA_SIZE) else { return };
-    let Some(size) = soc.nand.get_mut(at..at + 4) else { return };
-    if !NEVER_CHOSEN.iter().any(|n| n.to_be_bytes() == size) {
-        return;
-    }
-    size.copy_from_slice(&HD.to_be_bytes());
+/// there, unless its user has chosen another size. A damaged page stays one that
+/// can be told.
+fn choose_hd(layout: Option<SpareLayout>, now: &mut Pages) {
+    let Some(at) = settings(layout, now).map(|s| s + VGA_SIZE) else { return };
     let page = at / PAGE;
-    if let Some(spare) = soc.nand_spare.get_mut(page) {
-        fix_edc(&soc.nand[page * PAGE..(page + 1) * PAGE], spare);
+    let whole = |data: &[u8]| now.spare.get(page).is_none_or(|spare| edc_ok(data, spare));
+    if now.data.get(page * PAGE..(page + 1) * PAGE).is_some_and(whole)
+        && NEVER_CHOSEN.iter().any(|n| n.to_be_bytes() == now.data[at..at + 4])
+    {
+        now.put(at, &HD.to_be_bytes());
     }
 }
 
@@ -182,6 +255,7 @@ mod tests {
         let mut spare = vec![[0xFF; SPARE]; 0x8_0000 / PAGE];
         spare[SETTINGS..][..8].fill(page(0x31, 3));
         spare[SETTINGS + BLOCK..][..BLOCK].fill(page(0x31, 2));
+        spare[SETTINGS..][..2 * BLOCK].iter_mut().for_each(|s| fix_edc(&[0; PAGE], s));
         (n.image.spare, n.image.layout) = (Some(spare), Some(SpareLayout::SmallBlock));
         n
     }
@@ -255,6 +329,39 @@ mod tests {
         let (full, mut chosen) = (1920 << 16 | 1080, raw());
         chosen.image.data[newest + VGA_SIZE..][..4].copy_from_slice(&u32::to_be_bytes(full));
         assert_eq!(size(&start(chosen, &dir, true).1, newest), full);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_console_starts_with_what_was_changed_while_it_was_off() {
+        let dir = folder("off");
+        let file = dir.join("settings.bin");
+        for (nand, at) in [(raw as fn() -> Nand, (SETTINGS + 4) * PAGE), (emmc, 0x311 * 0x4000)] {
+            let mut r = Record::open(nand().image, &file).unwrap();
+            r.put(0x2C, &[0, 0, 0, 3]);
+            r.save().unwrap();
+            let (_, soc, _) = start(nand(), &dir, true);
+            assert_eq!((soc.nand[at + 0x2F], size(&soc, at)), (3, HD), "with the size of a first start");
+            // Nothing else is another.
+            let other = soc.nand.iter().zip(&nand().image.data).filter(|(a, b)| a != b).count();
+            assert_eq!(other, 1 + HD.to_be_bytes().iter().filter(|b| **b != 0).count());
+            let page = at / PAGE;
+            assert!(soc.nand_spare.get(page).is_none_or(|s| edc_ok(&soc.nand[at..at + PAGE], s)));
+        }
+
+        let kept = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+        for file in &kept {
+            fs::write(file, b"damaged").unwrap();
+        }
+        assert!(Record::open(raw().image, &file).is_err_and(|e| e.contains("damaged")));
+        let mut without = nand(0x8_0000);
+        without.image.data[0x100] = 1;
+        assert!(Record::open(without.image, &file).is_err_and(|e| e.contains("no settings")));
+        for page in [SETTINGS + 4, SETTINGS + 5] {
+            let mut torn = raw();
+            torn.image.data[page * PAGE] = 1;
+            assert!(Record::open(torn.image, &file).is_err_and(|e| e.contains("damaged")));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

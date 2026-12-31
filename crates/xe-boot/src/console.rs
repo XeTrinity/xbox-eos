@@ -4,11 +4,12 @@ use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
-use xe_kernel::{kernel::Kernel, update::Update};
+use xe_kernel::{kernel::Kernel, settings::Settings, update::Update};
 use xe_machine::{Machine, Stop};
 
 use crate::flash::Kept;
 use crate::region::Region;
+use crate::swap_in;
 
 pub enum Console {
     /// Starts from a NAND dump and runs the kernel in it.
@@ -70,16 +71,11 @@ impl Updated {
         Ok(Updated { kernel, settings: None, started: false })
     }
 
-    /// Start with the settings in a file, if there is one, and `keep` those
-    /// that change there.
-    pub(crate) fn use_settings(&mut self, file: &Path, keep: bool) -> Result<(), String> {
-        match std::fs::read(file) {
-            Ok(kept) => self.kernel.use_settings(&kept),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", file.display())),
-        }
-        self.settings = keep.then(|| file.to_owned());
-        Ok(())
+    /// Start with these settings. What changes is kept in the file, if there is
+    /// one.
+    pub(crate) fn use_settings(&mut self, settings: Settings, file: Option<&Path>) {
+        self.kernel.use_settings(settings);
+        self.settings = file.map(Into::into);
     }
 
     fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
@@ -92,10 +88,9 @@ impl Updated {
         let stop = self.kernel.run(max, breakpoints);
         if let Some(file) = &self.settings
             && let Some(new) = self.kernel.new_settings()
-            && let whole = file.with_extension("new")
-            && let Err(e) = std::fs::write(&whole, new).and_then(|()| std::fs::rename(&whole, file))
+            && let Err(e) = swap_in(file, &new)
         {
-            self.kernel.note(format!("{}: {e}", file.display()));
+            self.kernel.note(e);
         }
         stop
     }

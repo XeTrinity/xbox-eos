@@ -4924,6 +4924,7 @@ dependencies = [
  "serde",
  "sha2",
  "toml",
+ "windows-sys 0.61.2",
  "xe-cpu",
  "xe-crypto",
  "xe-kernel",

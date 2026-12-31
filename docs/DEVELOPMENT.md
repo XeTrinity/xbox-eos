@@ -111,6 +111,11 @@ Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-
   [on a console](BOOT_LOG.md#region-trinity). By default it is `free`, which no real console is: every
   title starts. The console is one for North America, and turns into one for another region while a game
   or a disc in the dashboard needs that. So games that ask for the region get an answer that suits them.
+- The console's own settings are in `console-settings.bin`, in the order and with the numbers of
+  `ExGetXConfigSetting` (`src/settings.rs`). A new console has this computer's time zone in them, if the
+  dashboard knows one with the same time. The launcher changes that file, or the one beside a NAND dump,
+  while the console is off (`xe-boot/src/options.rs`). It has no copy of its own.
+  [What is where](BOOT_LOG.md#what-a-user-sets-in-the-dashboard-17559).
 - A saved state has the kernel's part and the machine's, and fits only the same region and the same files
   of the same version of the update: not the package alone if it was made with the whole update, nor the
   other way around. One made with the fonts of a dump needs them again; one made without them goes on
@@ -183,7 +188,7 @@ was. The start of the file has all options and tells how to describe a scene.
 - **Kernel and devices:** digital audio, network, Kinect, and page protection (a store to a
   read-only page succeeds). A console that is turned off from the dashboard is off at once, without the
   mode in which it still downloads.
-- **Graphics:** anisotropic filtering, and the gamma ramp on scan-out.
+- **Graphics:** anisotropic filtering, and the gamma ramp and the reference levels on scan-out.
 - **Mouse:** the menus are found by what they draw. That was checked with dashboards 9199, 12416, 12625,
   13599, 13604, 14719, 15574, 16202, 17511 and 17559. Pages with a layout of their own only have the
   buttons, such as the tabs in the network settings.

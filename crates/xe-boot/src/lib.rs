@@ -11,12 +11,14 @@ pub mod controls;
 pub mod drives;
 mod flash;
 pub mod games;
+pub mod options;
 pub mod region;
 pub mod settings;
 pub mod setup;
 pub mod shelf;
 pub mod updates;
 pub mod versions;
+mod zone;
 
 use std::fs::File;
 use std::io::Read;
@@ -50,6 +52,9 @@ pub struct BootConfig {
     pub settings: Option<PathBuf>,
     /// The user's folder, where it is kept which dashboard used a drive last.
     pub home: Option<PathBuf>,
+    /// Whether a console that starts from an update, and has no settings yet, gets
+    /// this computer's time zone.
+    pub local_zone: bool,
     /// Stop on accesses to devices that are not modeled (off: log them
     /// and read zero).
     pub strict: bool,
@@ -90,6 +95,7 @@ impl Default for BootConfig {
             region: Default::default(),
             settings: None,
             home: None,
+            local_zone: false,
             strict: true,
             stub_regs: Vec::new(),
             trace_len: 48,
@@ -122,6 +128,7 @@ impl BootConfig {
             region: s.region,
             settings: Some(home.join("console-settings.bin")),
             home: Some(home.into()),
+            local_zone: true,
             ..Self::in_folder(home)
         }
     }
@@ -236,6 +243,12 @@ pub fn plugged(cfg: &BootConfig, used: Used, drive: &Path, notes: &mut Vec<Strin
     warnings
 }
 
+/// Write a file anew. If that fails, the old one stays as it was.
+fn swap_in(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    let new = file.with_extension("new");
+    std::fs::write(&new, bytes).and_then(|()| std::fs::rename(&new, file)).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 /// The time at power-on.
 fn power_on(cfg: &BootConfig) -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -275,7 +288,9 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     let used = Used { dashboard: Some(update.dashboard()), backup: false };
     let mut machine = Updated::new(update, power_on(cfg), cfg.region)?;
     if let Some(file) = &cfg.settings {
-        machine.use_settings(file, !cfg.hdd_scratch)?;
+        let (settings, damaged) = options::of_update(cfg, file)?;
+        notes.extend(damaged.map(|d| format!("{d}: starting with what can be read of it")));
+        machine.use_settings(settings, (!cfg.hdd_scratch).then_some(file));
     }
     let machine = Console::Update(Box::new(machine));
     Ok(Prepared { machine, notes, warnings: Vec::new(), used, chain: "system update".into() })

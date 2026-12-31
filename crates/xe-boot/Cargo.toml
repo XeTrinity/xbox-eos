@@ -15,3 +15,6 @@ dirs = "7"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 toml = "1.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }

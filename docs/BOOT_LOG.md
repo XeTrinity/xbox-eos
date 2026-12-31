@@ -412,6 +412,33 @@ Seen with values changed in the emulator only, never in a dump.
 
 The numbers of each region are in `crates/xe-boot/src/region.rs`, with where they come from.
 
+### What a user sets in the dashboard (17559)
+
+Each was changed in the dashboard and what the console kept was compared, with a system update and on the
+Trinity. "Number" is the one in category 3 of `ExGetXConfigSetting`, "at" the place in the record of 0x800
+bytes on the console. That record has no checksum: only the error correction of its pages tells that it is whole.
+
+| Setting | Number | At | Values |
+|---|---|---|---|
+| Time zone | 1 to 7 | 0x08 to 0x20 | minutes to add for Greenwich's time, the two names, when standard time and daylight saving begin (month, week or 5 for the last, weekday, hour), and minutes to add in each |
+| Language | 9 | 0x2C | 1 English, 2 Japanese, 3 German, 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 and 17 Chinese, 9 Portuguese, 11 Polish, 12 Russian, 13 Swedish, 14 Turkish, 15 Norwegian, 16 Dutch |
+| Screen format | 0xA | 0x30 | 0x1_0000 for a wide screen, only offered with 640x480, 1024x768 and 1280x1024 |
+| Digital output | 0xB | 0x34 | |
+| Many | 0xC | 0x38 | see below |
+| Country | 0xE | 0x40 | as in Xenia's `xconfig.h`, and 111 for "Other" |
+| Size of the picture | 0x13 with HDMI | 0x164 with VGA | width and height in 16 bits each; for 1080 lines the height is -1080 |
+| Reference levels | 0x29 | 0x1E8 with VGA | 0x200 intermediate, 0x100 expanded (HDMI) |
+| Auto-off | 2 of category 7 | 0x20A | 0x003C after an hour, 0x8168 after six, 0x8000 never |
+
+- **The bits of 0xC:** 0x2 no daylight saving, 0x8 a day of 24 hours, 0x40 the initial setup is done, 0x100 no
+  sounds in the dashboard, 0x2000 start the disc in the drive, 0x2_0000 start Media Center. 0x8000 comes with
+  the answers in the setup.
+- **The initial setup** asks for the language, the country, content controls and the network, not for the time
+  zone. A console with only the language, the country and 0x40 starts right into the dashboard. Without 0x40
+  the setup is there again, but with 0x8000 only its last page.
+- **A wide screen with 640x480** makes the console draw 1280x720.
+- **Reference levels** say how bright the signal to the screen is. The picture in memory stays the same.
+
 ## Older kernels
 
 We tried eight kernels from 9199 to 16202. xeBuild made the images from the three consoles' 17511

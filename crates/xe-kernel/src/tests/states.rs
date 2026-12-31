@@ -121,7 +121,7 @@ fn a_console_free_of_regions_goes_to_that_of_the_disc() {
         k.r16(0x8E03_8602)
     };
     assert_eq!(insert(&mut k, JAPANESE), Region::NORTH_AMERICA.games, "the first setup is not in the language of a disc");
-    k.use_settings(&[0, 3, 0, 12, 0, 4, 0, 0, 0, 0x40]);
+    k.use_settings([((3, 0xC), vec![0, 0, 0, 0x40])].into());
     assert_eq!(insert(&mut k, PAL), EUROPE.games);
     assert_eq!(k.region, EUROPE, "its television and DVDs too");
     k.machine.soc.dvd.unit.disc = None;
