@@ -59,8 +59,6 @@ export type Preferences = Settings & {
   ready: boolean;
   /** The dashboard of Microsoft's update that the console starts from, or null for the user's NAND files. */
   update: number | null;
-  /** Whether the key is there that games from discs need with such an update. */
-  game_key: boolean;
   /** Why the settings had to start afresh. Told once. */
   trouble: string | null;
 };

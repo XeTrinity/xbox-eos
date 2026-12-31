@@ -5,9 +5,9 @@
 The console setup page has both. You can set up both and switch while the console is off. They share
 your drives.
 
-- **Microsoft's update** is the dashboard alone, downloaded from Microsoft's own server. Under "Other
+- **Microsoft's update** is downloaded from Microsoft's own server and needs nothing else. Under "Other
   versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
-  sticks that you downloaded yourself, as a ZIP file. Games from discs do not work this way yet. Korean
+  sticks that you downloaded yourself, as a ZIP file. Korean
   letters and some Chinese and Japanese ones are missing or have another shape, unless you have set up
   your own console too: its NAND backup has them, and they are used by themselves. The console's serial
   number, which it wants before it formats a hard drive, is twelve zeros.
@@ -56,7 +56,7 @@ saved, or once you connect other drives or expand one.
 
 ## Games
 
-- Games need the [security value](KEYS.md#security_value) of your console.
+- With the files of your own console, games also need its [security value](KEYS.md#security_value).
 - One marked "Download" was not made from a disc. A normal console refuses it, but it starts here.
 - If your dump has the disc's security sector, put it next to the image under the same name, with
   `.security` or `.ss`. Without one, the emulator makes one up and has it accepted.

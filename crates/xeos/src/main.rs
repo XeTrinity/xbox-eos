@@ -36,7 +36,7 @@ USAGE:
   xeos boot --update FILE.zip ...
                       start with our own kernel from Microsoft's system update
                       for USB sticks. Needs no NAND dump, keys or fuses, but
-                      uses the fonts of a dump, and game_key for discs
+                      uses the fonts of a dump
   xeos disk create FILE [--gb N]
                       make an empty hard drive, by default 20 GB, formatted as
                       the console does it; the file only takes the space that

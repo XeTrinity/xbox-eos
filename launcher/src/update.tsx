@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { ChevronDown, ChevronRight, Download, FileInput, Trash2, TriangleAlert, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, FileInput, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { Working } from "./drives";
 import { size } from "./game";
@@ -14,7 +14,6 @@ const named = (dashboard: number) => `2.0.${dashboard}.0`;
 type Props = {
   updates: Updates;
   now: native.Updates;
-  gameKey: boolean;
   /** Whether a file hangs over the window. */
   over: boolean;
   /** Why the console cannot be changed now. */
@@ -22,7 +21,7 @@ type Props = {
 };
 
 /** Setting up a console from Microsoft's system update. */
-export function UpdateSetup({ updates, now, gameKey, over, off }: Props) {
+export function UpdateSetup({ updates, now, over, off }: Props) {
   const [more, setMore] = useState(false);
   const { work, stopping } = updates;
   const here = now.versions.filter((v) => v.here);
@@ -80,12 +79,6 @@ export function UpdateSetup({ updates, now, gameKey, over, off }: Props) {
             </div>
           )}
         </div>
-      )}
-      {!gameKey && (
-        <p className="flex gap-3 px-4 text-[13px] text-pretty">
-          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
-          Games from discs don't start this way yet. They need the files of your own console.
-        </p>
       )}
       {here.length > 0 && (
         <>

@@ -6,11 +6,11 @@ There are two ways to start it:
 - **From the files of a console you own.** Its bootloaders, hypervisor, kernel and dashboard
   run the way they do on the hardware, instead of being imitated.
 - **From Microsoft's system update.** The launcher downloads it from Microsoft, and you need no
-  console. The dashboard is the real one, and the kernel below it is ours. Games from discs do
-  not start this way yet.
+  console. The dashboard is the real one, and the kernel below it is ours.
 
-**This project has no keys, no Microsoft code and no games**, and does not say where to get
-keys or games.
+**This project has no Microsoft code and no games**, and does not say where to get games. Play the
+ones you own. It has one key, the same in every Xbox 360, which opens the programs on game discs. It
+has none that belongs to a single console.
 
 > [!WARNING]
 > Profiles and saves made with Microsoft's system update are for this emulator only. A real Xbox 360
@@ -45,8 +45,8 @@ card with a current driver for Vulkan or Direct3D 12.
 Download `xbox-eos.exe` from [Releases](https://github.com/XeTrinity/xbox-eos/releases)
 and open it. Windows may warn about it, because the program is not signed. You can also [build it yourself](docs/DEVELOPMENT.md#build).
 
-1. **Set up your console** on the console setup page. Either press "Download from Microsoft", which
-   is enough for the dashboard. Or choose "My own console" and drop its files there. You need a
+1. **Set up your console** on the console setup page. Either press "Download from Microsoft", and you
+   are done. Or choose "My own console" and drop its files there. You need a
    NAND backup, the fuses and the 1BL key, and for games the security value:
    [where to get them](docs/KEYS.md). The page says if something is missing.
 2. **Press Turn on**, at the bottom left, to start the console. Plug in a gamepad, or use the keyboard:

@@ -9,7 +9,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::controls::{self, BUTTONS, CONTROLS, Control};
 use xe_boot::settings::{Accent, Mouse, Settings, View};
-use xe_boot::{BootConfig, cache, drives, load_keys, shelf};
+use xe_boot::{BootConfig, cache, drives, shelf};
 
 use crate::console::Console;
 use crate::{Home, lock};
@@ -36,9 +36,6 @@ pub struct Preferences {
     cache: u64,
     /// Whether the console's files are there.
     ready: bool,
-    /// Whether the key is there with which a console that starts from a system update
-    /// can open Microsoft's discs.
-    game_key: bool,
     trouble: Option<String>,
 }
 
@@ -68,7 +65,6 @@ pub fn preferences(home: State<'_, Home>, trouble: State<'_, Trouble>) -> Prefer
     Preferences {
         on_accent: settings.accent.text(),
         ready: files.complete(),
-        game_key: load_keys(&files.keys).is_ok_and(|k| k.game.is_some()),
         settings,
         home: home.0.clone(),
         drives_folder: drives::usual_folder(&home.0),

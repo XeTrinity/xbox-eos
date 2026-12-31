@@ -173,7 +173,7 @@ export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps 
             <Choice name="Start the console from" value={way} options={[...ways]} onChange={choose} />
           </Row>
         </Group>
-        {way === "nand" ? body(setup) : <UpdateSetup updates={updates} now={now} gameKey={prefs.game_key} over={over} off={off} />}
+        {way === "nand" ? body(setup) : <UpdateSetup updates={updates} now={now} over={over} off={off} />}
       </>
     );
   };

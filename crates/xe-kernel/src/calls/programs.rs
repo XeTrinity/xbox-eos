@@ -133,7 +133,7 @@ pub(super) const TABLE: Table = &[
         }
         let mut sealed = [0; 16];
         k.read(a[0] + KEY, &mut sealed);
-        let own = crate::xex::own_key(sealed, k.game_key.as_ref().unwrap_or(&crate::xex::DEVELOPERS));
+        let own = crate::xex::own_key(sealed, &crate::xex::DISCS);
         k.write(a[0] + KEY, &own);
         status::SUCCESS.into()
     }),

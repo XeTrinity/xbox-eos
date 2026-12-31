@@ -97,7 +97,7 @@ impl Kernel {
     }
 
     pub fn load_program(&mut self, name: &str, data: &[u8]) -> Result<u32, u32> {
-        let xex = Xex::parse(data, self.game_key.as_ref()).map_err(|e| {
+        let xex = Xex::parse(data).map_err(|e| {
             self.note(format!("{name}: {e}"));
             status::DLL_NOT_FOUND
         })?;

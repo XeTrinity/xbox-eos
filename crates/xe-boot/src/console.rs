@@ -63,10 +63,8 @@ pub struct Updated {
 }
 
 impl Updated {
-    pub(crate) fn new(update: Update, time: u64, game_key: Option<[u8; 16]>) -> Result<Updated, String> {
-        let mut kernel = Kernel::new(update, time)?;
-        kernel.game_key = game_key;
-        Ok(Updated { kernel, settings: None, started: false })
+    pub(crate) fn new(update: Update, time: u64) -> Result<Updated, String> {
+        Ok(Updated { kernel: Kernel::new(update, time)?, settings: None, started: false })
     }
 
     /// Start with the settings in a file, if there is one, and `keep` those

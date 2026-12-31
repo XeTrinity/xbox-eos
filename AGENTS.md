@@ -28,7 +28,9 @@ whatever writes it. What a maintainer asks for wins over them.
   hold the same data. `user/` is ignored by git; keep such files there, and check
   `git status` before you commit. Do not send them to an online service.
 - **Never add Microsoft code, keys, or data out of a console**, tests included. If the
-  emulator needs some, it takes it from the user's own files while running.
+  emulator needs some, it takes it from the user's own files while running. The one
+  exception, decided by the maintainer, is the key to game discs in
+  `crates/xe-kernel/src/xex.rs`. It is no precedent for another one.
 - **Never use leaked source or SDKs.** Other emulators and open source projects are
   for facts: write what you learned in your own words and name the source. Copy no code.
 - **Never fake a result.** No special cases for one game, no made-up value to get past

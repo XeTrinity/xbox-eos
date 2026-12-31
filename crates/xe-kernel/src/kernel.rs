@@ -213,10 +213,6 @@ pub struct Kernel {
     pub(crate) installed: BTreeMap<u32, MountedDisc>,
     /// What the title's drivers are to do, by address.
     pub(crate) requests: BTreeMap<u32, calls::Request>,
-    /// Opens the programs on Microsoft's discs. It is in no update: consoles
-    /// make it from a value in their processor, so only a user who has one can
-    /// bring it.
-    pub game_key: Option<[u8; 16]>,
     /// An address that was used in the current call and is not mapped.
     pub fault: Option<u32>,
     pub(crate) turns: u64,
@@ -263,7 +259,7 @@ xe_state::state!(Kernel {
     memory, cpus, threads, ended, timers, objects, handles, names, modules, disc, discs, drives, plugs, packages, installed, requests, fault, turns,
     reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop,
 } skip {
-    machine, update, system_paths, game_key, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
+    machine, update, system_paths, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
     log, trace, calls, variables, short, posted, stubs,
 });
 
@@ -297,7 +293,6 @@ impl Kernel {
             packages: BTreeMap::new(),
             installed: BTreeMap::new(),
             requests: BTreeMap::new(),
-            game_key: None,
             fault: None,
             turns: 0,
             earlier: 0,

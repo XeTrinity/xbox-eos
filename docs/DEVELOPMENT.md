@@ -95,9 +95,8 @@ The launcher downloads an update and keeps it in `updates` in the user's folder.
 is `update` in `settings.toml`, which `xe-view` follows too, unless `--nand` or `--update` is given.
 Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-boot/src/updates.rs`.
 
-- Programs on Microsoft's discs are encrypted with a key that is in no update. They only start with
-  `game_key` in [keys.toml](KEYS.md#game_key). Others start without it, also those made only for
-  downloads that are on a disc.
+- Programs on Microsoft's discs are encrypted with a key that is in no update. It is `DISCS` in
+  `src/xex.rs`, the only key in the source.
 - An update only has patches for two of the console's big fonts. They are whole in the NAND dump of any
   console, so the one in the user's folder, or `--nand FILE` beside `--update`, lends them. That takes
   no keys. Otherwise another font of the update stands in (`src/fonts.rs`). The notes tell which it was.

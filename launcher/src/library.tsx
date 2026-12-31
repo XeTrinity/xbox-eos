@@ -83,15 +83,6 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
           </Button>
         </div>
       )}
-      {prefs.ready && prefs.update !== null && !prefs.game_key && !!games?.length && (
-        <div className="m-4 mb-0 flex items-center gap-3 rounded-ui border border-line bg-panel px-4 py-3">
-          <TriangleAlert className="size-4 shrink-0 text-warn" />
-          <p className="flex-1 text-[13px] text-pretty">
-            Games from discs don't start yet with Microsoft's update. They need the files of your own console.
-          </p>
-          <Button onClick={() => go("console")}>Console setup</Button>
-        </div>
-      )}
       {!games && <LoaderCircle className="mx-auto mt-24 size-5 animate-spin text-muted" />}
       {games?.length === 0 && (
         <Empty title="No games yet">

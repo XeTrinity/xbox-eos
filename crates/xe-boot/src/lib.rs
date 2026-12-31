@@ -210,10 +210,6 @@ fn flash_memory(dump: &Path) -> Result<Vec<u8>, String> {
 
 fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     let mut notes = Vec::new();
-    let game_key = if cfg.keys.exists() { load_keys(&cfg.keys)?.game } else { None };
-    if game_key.is_none() {
-        notes.push("no game_key in keys.toml: only games that are not encrypted can be started (see docs/KEYS.md)".into());
-    }
     let dump = flash_memory(&cfg.nand);
     let update = Update::open(update, dump.as_deref().ok())?;
     let nand = cfg.nand.display();
@@ -222,7 +218,7 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
         Ok(_) => format!("{nand} does not have both of the console's fonts whole: {FEWER_LETTERS}"),
         Err(why) => format!("no NAND dump to take the console's fonts from ({nand}: {why}): {FEWER_LETTERS}"),
     });
-    let mut machine = Updated::new(update, power_on(cfg), game_key)?;
+    let mut machine = Updated::new(update, power_on(cfg))?;
     if let Some(file) = &cfg.settings {
         machine.use_settings(file, !cfg.hdd_scratch)?;
     }

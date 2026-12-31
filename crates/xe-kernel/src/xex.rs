@@ -106,8 +106,7 @@ pub struct Xex {
 xe_state::state!(Xex { header, image, base, flags, entry, sections, libraries, exports });
 
 impl Xex {
-    /// `game_key` opens those that are encrypted.
-    pub fn parse(file: &[u8], game_key: Option<&[u8; 16]>) -> R<Self> {
+    pub fn parse(file: &[u8]) -> R<Self> {
         if file.get(..4) != Some(b"XEX2") {
             return Err("not a program".into());
         }
@@ -124,7 +123,7 @@ impl Xex {
         }
         let load_address = word(&header, security + 0x110)?;
         let base = find(&header, header::IMAGE_BASE)?.unwrap_or(load_address);
-        let data = decrypt(&header, security, &file[size..], game_key)?;
+        let data = decrypt(&header, security, &file[size..])?;
         let image = unpack(&header, &data, image_size)?;
         let sections = sections(&header, security, base, image_size)?;
         let libraries = libraries(&header, &image, base)?;
@@ -207,6 +206,10 @@ fn format(header: &[u8]) -> R<usize> {
 pub const KEY: usize = 0x150;
 /// What programs that Microsoft did not sign are encrypted with.
 pub const DEVELOPERS: [u8; 16] = [0; 16];
+/// What the programs of Microsoft's discs are encrypted with, on every console the
+/// same. From the Xenia project (`xex_module.cc`). It is the only key in the source.
+#[rustfmt::skip]
+pub const DISCS: [u8; 16] = [0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3, 0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91];
 
 /// Each program has a key of its own, which is itself encrypted with another.
 pub fn own_key(sealed: [u8; 16], with: &[u8; 16]) -> [u8; 16] {
@@ -215,7 +218,7 @@ pub fn own_key(sealed: [u8; 16], with: &[u8; 16]) -> [u8; 16] {
     own.into()
 }
 
-fn decrypt<'a>(header: &[u8], security: usize, data: &'a [u8], game_key: Option<&[u8; 16]>) -> R<Cow<'a, [u8]>> {
+fn decrypt<'a>(header: &[u8], security: usize, data: &'a [u8]) -> R<Cow<'a, [u8]>> {
     let format = format(header)?;
     if half(header, format + 4)? == 0 {
         return Ok(data.into());
@@ -229,7 +232,7 @@ fn decrypt<'a>(header: &[u8], security: usize, data: &'a [u8], game_key: Option<
         Some(block) => header.get(format + 16..format + 36) == Some(&xe_crypto::sha1(&[block])[..]),
         None => !packed && data.starts_with(b"MZ"),
     };
-    for key in game_key.into_iter().chain([&DEVELOPERS]) {
+    for key in [&DISCS, &DEVELOPERS] {
         let cipher = Aes128::new(&own_key(sealed, key).into());
         let mut out = data.to_vec();
         let mut before = [0; 16];
@@ -243,10 +246,7 @@ fn decrypt<'a>(header: &[u8], security: usize, data: &'a [u8], game_key: Option<
             return Ok(out.into());
         }
     }
-    Err(match game_key {
-        Some(_) => "the program is encrypted with another key".into(),
-        None => "the program is encrypted, and the key to games is missing".into(),
-    })
+    Err("the program is encrypted with another key".into())
 }
 
 fn unpack(header: &[u8], data: &[u8], size: usize) -> R<Vec<u8>> {
@@ -370,6 +370,25 @@ mod tests {
         file.truncate(0x2C);
         assert!(version(&file).is_err());
         assert!(version(&words(&[0, 0, 0, 0, 0, 0])).is_err());
+    }
+
+    #[test]
+    fn programs_of_discs_and_of_developers_are_decrypted_and_no_others() {
+        const FORMAT: usize = 0x20;
+        let mut header = vec![0; KEY + 16];
+        let words = [0, 0, 0, 0, 0, 1, header::FILE_FORMAT, FORMAT as u32, 8, 1 << 16];
+        header.chunks_exact_mut(4).zip(words).for_each(|(h, w)| h.copy_from_slice(&w.to_be_bytes()));
+        let sealed = [7; 16];
+        header[KEY..].copy_from_slice(&sealed);
+        let plain = *b"MZ and some more";
+        let open = |key| {
+            let mut data = plain.into();
+            aes::cipher::BlockCipherEncrypt::encrypt_block(&Aes128::new(&own_key(sealed, key).into()), &mut data);
+            decrypt(&header, 0, &data).map(Cow::into_owned)
+        };
+        assert_eq!(open(&DISCS).unwrap(), plain);
+        assert_eq!(open(&DEVELOPERS).unwrap(), plain);
+        assert!(open(&[1; 16]).is_err());
     }
 
     #[test]
