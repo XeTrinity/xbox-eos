@@ -1,4 +1,5 @@
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::Context;
@@ -6,12 +7,15 @@ use eframe::egui::Context;
 use crate::console::Console;
 use crate::worker::RunState;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Order {
     Pause,
     Run,
     Restart,
     Off,
+    /// Plug this USB drive in.
+    Connect(PathBuf),
+    Disconnect(PathBuf),
 }
 
 fn order(line: &str) -> Option<Order> {
@@ -20,7 +24,12 @@ fn order(line: &str) -> Option<Order> {
         "run" => Order::Run,
         "restart" => Order::Restart,
         "off" => Order::Off,
-        _ => return None,
+        // A name can end in a space.
+        _ => match line.trim_end_matches('\r').split_once(' ')? {
+            ("connect", drive) => Order::Connect(drive.into()),
+            ("disconnect", drive) => Order::Disconnect(drive.into()),
+            _ => return None,
+        },
     })
 }
 
@@ -57,10 +66,14 @@ impl Remote {
             _ => "starting",
         };
         if std::mem::replace(&mut self.told, now) != now {
-            // Nobody may be listening any more.
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{now}").and_then(|()| out.flush());
+            self.say(now);
         }
+    }
+
+    pub fn say(&self, line: &str) {
+        // Nobody may be listening any more.
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
     }
 }
 
@@ -71,6 +84,12 @@ mod tests {
     #[test]
     fn orders_are_words() {
         assert_eq!(["pause", "run\r", "restart", "off"].map(order), [Order::Pause, Order::Run, Order::Restart, Order::Off].map(Some));
+        assert_eq!(
+            [" pause", "run ", " restart \r", "\toff "].map(order),
+            [Order::Pause, Order::Run, Order::Restart, Order::Off].map(Some)
+        );
         assert_eq!(order("eject everything"), None);
+        assert_eq!(order("connect D:/My drives/USB drive.img\r"), Some(Order::Connect("D:/My drives/USB drive.img".into())));
+        assert_eq!(order("disconnect a.img"), Some(Order::Disconnect("a.img".into())));
     }
 }

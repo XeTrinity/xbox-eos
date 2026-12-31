@@ -9,6 +9,9 @@
 //! OHCI. The drives are high-speed ones and stay. All that they need is EHCI's
 //! asynchronous schedule; its periodic one never runs.
 
+use std::path::Path;
+
+use crate::disk_image::DiskImage;
 use crate::dma::Dma;
 use crate::pad::{Answer, Pad};
 use crate::usb_disk::{PACKET, UsbDisk};
@@ -154,6 +157,9 @@ pub struct Usb {
     pub pad: Pad,
     plugged: bool,
     pub disks: [UsbDisk; DISKS],
+    /// Whether there has been a drive. Until then nobody waits for the host's lists, and
+    /// looking at them would cost speed for nothing.
+    had_disk: bool,
     /// Ticks since the host with the drives last looked at its lists, and how
     /// often in a row it found nothing.
     since: u64,
@@ -172,6 +178,7 @@ impl Default for Usb {
             pad: Pad::default(),
             plugged: false,
             disks: Default::default(),
+            had_disk: false,
             since: 0,
             idle: 0,
             fast: false,
@@ -692,12 +699,32 @@ impl Usb {
         self.plugged
     }
 
+    /// Plug a drive in, or give it back if there is one in every port.
+    pub fn plug_drive(&mut self, image: DiskImage) -> Result<(), DiskImage> {
+        let Some(free) = self.disks.iter_mut().find(|d| d.image.is_none()) else { return Err(image) };
+        free.reset();
+        free.image = Some(image);
+        self.attach();
+        Ok(())
+    }
+
+    /// Pull a drive out. Nothing is held back that its file does not have yet.
+    pub fn pull_drive(&mut self, path: &Path) -> Option<DiskImage> {
+        let disk = self.disks.iter_mut().find(|d| d.image.as_ref().is_some_and(|i| i.path == path))?;
+        disk.reset();
+        let image = disk.image.take();
+        self.idle = 0;
+        self.attach();
+        image
+    }
+
     /// Show the controller to whichever host owns its port, and the drives to
     /// the one that is quick enough.
     fn attach(&mut self) {
         let high = self.ehci[0].owns(0);
         self.ehci[0].connect(0, self.plugged && high);
         self.ohci[0].connect(0, self.plugged && !high);
+        self.had_disk |= self.disks.iter().any(|d| d.image.is_some());
         let host = &mut self.ehci[DISK_HOST];
         for (n, d) in self.disks.iter().enumerate() {
             host.connect(n, d.image.is_some() && host.owns(n));
@@ -705,7 +732,8 @@ impl Usb {
     }
 
     fn step(&self) -> Option<u64> {
-        let on = self.ehci[DISK_HOST].scheduled() && self.disks.iter().any(|d| d.image.is_some());
+        // What is asked of a drive that was pulled out has to fail, whenever that is.
+        let on = self.ehci[DISK_HOST].scheduled() && self.had_disk;
         on.then_some(if self.idle < PATIENCE { MICROFRAME } else { FRAME })
     }
 
@@ -724,7 +752,10 @@ impl Usb {
             self.idle = if busy { 0 } else { self.idle.saturating_add(1) };
         }
         if self.step().is_none() {
-            (self.since, self.idle) = (0, 0);
+            self.since = 0;
+        }
+        if !self.ehci[DISK_HOST].scheduled() {
+            self.idle = 0;
         }
         self.acc += ticks;
         while self.acc >= FRAME {
@@ -751,11 +782,12 @@ impl Usb {
 
 xe_state::state!(Ohci { regs, delay, irq });
 xe_state::state!(Ehci { regs, irq });
-xe_state::state!(Usb { ohci, ehci, acc, pad, plugged, disks, since, idle } skip { fast });
+xe_state::state!(Usb { ohci, ehci, acc, pad, plugged, disks, had_disk, since, idle } skip { fast });
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xe_state::State;
 
     const HCCA: u32 = 0x1000;
     const ED: u32 = 0x2000;
@@ -892,14 +924,24 @@ mod tests {
             }
             assert_eq!(u.read(EHCI[1] + 0x44) & 7, 3, "connected, changed, not enabled");
             assert_eq!(u.read(EHCI[1] + 0x48) & 1, 0, "no second drive");
-            u.write(EHCI[1] + 0x44, 1 << 12 | 1 << 8);
-            u.write(EHCI[1] + 0x44, 1 << 12);
-            assert_eq!(u.read(EHCI[1] + 0x44) & 5, 5, "a high-speed device");
             let mut d = Driver { u, ram: vec![0; 0x1_0000], address: 0, image };
-            d.control([0, 5, 5, 0, 0, 0, 0, 0]);
-            d.address = 5;
-            d.control([0, 9, 1, 0, 0, 0, 0, 0]);
+            d.connect();
             d
+        }
+
+        /// What the kernel does with a drive that it finds.
+        fn connect(&mut self) {
+            self.u.write(EHCI[1] + 0x44, 1 << 12 | 1 << 8);
+            self.u.write(EHCI[1] + 0x44, 1 << 12);
+            assert_eq!(self.u.read(EHCI[1] + 0x44) & 5, 5, "a high-speed device");
+            self.address = 0;
+            self.control([0, 5, 5, 0, 0, 0, 0, 0]);
+            self.address = 5;
+            self.control([0, 9, 1, 0, 0, 0, 0, 0]);
+        }
+
+        fn receive_nothing(&mut self) -> u32 {
+            self.transfer(IN, 1, 512) & 0xFF
         }
 
         fn transfer(&mut self, pid: u32, endpoint: u32, size: usize) -> u32 {
@@ -993,6 +1035,90 @@ mod tests {
         assert_eq!(d.ram[DATA as usize + 4..][..9], [0xEE; 9]);
         d.command(&[0; 6], 0, false);
         assert_eq!(d.status(), (0, false));
+    }
+
+    #[test]
+    fn a_drive_that_is_pulled_ends_its_transfer_and_has_what_was_written() {
+        let mut d = Driver::new("pulled");
+        d.command(&[0x2A, 0, 0, 0, 0, 3, 0, 0, 1, 0], 512, false);
+        assert_eq!(d.send(OUT, 2, &[7; 512]) & 0xFF, 0);
+        assert_eq!(d.status(), (0, false));
+        // This one is cut short.
+        d.command(&[0x2A, 0, 0, 0, 0, 3, 0, 0, 2, 0], 1024, false);
+        assert_eq!(d.send(OUT, 2, &[9; 512]) & 0xFF, 0);
+        d.u.take_irqs();
+        let path = d.image.clone();
+        let mut image = d.u.pull_drive(&path).unwrap();
+        assert!(d.u.pull_drive(&path).is_none(), "it is out");
+        assert_eq!(d.u.take_irqs()[3], Some(EHCI_IRQ + 2));
+        assert_eq!(d.u.read(EHCI[1] + 0x44) & 7, 2, "not connected, changed, not enabled");
+        assert_eq!(d.receive_nothing(), token::HALTED | token::NO_ANSWER);
+        d.u.tick(100 * FRAME, &mut d.ram);
+        assert_eq!(d.receive_nothing(), token::HALTED | token::NO_ANSWER, "also one that is asked for much later");
+        let mut sector = [0; 512];
+        image.read(3, &mut sector).unwrap();
+        assert_eq!(sector, [7; 512]);
+
+        assert!(d.u.plug_drive(image).is_ok());
+        assert_eq!(d.u.read(EHCI[1] + 0x44) & 7, 3, "connected, changed, not enabled");
+        assert_eq!(d.receive_nothing(), token::HALTED | token::NO_ANSWER, "it has no address yet");
+        d.connect();
+        d.command(&[0x28, 0, 0, 0, 0, 3, 0, 0, 1, 0], 512, true);
+        assert_eq!(d.receive(1, 512), [7; 512]);
+        assert_eq!(d.status(), (0, false));
+    }
+
+    #[test]
+    fn a_console_that_never_had_a_usb_drive_spends_no_time_on_them() {
+        let mut u = Usb::default();
+        for (r, v) in [(0x40, 1), (8, 0x3F), (0x18, ED), (0, 0x21)] {
+            u.write(EHCI[1] + r, v);
+        }
+        assert_eq!(u.next_event(), None);
+    }
+
+    #[test]
+    fn a_state_finds_its_drives_in_other_ports() {
+        let images = [0, 1].map(|n| std::env::temp_dir().join(format!("xeos-usb-ports-{}-{n}.img", std::process::id())));
+        let open = |n: usize| DiskImage::open(&images[n], true).unwrap();
+        for image in &images {
+            let _ = std::fs::remove_file(image);
+            DiskImage::create_usb(image, 8_000_000_000 / 512).unwrap();
+        }
+        for (then, now, fits) in [([0, 1], [1, 0], true), ([0, 9], [9, 0], true), ([0, 1], [1, 9], false), ([1, 9], [0, 9], false)] {
+            let console = |drives: [usize; DISKS]| {
+                let mut u = Usb::default();
+                for (d, n) in u.disks.iter_mut().zip(drives).filter(|(_, n)| *n < 9) {
+                    d.image = Some(open(n));
+                }
+                u
+            };
+            let mut state = Vec::new();
+            console(then).save(&mut state).unwrap();
+            let mut u = console(now);
+            assert_eq!(u.load(&mut &state[..]).is_ok(), fits, "{then:?} {now:?}");
+            if fits {
+                let paths = u.disks.each_ref().map(|d| d.image.as_ref().map(|i| i.path.clone()));
+                assert_eq!(paths, then.map(|n| images.get(n).cloned()));
+            }
+        }
+        // A copy of a drive that went its own way has the same name for itself.
+        std::fs::copy(&images[0], &images[1]).unwrap();
+        DiskImage::open(&images[1], false).unwrap().write(0, &[1; 512]).unwrap();
+        let console = |drives: [usize; DISKS]| {
+            let mut u = Usb::default();
+            for (d, n) in u.disks.iter_mut().zip(drives) {
+                d.image = Some(open(n));
+            }
+            u
+        };
+        let mut state = Vec::new();
+        console([0, 1]).save(&mut state).unwrap();
+        let mut u = console([1, 0]);
+        u.load(&mut &state[..]).unwrap();
+        assert_eq!(u.disks.each_ref().map(|d| &d.image.as_ref().unwrap().path), images.each_ref());
+        drop(u);
+        images.iter().for_each(|i| std::fs::remove_file(i).unwrap());
     }
 
     #[test]

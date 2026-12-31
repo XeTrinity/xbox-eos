@@ -12,7 +12,7 @@ use crate::perf::{Made, Meter, Ran, SoundState};
 use crate::sound::Queue;
 use xe_boot::{BootConfig, console::Console};
 use xe_gpu::host::Card;
-use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, disk_image::DiskImage, menu, smc::Power, tray};
+use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, disk_image::DiskImage, menu, smc::Power, tray, usb::DISKS};
 use xe_probe::Track;
 
 pub enum Cmd {
@@ -29,6 +29,9 @@ pub enum Cmd {
     Eject,
     /// Change what is in the tray.
     Disc(Option<Box<Disc>>),
+    /// Plug a USB drive in. The sender goes once that is done, here and below.
+    PlugDrive(Box<DiskImage>, Sender<()>),
+    PullDrive(PathBuf, Sender<()>),
     /// Tell the name and the picture of the title with this number, if it is
     /// running.
     Name(u32, Sender<(String, Vec<u8>)>),
@@ -336,6 +339,11 @@ fn drives(soc: &mut Soc) -> impl Iterator<Item = &mut DiskImage> {
     soc.usb.disks.iter_mut().map(|d| &mut d.image).chain([&mut soc.hdd.unit.image]).flatten()
 }
 
+/// Which USB drive is in each port.
+fn usb_paths(soc: &Soc) -> [Option<PathBuf>; DISKS] {
+    soc.usb.disks.each_ref().map(|d| d.image.as_ref().map(|i| i.path.clone()))
+}
+
 /// Replace the session's machine with a saved one. The drives stay: `cfg`
 /// must not name them, since the old machine still holds their files.
 fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String> {
@@ -343,7 +351,13 @@ fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String>
     swap_drives(s, &mut new);
     let mut scratch: Vec<_> = drives(&mut new.m.soc).map(|_| Default::default()).collect();
     drives(&mut new.m.soc).zip(&mut scratch).for_each(|(d, kept)| d.swap_scratch(kept));
+    let ports = usb_paths(&new.m.soc);
     if let Err(e) = new.m.load_file(path) {
+        // It may have moved the drives to other ports already.
+        if usb_paths(&new.m.soc) != ports {
+            let [a, b] = &mut new.m.soc.usb.disks;
+            std::mem::swap(&mut a.image, &mut b.image);
+        }
         drives(&mut new.m.soc).zip(&mut scratch).for_each(|(d, kept)| d.swap_scratch(kept));
         let unit = &mut new.m.soc.dvd.unit;
         if let Some(Some(disc)) = unit.next.take() {
@@ -479,6 +493,9 @@ fn run(
                     s.message = format!("inserted {}", d.path.display()).into();
                     s.m.soc.change_disc(Some(*d));
                 }
+                // The window has made sure that there is a free port.
+                Cmd::PlugDrive(d, _done) => drop(s.m.soc.plug_drive(*d)),
+                Cmd::PullDrive(p, _done) => drop(s.m.soc.pull_drive(&p)),
                 Cmd::Name(id, tell) => {
                     if let Some(found) = xe_boot::games::find_resource(&s.m.soc.ram, id) {
                         let _ = tell.send(found);

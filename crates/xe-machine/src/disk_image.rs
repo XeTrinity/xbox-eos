@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use xe_state::State;
 
@@ -33,6 +33,7 @@ pub enum Kind {
 
 pub struct DiskImage {
     file: File,
+    pub path: PathBuf,
     pub kind: Kind,
     pub sectors: u64,
     pub serial: [u8; 20],
@@ -113,18 +114,19 @@ impl DiskImage {
 
     fn make(path: &Path, sectors: u64, kind: Kind, id: u64) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        let made = Self::fill(file, sectors & !(CHUNK / SECTOR as u64 - 1), kind, id);
+        let made = Self::fill(file, path, sectors & !(CHUNK / SECTOR as u64 - 1), kind, id);
         if made.is_err() {
             let _ = std::fs::remove_file(path);
         }
         made
     }
 
-    fn fill(file: File, sectors: u64, kind: Kind, id: u64) -> Result<Self> {
+    fn fill(file: File, path: &Path, sectors: u64, kind: Kind, id: u64) -> Result<Self> {
         make_sparse(&file)?;
         file.set_len(sectors * SECTOR as u64 + TRAILER)?;
         let serial = format!("EOS{id:017x}").into_bytes().try_into().unwrap();
-        let mut d = DiskImage { file, kind, sectors, serial, id, generation: unique(), sealed: Cell::new(true), scratch: None };
+        let (path, generation, sealed) = (path.to_owned(), unique(), Cell::new(true));
+        let mut d = DiskImage { file, path, kind, sectors, serial, id, generation, sealed, scratch: None };
         d.mark()?;
         if kind == Kind::Hard {
             d.write(crate::disk::SECURITY_SECTOR, &crate::disk::security_sector(&d.serial, sectors))?;
@@ -156,6 +158,7 @@ impl DiskImage {
             _ => return Err(invalid("made by a later version of xbox-eos")),
         };
         Ok(DiskImage {
+            path: path.to_owned(),
             kind,
             sectors,
             serial: t[40..60].try_into().unwrap(),
@@ -263,14 +266,35 @@ pub(crate) fn save(image: &Option<DiskImage>, w: &mut dyn Write) -> Result<()> {
     image.as_ref().map_or(Ok(()), |d| d.save(w))
 }
 
+/// What a state has of a drive.
+#[derive(Default)]
+pub(crate) struct Saved {
+    id: u64,
+    generation: u64,
+    scratch: Option<BTreeMap<u64, Vec<u8>>>,
+}
+
+xe_state::state!(Saved { id, generation, scratch });
+
+impl Saved {
+    /// Whether what a state has, if anything, is of this drive, and as it is now: copies
+    /// of a drive have the same ID.
+    pub(crate) fn fits(saved: &Option<Saved>, image: &Option<DiskImage>) -> (bool, bool) {
+        let (saved, image) = (saved.as_ref().map(|s| (s.id, s.generation)), image.as_ref().map(|d| (d.id, d.generation)));
+        (saved.map(|s| s.0) == image.map(|d| d.0), saved == image)
+    }
+}
+
 pub(crate) fn load(image: &mut Option<DiskImage>, r: &mut dyn Read, what: &str) -> Result<()> {
-    let mut had = false;
-    had.load(r)?;
-    match (image, had) {
-        (Some(d), true) => d.load(r),
-        (None, false) => Ok(()),
-        (None, true) => Err(xe_state::bad(&format!("made with a {what}, and there is none now"))),
-        (Some(_), false) => Err(xe_state::bad(&format!("made without a {what}, so it cannot resume with one"))),
+    resume(image, xe_state::read(r)?, what)
+}
+
+pub(crate) fn resume(image: &mut Option<DiskImage>, saved: Option<Saved>, what: &str) -> Result<()> {
+    match (image, saved) {
+        (Some(d), Some(s)) => d.resume(s, what),
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(xe_state::bad(&format!("made with a {what}, and there is none now"))),
+        (Some(_), None) => Err(xe_state::bad(&format!("made without a {what}, so it cannot resume with one"))),
     }
 }
 
@@ -282,13 +306,14 @@ impl State for DiskImage {
         self.scratch.save(w)
     }
     fn load(&mut self, r: &mut dyn Read) -> Result<()> {
-        let (mut id, mut generation) = (0u64, 0u64);
-        id.load(r)?;
-        generation.load(r)?;
-        let mut kept: Option<BTreeMap<u64, Vec<u8>>> = None;
-        kept.load(r)?;
+        self.resume(xe_state::read(r)?, "drive")
+    }
+}
+
+impl DiskImage {
+    fn resume(&mut self, Saved { id, generation, scratch: kept }: Saved, what: &str) -> Result<()> {
         if id != self.id {
-            return Err(xe_state::bad("made with another drive"));
+            return Err(xe_state::bad(&format!("made with another {what}")));
         }
         if generation != self.generation {
             return Err(xe_state::bad("the drive has been written to since; use a copy of the drive made with the state"));

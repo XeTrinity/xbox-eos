@@ -20,7 +20,7 @@ use xe_state::{State, bad};
 
 use crate::calls;
 use crate::drive::Drive;
-use crate::files::{Disc, Mounted, MountedDisc, PARTS};
+use crate::files::{Disc, Mounted, MountedDisc, PARTS, Pages};
 use crate::fonts;
 use crate::guest::latin;
 use crate::memory::{self, Memory, PAGE};
@@ -211,6 +211,7 @@ pub struct Kernel {
     /// By the addresses of their devices.
     pub(crate) packages: BTreeMap<u32, Mounted>,
     pub(crate) installed: BTreeMap<u32, MountedDisc>,
+    pub(crate) pages: Pages,
     /// What the title's drivers are to do, by address.
     pub(crate) requests: BTreeMap<u32, calls::Request>,
     /// An address that was used in the current call and is not mapped.
@@ -256,8 +257,8 @@ pub struct Kernel {
 // What is skipped is opened or made again by who starts the console, or is
 // dealt with in [`Kernel::save_state`].
 xe_state::state!(Kernel {
-    memory, cpus, threads, ended, timers, objects, handles, names, modules, disc, discs, drives, plugs, packages, installed, requests, fault, turns,
-    reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop,
+    memory, cpus, threads, ended, timers, objects, handles, names, modules, disc, discs, drives, plugs, packages, installed, pages, requests, fault,
+    turns, reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop,
 } skip {
     machine, update, system_paths, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
     log, trace, calls, variables, short, posted, stubs,
@@ -292,6 +293,7 @@ impl Kernel {
             plugs: Plugs::default(),
             packages: BTreeMap::new(),
             installed: BTreeMap::new(),
+            pages: Pages::default(),
             requests: BTreeMap::new(),
             fault: None,
             turns: 0,

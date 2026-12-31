@@ -192,7 +192,7 @@ impl Settings {
         let room = self.usb.len() < most;
         if room && !self.has(home, drive) {
             self.usb.push(within(home, drive));
-            // The place decides the port, and a quick save wants each drive in the same one.
+            // The place decides the port, and each drive should get the same one every time.
             self.usb.sort();
         }
         room || self.has(home, drive)

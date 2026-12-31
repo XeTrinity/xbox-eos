@@ -59,6 +59,7 @@ time. Runs from power-on only repeat exactly with the same --rtc.
 --usb plugs in a USB drive, twice for two.
 --hdd-scratch leaves the files of the drives and of --settings as they are: what
 the console writes lasts until the end of the run (and goes into --save states).
+What it wrote to a USB drive is gone once that is disconnected.
 --fast-drives makes the disc and the drives quicker than real ones.
 --settings keeps the console's settings, such as its language, for the next run.
 With a NAND dump they go into a file beside FILE that is for that dump alone.
@@ -73,7 +74,8 @@ faster when many are busy, but does not repeat exactly.
 --frames writes what is on screen every N instructions, by default 500 million,
 to DIR as 001.png and so on. Runs with another N are not quite the same: where
 one is interrupted moves its timing a little, for --speed too.
-A --pad EVENT is plug, pull, eject, or a control to hold: NAME[=TO][/LENGTH].
+A --pad EVENT is plug, pull, eject, connect=FILE or disconnect=FILE for a USB
+drive, or a control to hold: NAME[=TO][/LENGTH].
 Names are a b x y up down left right start back guide lb rb ls rs, the triggers
 lt rt (TO 0 to 100) and the sticks lx ly rx ry (-100 to 100).
 --renderer software (the default) is the reference; gpu draws on the graphics
@@ -559,6 +561,16 @@ fn boot(o: &Opts) -> Result<(), String> {
             Do::Blind(on) => m.soc.gpu.blind = on,
             Do::Plug(on) => m.soc.plug_pad(on),
             Do::Eject => m.soc.press_eject(),
+            Do::Connect(drive) => {
+                let inside: Vec<_> = m.soc.usb.disks.iter().flat_map(|d| &d.image).map(|i| i.path.clone()).collect();
+                let image = xe_boot::drives::plug(&drive, &inside, cfg.hdd_scratch, None, || None).map_err(|r| r.why)?;
+                m.soc.plug_drive(image).map_err(|_| "there is no free USB port")?;
+                println!("  @{} connected {}", m.icount, drive.display());
+            }
+            Do::Disconnect(drive) => {
+                m.soc.pull_drive(&drive).ok_or_else(|| format!("{} is not connected", drive.display()))?;
+                println!("  @{} disconnected {}", m.icount, drive.display());
+            }
             Do::Hold(name, to) => {
                 m.soc.usb.pad.hold(&name, to);
             }
@@ -907,15 +919,19 @@ enum Do {
     Blind(bool),
     Plug(bool),
     Eject,
+    /// Plug a USB drive in.
+    Connect(PathBuf),
+    Disconnect(PathBuf),
     Hold(String, i32),
     Lap,
     Picture,
 }
 
 /// The events of `--blind` and `--pad`, in order. A pad event is
-/// `plug`, `pull`, `eject` (the console's button), or NAME[=TO][/LENGTH] to
-/// hold a control (see [`xe_machine::pad::Pad::hold`]) for that many
-/// instructions, twelve million if it does not say.
+/// `plug`, `pull`, `eject` (the console's button), `connect=FILE` or
+/// `disconnect=FILE` for a USB drive, or NAME[=TO][/LENGTH] to hold a control (see
+/// [`xe_machine::pad::Pad::hold`]) for that many instructions, twelve million if it does
+/// not say.
 fn timeline(o: &Opts, laps: impl Iterator<Item = u64>, pictures: impl Iterator<Item = u64>) -> Result<Vec<(u64, Do)>, String> {
     let mut out: Vec<_> = laps.map(|at| (at, Do::Lap)).chain(pictures.map(|at| (at, Do::Picture))).collect();
     if let Some(r) = o.get("blind") {
@@ -929,6 +945,8 @@ fn timeline(o: &Opts, laps: impl Iterator<Item = u64>, pictures: impl Iterator<I
         match what {
             "eject" => out.push((at, Do::Eject)),
             "plug" | "pull" => out.push((at, Do::Plug(what == "plug"))),
+            _ if let Some(drive) = what.strip_prefix("connect=") => out.push((at, Do::Connect(drive.into()))),
+            _ if let Some(drive) = what.strip_prefix("disconnect=") => out.push((at, Do::Disconnect(drive.into()))),
             _ => {
                 let (what, length) = what.split_once('/').map_or(Ok((what, 12_000_000)), |(w, n)| parse_num(n).map(|n| (w, n)))?;
                 let (name, to) = what.split_once('=').unwrap_or((what, "100"));

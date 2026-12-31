@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,40 @@ struct On {
     running: Running,
     orders: ChildStdin,
     drives: Vec<PathBuf>,
+    /// The drive that the console was told to connect or disconnect, and who waits for that.
+    asked: Option<(PathBuf, Sender<Result<(), String>>)>,
+}
+
+impl On {
+    fn order(&mut self, line: &str) -> Result<(), String> {
+        writeln!(self.orders, "{line}").map_err(|e| format!("The console does not listen: {e}"))
+    }
+
+    /// Note what the console says: a change of its drives, or how it is doing.
+    fn hear(&mut self, line: String) {
+        let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let drive = PathBuf::from(rest);
+        let answer = match word {
+            "connected" if !self.drives.contains(&drive) => {
+                self.drives.push(drive.clone());
+                Ok(())
+            }
+            "connected" => Ok(()),
+            "disconnected" => {
+                self.drives.retain(|d| *d != drive);
+                Ok(())
+            }
+            "refused" => Err(rest.to_string()),
+            _ => {
+                self.running.state = line;
+                return;
+            }
+        };
+        // The user may change another drive in the console's window meanwhile.
+        if let Some((_, tell)) = self.asked.take_if(|(asked, _)| answer.is_err() || *asked == drive) {
+            let _ = tell.send(answer);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -58,6 +93,20 @@ impl Console {
         lock(&self.0).as_ref().map(|on| on.drives.clone())
     }
 
+    /// Have the console that is on connect a USB drive, or disconnect it, and wait until it
+    /// has. One at a time.
+    pub fn change_drive(&self, connect: bool, drive: &Path) -> Result<(), String> {
+        let (tell, answer) = channel();
+        {
+            let mut running = lock(&self.0);
+            let on = running.as_mut().ok_or("The console is off.")?;
+            let path = drive.to_str().filter(|d| !d.contains('\n')).ok_or("The console cannot be told a name with such letters.")?;
+            on.asked = Some((drive.into(), tell));
+            on.order(&format!("{} {path}", if connect { "connect" } else { "disconnect" }))?;
+        }
+        answer.recv().unwrap_or_else(|_| Err("The console was turned off.".into()))
+    }
+
     /// Do something that no console may come in between of.
     pub fn while_off<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let running = lock(&self.0);
@@ -80,16 +129,16 @@ impl Console {
         }
         let mut child = c.spawn().map_err(|e| format!("The console could not be started: {e}"))?;
         let orders = child.stdin.take().expect("it is piped");
-        *running = Some(On { running: Running { disc, state: "starting".into() }, orders, drives });
+        *running = Some(On { running: Running { disc, state: "starting".into() }, orders, drives, asked: None });
         drop(running);
         let _ = app.emit(CHANGED, None::<String>);
 
         if let Some(out) = child.stdout.take() {
             let (me, app) = (self.clone(), app.clone());
             std::thread::spawn(move || {
-                for state in BufReader::new(out).lines().map_while(Result::ok) {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
                     if let Some(on) = lock(&me.0).as_mut() {
-                        on.running.state = state;
+                        on.hear(line);
                     }
                     let _ = app.emit(STATE, ());
                 }
@@ -149,7 +198,7 @@ pub fn order(console: State<'_, Console>, order: Order) -> Result<(), String> {
         Order::Off => "off",
     };
     match lock(&console.0).as_mut() {
-        Some(on) => writeln!(on.orders, "{word}").map_err(|e| format!("The console does not listen: {e}")),
+        Some(on) => on.order(word),
         None => Err("The console is off.".into()),
     }
 }

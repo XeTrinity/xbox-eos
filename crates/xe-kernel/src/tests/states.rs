@@ -48,6 +48,20 @@ impl Files {
         k
     }
 
+    /// A USB drive with an empty volume that a console finds as `Mass0`.
+    fn usb(&self) -> PathBuf {
+        let path = self.0.join("usb.img");
+        DiskImage::create_usb(&path, 8_000_000_000 / SECTOR as u64).unwrap();
+        let mut disk = DiskImage::open(&path, false).unwrap();
+        // Clusters of 32 sectors, the first of which has the directory and is the last
+        // of its file.
+        let start = [&b"XTAF"[..], &[0; 4], &32u32.to_be_bytes(), &1u32.to_be_bytes()].concat();
+        for (at, bytes) in [(0, &start[..]), (8, &[0xFF; 8])] {
+            disk.write(at, &[bytes, &vec![0; SECTOR - bytes.len()]].concat()).unwrap();
+        }
+        path
+    }
+
     fn disc(&self, name: &str, byte: u8) -> Disc {
         let path = self.0.join(name);
         std::fs::write(&path, vec![byte; 4 * BLOCK]).unwrap();
@@ -289,17 +303,7 @@ fn a_loaded_console_goes_on_like_the_one_that_was_saved() {
 #[test]
 fn a_usb_drive_is_the_same_one_after_a_state_is_loaded() {
     let files = Files::new("usb");
-    let path = files.0.join("usb.img");
-    let sectors = 8_000_000_000 / SECTOR as u64;
-    DiskImage::create_usb(&path, sectors).unwrap();
-    let mut disk = DiskImage::open(&path, false).unwrap();
-    // A volume with an empty directory: clusters of 32 sectors, the first of
-    // which has the directory and is the last of its file.
-    let start = [&b"XTAF"[..], &[0; 4], &32u32.to_be_bytes(), &1u32.to_be_bytes()].concat();
-    for (at, bytes) in [(0, &start[..]), (8, &[0xFF; 8])] {
-        disk.write(at, &[bytes, &vec![0; SECTOR - bytes.len()]].concat()).unwrap();
-    }
-    drop(disk);
+    let path = files.usb();
     let console = || {
         let mut k = files.console();
         k.machine.soc.usb.disks[0].image = Some(DiskImage::open(&path, true).unwrap());
@@ -321,6 +325,49 @@ fn a_usb_drive_is_the_same_one_after_a_state_is_loaded() {
     for k in [&mut first, &mut second] {
         k.write_file(&file.data, 0, &[1]).unwrap();
         assert_eq!(k.read_path("\\Device\\Mass0\\File", usize::MAX).unwrap(), [&[1], &text()[1..]].concat());
+    }
+}
+
+/// The console still tells the name of a profile whose drive was pulled.
+#[test]
+fn what_was_read_last_of_a_package_is_there_after_its_drive_is_pulled() {
+    const PAGES: u32 = 0x20;
+    const SET_PAGES: u32 = 0x21;
+    const DEVICE: &str = "\\Device\\Package_1";
+    let new = || How { disposition: 2, options: 0, attributes: 0 };
+    let files = Files::new("pulled");
+    let path = files.usb();
+    let mut c = Console::new();
+    assert_eq!(answers(&mut c, &[(PAGES, &[Is(0)]), (SET_PAGES, &[Is(0), Is(2)]), (PAGES, &[Is(0)])]), [16, 0, 2]);
+    let k = &mut c.k;
+    k.machine.soc.usb.disks[0].image = Some(DiskImage::open(&path, false).unwrap());
+    k.notice_drives();
+    let (file, _) = k.open_as("\\Device\\Mass0\\File", new()).unwrap();
+    let kinds = [types::FILE, types::DEVICE].map(|kind| k.variable(kind));
+    let file = k.create_object(kinds[0], 0x60, Body::File(file)).unwrap();
+    let handle = k.add_handle(file);
+    let device = k.create_object(kinds[1], 4, Body::Plain).unwrap();
+    k.name_object(device, Some((DEVICE.into(), 0)));
+    let mut empty = [0; crate::package::DESCRIPTOR];
+    empty[0] = empty.len() as u8;
+    k.mount(device, DEVICE, handle, 0xA000, 1 << 20, &empty).unwrap();
+    let data = |name: &str| name.repeat(100).into_bytes();
+    for name in ["a", "b", "c"] {
+        let (file, _) = k.open_as(&format!("{DEVICE}\\{name}"), new()).unwrap();
+        k.write_file(&file.data, 0, &data(name)).unwrap();
+        k.leave(&file.data);
+    }
+    k.with_package(device, |p, file| p.flush(file)).unwrap();
+    let read = |k: &mut Kernel, name: &str| k.read_path(&format!("{DEVICE}\\{name}"), 100);
+    for name in ["a", "b", "a", "c"] {
+        assert_eq!(read(k, name).unwrap(), data(name));
+    }
+
+    k.machine.soc.usb.disks[0].image = None;
+    for _ in 0..2 {
+        k.notice_drives();
+        assert_eq!(["a", "b", "c"].map(|name| read(k, name)), [Ok(data("a")), Err(status::DEVICE_REMOVED), Ok(data("c"))]);
+        k.machine.soc.usb.disks[0].image = Some(DiskImage::open(&path, true).unwrap());
     }
 }
 
@@ -448,7 +495,7 @@ fn a_state_fits_only_what_it_was_made_with() {
     refused(&|k| k.machine.soc.hdd.unit.image = None, "a hard drive");
     files.drive("other.img");
     let other = || DiskImage::open(&files.0.join("other.img"), true).unwrap();
-    refused(&|k| k.machine.soc.hdd.unit.image = Some(other()), "another drive");
+    refused(&|k| k.machine.soc.hdd.unit.image = Some(other()), "another hard drive");
 
     let mut k = files.console();
     k.machine.soc.dvd.unit.disc = Some(files.game(1));

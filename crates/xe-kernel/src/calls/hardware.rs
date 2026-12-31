@@ -219,10 +219,14 @@ pub(super) const TABLE: Table = &[
     // Code that can be added to the hypervisor. None is (the answer was
     // observed).
     (0x30C, "ExExpansionCall", |_, _| status::NOT_IMPLEMENTED.into()),
-    // Pages that keep what was read from a drive. There are none, so programs
-    // hear what the console starts with (observed).
-    (0x20, "FscGetCacheElementCount", |_, _| 16.into()),
-    (0x21, "FscSetCacheElementCount", |_, _| status::SUCCESS.into()),
+    // Pages that keep what was read from a drive: (kind, how many).
+    (0x20, "FscGetCacheElementCount", |k, _| (k.pages.most as u32).into()),
+    (0x21, "FscSetCacheElementCount", |k, a| {
+        // The dashboard has 256.
+        const MOST: u32 = 0x1_0000;
+        k.pages.most = a[1].min(MOST) as usize;
+        status::SUCCESS.into()
+    }),
     (0x239, "ExIsBetaFeatureEnabled", |_, _| false.into()),
     (0x42, "ExSetBetaFeaturesEnabled", |_, _| status::ACCESS_DENIED.into()),
     (0x222, "XUsbcamCreate", |_, _| NO_DEVICE.into()),

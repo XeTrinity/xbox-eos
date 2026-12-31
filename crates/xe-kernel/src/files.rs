@@ -1,6 +1,6 @@
 //! Devices with files, and what their paths stand for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use xe_machine::disc::BLOCK;
 use xe_machine::disc_volume::{self, Volume};
@@ -29,6 +29,8 @@ const ABSENT: [(&str, u32); 3] = [
 /// Devices that have a name even when they are not plugged in.
 const DEVICES: [(&str, u32); 2] = [("\\device\\hddvdrom", status::DEVICE_NOT_READY), ("\\device\\builtinmusfc", status::DEVICE_REMOVED)];
 const DEVICE_SIZE: u32 = 0x40;
+/// Bytes in one of [`Pages`].
+const PAGE: u64 = 0x1000;
 /// Tells who asks when an accessory has to prove that it is a real one.
 pub const DEVICE_AUTH: &str = "\\device\\deviceauth";
 pub const DISC_DRIVE: &str = "\\device\\cdrom0";
@@ -197,18 +199,72 @@ pub struct MountedDisc {
 
 xe_state::state!(MountedDisc { path, disc, files });
 
+/// Pages of the files that packages are in, by the package's device and their number, the
+/// one that was used last at the end. A console reads from these when the drive is gone:
+/// it still tells the name of a profile that it had read (observed with 17559). The real
+/// kernel keeps pages of everything it reads, and which of them go first is not known.
+pub(crate) struct Pages {
+    /// How many there are at most.
+    pub most: usize,
+    kept: VecDeque<((u32, u64), Vec<u8>)>,
+}
+
+xe_state::state!(Pages { most, kept });
+
+impl Default for Pages {
+    fn default() -> Self {
+        // As many as a console has at the start (observed).
+        Pages { most: 16, kept: VecDeque::new() }
+    }
+}
+
+impl Pages {
+    fn take(&mut self, page: (u32, u64)) -> Option<Vec<u8>> {
+        let i = self.kept.iter().position(|k| k.0 == page)?;
+        self.kept.remove(i).map(|k| k.1)
+    }
+
+    fn keep(&mut self, page: (u32, u64), data: Vec<u8>) {
+        self.kept.push_back((page, data));
+        self.kept.drain(..self.kept.len().saturating_sub(self.most));
+    }
+}
+
 /// The file that a package is in.
 struct Within<'a> {
     kernel: &'a mut Kernel,
+    device: u32,
     data: &'a Data,
     about: &'a About,
 }
 
 impl Storage for Within<'_> {
     fn read(&mut self, at: u64, bytes: usize) -> Res<Vec<u8>> {
-        self.kernel.read_file(self.data, self.about, at, bytes)
+        let mut out = Vec::with_capacity(bytes);
+        while out.len() < bytes {
+            let at = at + out.len() as u64;
+            let (page, start) = ((self.device, at / PAGE), (at % PAGE) as usize);
+            let data = match self.kernel.pages.take(page) {
+                Some(data) => data,
+                None => self.kernel.read_file(self.data, self.about, page.1 * PAGE, PAGE as usize)?,
+            };
+            let part = data.get(start..data.len().min(start + bytes - out.len())).unwrap_or_default();
+            let end = part.is_empty();
+            out.extend_from_slice(part);
+            // The file can still grow behind a page that is not full.
+            if data.len() == PAGE as usize {
+                self.kernel.pages.keep(page, data);
+            }
+            if end {
+                break;
+            }
+        }
+        Ok(out)
     }
     fn write(&mut self, at: u64, data: &[u8]) -> Res<()> {
+        for page in at / PAGE..(at + data.len() as u64).div_ceil(PAGE) {
+            self.kernel.pages.take((self.device, page));
+        }
         self.kernel.write_file(self.data, at, data)
     }
 }
@@ -501,7 +557,7 @@ impl Kernel {
     /// the meantime.
     pub(crate) fn with_package<T>(&mut self, device: u32, act: impl FnOnce(&mut Package, &mut dyn Storage) -> Res<T>) -> Res<T> {
         let mut m = self.packages.remove(&device).ok_or(status::NOT_MOUNTED)?;
-        let result = act(&mut m.package, &mut Within { kernel: self, data: &m.data, about: &m.about });
+        let result = act(&mut m.package, &mut Within { kernel: self, device, data: &m.data, about: &m.about });
         self.packages.insert(device, m);
         result
     }
@@ -799,7 +855,9 @@ impl Kernel {
     /// has that name.
     pub fn mount(&mut self, at: u32, path: &str, file: u32, start: u64, room: u64, descriptor: &[u8; package::DESCRIPTOR]) -> Res<()> {
         let (file, data, about) = self.file(file).map(|(at, f)| (at, f.data.clone(), f.about))?;
-        let package = Package::open(descriptor, start, &mut Within { kernel: self, data: &data, about: &about })?;
+        // The device before it at this address may have been of another package.
+        self.pages.kept.retain(|k| k.0.0 != at);
+        let package = Package::open(descriptor, start, &mut Within { kernel: self, device: at, data: &data, about: &about })?;
         self.reference(file);
         self.packages.insert(at, Mounted { path: path.to_lowercase(), package, file, data, about, room });
         Ok(())

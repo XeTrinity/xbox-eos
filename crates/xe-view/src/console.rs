@@ -61,6 +61,11 @@ impl Console {
         self.worker.is_some() || self.waiting.is_some()
     }
 
+    /// Whether it is about to start, with what it was given then.
+    pub fn about_to_start(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     pub fn running(&self) -> bool {
         self.on() && matches!(self.snap.state, RunState::Running | RunState::Starting) && self.trouble().is_none()
     }

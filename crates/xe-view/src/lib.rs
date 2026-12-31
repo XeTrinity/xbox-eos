@@ -41,7 +41,8 @@ It starts your console as the launcher has set it up. Options for this once:
   --usb FILE           with this USB drive, twice for two. With either of these
                        the USB drives in the settings are left out
   --hdd-scratch        and leave the files of the drives and the console's settings
-                       as they are, and keep what it writes in saved states
+                       as they are, and keep what it writes in saved states. What
+                       it wrote to a USB drive is gone once that is disconnected
   --fast-drives        with drives quicker than real ones, for shorter loads
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
@@ -70,9 +71,11 @@ It starts your console as the launcher has set it up. Options for this once:
   --snap FILE.png [--after SECONDS]
                        save a picture of the window after a while and exit
   --size WIDTHxHEIGHT  open the window like that
-  --remote             do what is written to its input, a word a line: pause, run,
-                       restart, off. Its output then tells how the console is:
-                       starting, running, paused, stopped";
+  --remote             do what is written to its input, one thing a line: pause, run,
+                       restart, off, connect FILE or disconnect FILE for a USB
+                       drive. Its output then tells how the console is: starting,
+                       running, paused, stopped; and what became of the drives:
+                       connected FILE, disconnected FILE, or refused and why";
 
 /// What the command line asks for.
 #[derive(Default)]

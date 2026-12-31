@@ -16,7 +16,7 @@ use crate::console::Console;
 use crate::setup::Known;
 use crate::{Home, lock};
 
-const OFF_FIRST: &str = "Turn the console off first.";
+const HELD: &str = "The console has this drive. Disconnect it if it is a USB drive, or turn the console off.";
 
 #[derive(Default)]
 pub struct Drives {
@@ -59,7 +59,7 @@ impl Drives {
         let _done = Done(&self.working);
         let _looking = lock(&self.looking);
         if on && Settings::load(home).0.has(home, drive) {
-            return Err(OFF_FIRST.into());
+            return Err(HELD.into());
         }
         let _ = progress.send(Progress { done: 0, all: 0 });
         let mut told = Instant::now();
@@ -112,22 +112,23 @@ pub fn make_drive(
     Ok(())
 }
 
-/// Put a drive into the console, a hard drive in place of the one there.
+/// Put a drive into the console, a hard drive in place of the one there. While the
+/// console is on it takes only USB drives, and changes the settings itself.
 #[tauri::command(async)]
 pub fn connect_drive(home: State<'_, Home>, console: State<'_, Console>, drives: State<'_, Drives>, path: PathBuf) -> Result<(), String> {
-    if console.on() {
-        return Err(OFF_FIRST.into());
-    }
     let _looking = lock(&drives.looking);
-    drives::connect(&home.0, &path).map(drop)
+    if console.on() { console.change_drive(true, &path) } else { drives::connect(&home.0, &path).map(drop) }
 }
 
-#[tauri::command]
-pub fn disconnect_drive(home: State<'_, Home>, console: State<'_, Console>, path: PathBuf) -> Result<(), String> {
-    if console.on() {
-        return Err(OFF_FIRST.into());
-    }
-    drives::disconnect(&home.0, &path).map(drop)
+#[tauri::command(async)]
+pub fn disconnect_drive(
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    drives: State<'_, Drives>,
+    path: PathBuf,
+) -> Result<(), String> {
+    let _looking = lock(&drives.looking);
+    if console.on() { console.change_drive(false, &path) } else { drives::disconnect(&home.0, &path).map(drop) }
 }
 
 /// List drives from anywhere. Without files the user is asked for them.
@@ -147,7 +148,7 @@ pub fn add_drives(app: AppHandle, window: tauri::Window, home: State<'_, Home>, 
 #[tauri::command(async)]
 pub fn unlink_drive(home: State<'_, Home>, console: State<'_, Console>, path: PathBuf) -> Result<(), String> {
     if console.on() && Settings::load(&home.0).0.has(&home.0, &path) {
-        return Err(OFF_FIRST.into());
+        return Err(HELD.into());
     }
     drives::unlink(&home.0, &path).map(drop)
 }

@@ -286,6 +286,12 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
     9199 showed 16.0 GB free on a 32 GB drive it formatted. A 32 GB drive formatted by
     17559 worked on 16202, but 9199, 12416, 12625, 13604 and 15574 did not read it. They
     list it like a drive without a format.
+  - One that is pulled and plugged in again while the console is on leaves the storage settings
+    and comes back. A profile that was signed in from it stays signed in, but its package is not
+    opened anew. The storage settings still show its name, which the kernel has in memory: it
+    keeps the 4 KB pages of files that were read last, 16 at first and 256 once the dashboard
+    asks for them with `FscSetCacheElementCount`. In place of its picture there is an exclamation
+    mark until the next start. The package itself is whole.
 - **Tray.** SMC command 0x8B with 0x60 opens and 0x62 closes. The SMC sends
   event 0x83 with 0x63 opening, 0x60 open, 0x64 closing, 0x62 closed.
 

@@ -90,7 +90,7 @@ pub struct Drive {
     pub state: State,
 }
 
-fn name(path: &Path) -> String {
+pub fn name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -144,7 +144,78 @@ pub fn connect(home: &Path, drive: &Path) -> Result<Settings, String> {
         Port::Hard => s.attach(home, Some(drive)),
         Port::Usb => full = !s.plug(home, drive, DISKS),
     })?;
-    if full { Err(format!("The console takes {DISKS} USB drives at a time. Disconnect one of them first.")) } else { Ok(s) }
+    if full { Err(full_up()) } else { Ok(s) }
+}
+
+fn full_up() -> String {
+    format!("The console takes {DISKS} USB drives at a time. Disconnect one of them first.")
+}
+
+/// Why a console that is on does not take a drive.
+#[derive(Debug)]
+pub struct Refused {
+    pub why: String,
+    /// Whether another program has it, which may only be looking into it.
+    pub in_use: bool,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused { why, in_use: false }
+    }
+}
+
+/// Open a USB drive for a console that is on and has those `inside`. The settings in
+/// the folder `keep` list it and have it as one of the console's from then on.
+///
+/// A hard drive has to wait: no kernel seen looks for one after its start.
+pub fn plug(
+    drive: &Path,
+    inside: &[PathBuf],
+    scratch: bool,
+    keep: Option<&Path>,
+    dashboard: impl Fn() -> Option<u16>,
+) -> Result<DiskImage, Refused> {
+    let name = name(drive);
+    if inside.iter().any(|d| d == drive) {
+        return Err(format!("{name} is connected already.").into());
+    }
+    let mut image = DiskImage::open(drive, scratch).map_err(|e| Refused {
+        why: match e.kind() {
+            ErrorKind::NotFound => format!("{name} is not where it was."),
+            ErrorKind::WouldBlock => format!("{name} is in use by another window of xbox-eos."),
+            _ => format!("{name} cannot be used: {e}."),
+        },
+        in_use: e.kind() == ErrorKind::WouldBlock,
+    })?;
+    if image.kind != Port::Usb {
+        return Err(format!("{name} is a hard drive. Turn the console off to change that.").into());
+    }
+    let storage = Volume::open(&mut image).map_or(0, |v| v.bytes());
+    if let Some(dashboard) = unread_by(storage, dashboard) {
+        let why = format!("Dashboard {dashboard} cannot read {name}. It would call it unformatted, and formatting erases what is on it.");
+        return Err(why.into());
+    }
+    if inside.len() >= DISKS {
+        return Err(full_up().into());
+    }
+    let mut full = false;
+    if let Some(home) = keep {
+        Settings::change(home, |s| {
+            full = !s.plug(home, drive, DISKS);
+            if !full {
+                s.link(home, &[drive.into()], &beside(home));
+            }
+        })?;
+    }
+    if full { Err(full_up().into()) } else { Ok(image) }
+}
+
+/// The USB drives there are that nobody uses.
+pub fn spare_usb(home: &Path) -> Vec<PathBuf> {
+    let mut all = known(home, &Settings::load(home).0);
+    all.retain(|d| DiskImage::open(d, true).is_ok_and(|d| d.kind == Port::Usb));
+    all
 }
 
 pub fn disconnect(home: &Path, drive: &Path) -> Result<Settings, String> {
@@ -678,12 +749,66 @@ mod tests {
         assert!(look(&home, &s, true)[1].usb, "known without looking into it");
 
         disconnect(&home, &usb[0]).unwrap();
-        assert_eq!(connect(&home, &usb[0]).unwrap().usb, s.usb, "in the same ports, as quick saves need them");
+        assert_eq!(connect(&home, &usb[0]).unwrap().usb, s.usb, "in the same ports as before");
 
         disconnect(&home, &usb[0]).unwrap();
         unlink(&home, &usb[1]).unwrap();
         let s = connect(&home, &usb[2]).unwrap();
         assert_eq!((s.attached(&home), s.usb(&home)), (Some(hard[1].clone()), usb[2..].to_vec()));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_console_that_is_on_takes_a_usb_drive_or_says_why_not() {
+        let home = folder("plug");
+        let all = usual_folder(&home);
+        let hard = make(&all, "Hard", 20, false).unwrap();
+        let usb = ["A", "B", "C"].map(|n| make(&all, n, 32, true).unwrap());
+        let plug = |drive: &Path, inside: &[PathBuf]| super::plug(drive, inside, false, Some(&home), || Some(9199));
+
+        let a = plug(&usb[0], &[]).unwrap();
+        assert_eq!(a.path, usb[0]);
+        assert_eq!(Settings::load(&home).0.usb(&home), usb[..1]);
+        assert_eq!(spare_usb(&home), usb[1..], "neither hard drives nor one that a console has");
+
+        let missing = all.join("Gone.img");
+        let damaged = all.join("Damaged.img");
+        std::fs::write(&damaged, [0; 4096]).unwrap();
+        lay_out(&usb[1], 17);
+        for (drive, inside, why) in [
+            (&usb[0], &usb[..1], "A is connected already."),
+            (&usb[0], &[], "A is in use by another window of xbox-eos."),
+            (&missing, &[], "Gone is not where it was."),
+            (&damaged, &[], "Damaged cannot be used: "),
+            (&hard, &[], "Hard is a hard drive. Turn the console off to change that."),
+            (&usb[1], &[], "Dashboard 9199 cannot read B."),
+            (&usb[2], &usb[..2], "The console takes 2 USB drives at a time."),
+        ] {
+            let said = plug(drive, inside).err().unwrap();
+            assert!(said.why.starts_with(why), "{said:?}");
+            assert_eq!(said.in_use, why.contains("in use"));
+        }
+        assert_eq!(Settings::load(&home).0.usb(&home), usb[..1], "as it was");
+
+        drop(a);
+        assert!(super::plug(&usb[2], &[], false, None, || None).is_ok());
+        assert_eq!(Settings::load(&home).0.usb(&home), usb[..1], "the settings have no say in this console");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_drive_from_anywhere_is_listed_once_a_console_that_is_on_had_it() {
+        let home = folder("plug-anywhere");
+        let elsewhere = make(&home.join("elsewhere"), "Away", 8, true).unwrap();
+        let removed = make(&usual_folder(&home), "Removed", 8, true).unwrap();
+        unlink(&home, &removed).unwrap();
+        for drive in [&elsewhere, &removed] {
+            assert!(spare_usb(&home).is_empty());
+            drop(plug(drive, &[], false, Some(&home), || None).unwrap());
+            disconnect(&home, drive).unwrap();
+            assert_eq!(spare_usb(&home), std::slice::from_ref(drive));
+            unlink(&home, drive).unwrap();
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 

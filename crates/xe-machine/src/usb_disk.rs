@@ -7,7 +7,7 @@ use std::time::Instant;
 use xe_probe::Track;
 use xe_state::State;
 
-use crate::disk_image::{self, DiskImage, SECTOR};
+use crate::disk_image::{self, DiskImage, SECTOR, Saved};
 use crate::pad::Answer;
 
 pub const PACKET: usize = 512;
@@ -383,13 +383,28 @@ impl State for UsbDisk {
         disk_image::save(&self.image, w)
     }
     fn load(&mut self, r: &mut dyn Read) -> Result<()> {
-        self.device.load(r)?;
-        let d = &self.device;
-        let rest = d.data.len().checked_sub(d.pos).ok_or(xe_state::bad("damaged"))?;
-        if d.stage == Stage::In && rest > d.left as usize {
-            return Err(xe_state::bad("damaged"));
+        Self::load_slice(std::slice::from_mut(self), r)
+    }
+    /// The drives can be in other ports now: one that was pulled out goes back into
+    /// whichever is free. They move to where the state had them.
+    fn load_slice(disks: &mut [Self], r: &mut dyn Read) -> Result<()> {
+        for n in 0..disks.len() {
+            disks[n].device.load(r)?;
+            let d = &disks[n].device;
+            let rest = d.data.len().checked_sub(d.pos).ok_or(xe_state::bad("damaged"))?;
+            if d.stage == Stage::In && rest > d.left as usize {
+                return Err(xe_state::bad("damaged"));
+            }
+            let saved: Option<Saved> = xe_state::read(r)?;
+            // Of equals the last is taken, which is to be the one in this port.
+            let best = (n..disks.len()).rev().max_by_key(|&i| Saved::fits(&saved, &disks[i].image));
+            if let Some(other) = best.filter(|&i| i != n) {
+                let image = disks[other].image.take();
+                disks[other].image = std::mem::replace(&mut disks[n].image, image);
+            }
+            disk_image::resume(&mut disks[n].image, saved, "USB drive")?;
         }
-        disk_image::load(&mut self.image, r, "USB drive")
+        Ok(())
     }
 }
 

@@ -171,10 +171,12 @@ was. The start of the file has all options and tells how to describe a scene.
   we do not know what it waits for. The picture starts at 1280x720, and the dashboard's settings go up to 1080p.
 - **System updates** that a console with a NAND dump installs are gone at its next start, since burnt
   fuses are not kept.
-- **Drives:** both kernels notice USB drives that come and go, but the launcher and the console window
-  only change drives while the console is off. A real kernel does not notice a hard drive that comes or
-  goes, and neither does ours. Drives that the console formatted as a USB storage device, with its
-  folder `Content` right on the FAT32 volume, cannot be looked into or filled outside of the console.
+- **Drives:** a hard drive can only be changed while the console is off. A real kernel does not notice one
+  that comes or goes, and neither does ours. When a USB drive is pulled with a profile signed in from it
+  and plugged in again, the storage settings show that profile's picture with our kernel, and an
+  exclamation mark with a real one: ours keeps in memory only what it read out of packages, so more of
+  that stays. Drives that the console formatted as a USB storage device, with its folder `Content` right
+  on the FAT32 volume, cannot be looked into or filled outside of the console.
 - **Our own kernel:** [6 functions](#our-own-kernel) are missing. It checks no signature of Microsoft:
   all count as good. The console is always one for North America; discs only for other regions were not
   tried. The console always has an HDMI cable and a screen that takes any size without interlacing.

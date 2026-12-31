@@ -28,6 +28,8 @@ import type { Drive, Drives, Work } from "./use-drives";
 
 type Props = PageProps & { drives: Drives };
 
+/** How the user gets a drive back from a console that is on. */
+const release = (d: Drive) => (d.usb ? "Disconnect it first" : "Turn the console off first");
 const isImage = (path: string) => path.toLowerCase().endsWith(".img");
 
 export function DrivesPage({ prefs, running, tell, drives }: Props) {
@@ -35,17 +37,25 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
   const [chosen, setChosen] = useState<string | null>();
   const [making, setMaking] = useState(false);
   const [growing, setGrowing] = useState<Drive | null>(null);
+  const [changing, setChanging] = useState(false);
   const on = running !== null;
 
   useEffect(() => {
     void look();
     window.addEventListener("focus", look);
     return () => window.removeEventListener("focus", look);
-  }, [look, on]);
+    // The user can change the drives in the console's window, and that comes with news of it.
+  }, [look, running]);
 
   const open = chosen === undefined ? list?.find((d) => d.attached)?.path : chosen;
   const attempt = (title: string, work: Promise<unknown>) => work.then(look, (e) => tell(title, String(e)));
   const add = (files: string[] | null) => attempt("The drive was not added", native.addDrives(files));
+  const connect = async (d: Drive) => {
+    // A console that is on takes a moment.
+    setChanging(true);
+    await attempt("The drives were not changed", d.attached ? native.disconnectDrive(d.path) : native.connectDrive(d.path));
+    setChanging(false);
+  };
   const install = (d: native.Drive, files: string[] | null) =>
     start(`Installing on ${d.name}`, (progress) => native.install(d.path, files, progress));
 
@@ -101,10 +111,8 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
               open={d.path === open}
               onOpen={(open) => setChosen(open ? d.path : null)}
               on={on}
-              busy={work !== null}
-              onConnect={() =>
-                attempt("The drives were not changed", d.attached ? native.disconnectDrive(d.path) : native.connectDrive(d.path))
-              }
+              busy={work !== null || changing}
+              onConnect={() => connect(d)}
               onExpand={() => setGrowing(d)}
               onRemove={() => attempt("The drive was not removed", native.unlinkDrive(d.path))}
               onFormat={() =>
@@ -162,9 +170,9 @@ type PanelProps = {
   drive: Drive;
   open: boolean;
   onOpen: (open: boolean) => void;
-  /** Whether the console is on, which keeps the drives as they are. */
+  /** Whether the console is on. It keeps its hard drive then, and nobody else can use its drives. */
   on: boolean;
-  /** Whether a drive is being worked on. */
+  /** Whether a drive is being worked on or changed. */
   busy: boolean;
   onConnect: () => void;
   onExpand: () => void;
@@ -182,6 +190,7 @@ function DrivePanel(props: PanelProps) {
   const kind = `${d.gb} GB ${d.usb ? "USB drive" : "hard drive"}`;
   const connected = d.attached && d.unread_by === null;
   const held = on && d.attached;
+  const fixed = on && !d.usb;
   return (
     <section className={clsx("rounded-ui border bg-panel", connected ? "border-strong" : "border-line")}>
       <div className="flex items-center gap-3 py-3 pr-3 pl-4">
@@ -229,15 +238,15 @@ function DrivePanel(props: PanelProps) {
         <Button
           look="ghost"
           disabled={busy || held}
-          title={held ? "Turn the console off first" : "The file won't be deleted"}
+          title={held ? release(d) : "The file won't be deleted"}
           onClick={props.onRemove}
         >
           Remove
         </Button>
         {(d.attached || d.state !== "bad") && (
           <Button
-            disabled={on || busy || (!d.attached && d.unread_by !== null)}
-            title={on ? "Turn the console off first" : undefined}
+            disabled={fixed || busy || (!d.attached && d.unread_by !== null)}
+            title={fixed ? "The console only looks for a hard drive when it starts. Turn it off first" : undefined}
             onClick={props.onConnect}
           >
             {d.attached ? "Disconnect" : "Connect"}
@@ -325,7 +334,7 @@ function Contents({ drive, inside, held, busy, onInstall, onCopy }: ContentsProp
           <FolderOpen />
           Show the file
         </Button>
-        <Button disabled={!free} onClick={onInstall} title={held ? "Turn the console off first" : undefined}>
+        <Button disabled={!free} onClick={onInstall} title={held ? release(drive) : undefined}>
           <PackagePlus />
           Install a package
         </Button>

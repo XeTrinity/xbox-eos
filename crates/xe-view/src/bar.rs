@@ -1,7 +1,10 @@
 //! The console's bar: what is in it, how it does, and everything that can be
 //! done with it.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
+use xe_boot::drives::{USB_DRIVES, name as drive_name};
 
 use crate::app::Act;
 use crate::console::Console;
@@ -14,7 +17,13 @@ pub const HEIGHT: f32 = 44.0;
 pub struct Facts<'a> {
     pub console: &'a Console,
     pub disc: Option<&'a str>,
-    pub drives: &'a [String],
+    /// The hard drive.
+    pub hard: Option<&'a str>,
+    /// The USB drives in the console, those that its dashboard cannot read, and those that
+    /// could go in.
+    pub usb: &'a [PathBuf],
+    pub left_out: &'a [PathBuf],
+    pub spare: &'a [PathBuf],
     pub gamepad: Option<&'a str>,
     pub fullscreen: bool,
     /// Only such a console has something to start with the eject button.
@@ -93,6 +102,7 @@ fn tools(ui: &mut Ui, f: &Facts, sound: &mut Sound, wide: bool, acts: &mut Vec<A
         sound.mute ^= true;
         acts.push(Act::Keep);
     }
+    drives(ui, f, acts);
     disc(ui, f, acts);
     divide(ui);
     tool(ui, acts, Icon::History, "Quick load (F9)", true, Act::Load);
@@ -132,12 +142,6 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
     let r = theme::tool(ui, Icon::Ellipsis, "More", true);
     egui::Popup::menu(&r).show(|ui| {
         theme::menu_rows(ui, 260.0);
-        for d in f.drives {
-            theme::menu_note(ui, Icon::HardDrive, d);
-        }
-        if f.drives.is_empty() {
-            theme::menu_note(ui, Icon::HardDrive, "No drives");
-        }
         theme::menu_note(ui, Icon::Gamepad2, f.gamepad.unwrap_or("Keyboard"));
         ui.separator();
         for (enabled, text, key, act) in [
@@ -149,6 +153,35 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
             if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(RichText::new(key).color(MUTED))).clicked() {
                 acts.push(act);
             }
+        }
+    });
+}
+
+fn drives(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
+    let r = theme::tool(ui, Icon::Usb, "Drives", true);
+    if r.clicked() {
+        acts.push(Act::LookForDrives);
+    }
+    egui::Popup::menu(&r).show(|ui| {
+        theme::menu_rows(ui, 280.0);
+        theme::menu_note(ui, Icon::HardDrive, f.hard.unwrap_or("No hard drive"));
+        theme::menu_note(ui, Icon::Power, "Turn the console off to change that");
+        ui.separator();
+        let inside = f.usb.iter().map(|d| (d, "As if you pulled it out"));
+        let left_out = f.left_out.iter().map(|d| (d, "Left out, as this dashboard cannot read it"));
+        for (d, hover) in inside.chain(left_out) {
+            if ui.button(format!("Disconnect {}", drive_name(d))).on_hover_text(hover).clicked() {
+                acts.push(Act::Disconnect(d.clone()));
+            }
+        }
+        let room = f.usb.len() + f.left_out.len() < USB_DRIVES;
+        for d in f.spare.iter().filter(|d| !f.usb.contains(d) && !f.left_out.contains(d)) {
+            if ui.add_enabled(room, egui::Button::new(format!("Connect {}", drive_name(d)))).clicked() {
+                acts.push(Act::Connect(d.clone()));
+            }
+        }
+        if ui.add_enabled(room, egui::Button::new("Connect another USB drive…")).clicked() {
+            acts.push(Act::PickDrive);
         }
     });
 }

@@ -45,7 +45,7 @@ for the bar.
 
 | Key | |
 |---|---|
-| Esc, or move the mouse | Bar with pause, restart, disc, volume and off |
+| Esc, or move the mouse | Bar with pause, restart, disc, drives, volume and off |
 | F5, F9 | Quick save, quick load: one for each disc and each way to start |
 | F8 | Pause |
 | F11 | Full screen |
@@ -54,7 +54,8 @@ for the bar.
 | F12 | Developer view |
 
 A quick save stops working once the console writes to one of its drives, for example because the game
-saved, or once you connect other drives or expand one.
+saved, or once you expand one. It needs the drives that were connected when it was made. To put a USB
+drive back for it, pause first: a console that runs writes to a USB drive as soon as you connect it.
 
 ## Games
 
@@ -73,7 +74,11 @@ saved, or once you connect other drives or expand one.
 - Only drives made here can be used, so that a dump of a real one is never written to. On Windows
   they need a disk with NTFS.
 - The console takes one hard drive and two USB drives at a time. Its storage settings call a USB drive
-  a memory unit or a USB storage device. The console needs to be off to connect or disconnect one.
+  a memory unit or a USB storage device.
+- USB drives can be connected and disconnected while the console is on: on the drives page, under
+  "Drives" in the bar of the console's window, or by dropping one on that window. As on a real console,
+  do not pull one while the console saves to it. The hard drive can only be changed while the console is
+  off, because the console looks for one only when it starts.
 - "Expand" gives a hard drive more room, up to 2000 GB, and keeps what is on it. Meanwhile your disk needs
   room for a second copy of that.
 - A new USB drive has to be formatted by the console: Settings, System, Storage, Unformatted. The

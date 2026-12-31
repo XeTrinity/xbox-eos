@@ -1,19 +1,22 @@
 //! The console's window: its picture, the bar over it, and what the user can do
 //! there. The launcher has the rest.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, TextureHandle, Ui, pos2, vec2};
 use xe_boot::about::About;
 use xe_boot::controls::{CONTROLS, key_label};
+use xe_boot::drives::Refused;
 use xe_boot::settings::{self, Settings};
 use xe_boot::shelf::{self, Shelf};
 use xe_boot::{BootConfig, drives};
 use xe_gpu::host::Card;
 use xe_machine::disc::Disc;
+use xe_machine::disk_image::DiskImage;
 use xe_machine::smc::{EJECT_BUTTON, Power};
 use xe_machine::{Stage, menu};
 use xe_probe::Recording;
@@ -45,6 +48,11 @@ pub enum Act {
     Insert(PathBuf),
     TakeOut,
     Eject,
+    /// See which USB drives there are to connect.
+    LookForDrives,
+    PickDrive,
+    Connect(PathBuf),
+    Disconnect(PathBuf),
     Save,
     Load,
     Cover,
@@ -71,6 +79,20 @@ enum Question {
     RestartByEject,
 }
 
+/// A USB drive to plug in or to pull out.
+struct Change {
+    drive: PathBuf,
+    plug: bool,
+    /// Whether the launcher wants to know what came of it.
+    ordered: bool,
+    /// Since when the drive was found in use.
+    waits: Option<Instant>,
+}
+
+/// How long to wait for a drive that is in use. The launcher looks into all that are free
+/// after each change.
+const PATIENCE: Duration = Duration::from_secs(2);
+
 struct Toast {
     text: String,
     bad: bool,
@@ -93,9 +115,19 @@ pub struct App {
     /// The picture of the game that is in the drive when the console starts.
     art: Option<TextureHandle>,
     tray: Option<PathBuf>,
-    /// The USB drives the console was started with.
+    /// The USB drives in the console.
     usb: Vec<PathBuf>,
+    /// Those that the settings have in it, but its dashboard cannot read.
+    left_out: Vec<PathBuf>,
+    /// Whether the command line named the drives. The settings then have no say.
+    named_drives: bool,
+    /// The USB drives there are besides, as of the last look.
+    spare: Vec<PathBuf>,
+    changes: VecDeque<Change>,
+    /// The one that the console is at. Its end of the channel goes when it is done.
+    changing: Option<(Change, Receiver<()>)>,
     picking_disc: Option<Picked>,
+    picking_drive: Option<Picked>,
     question: Option<Question>,
     /// What turns the console on, if not the power button.
     cause: Option<u8>,
@@ -150,7 +182,13 @@ impl App {
             art: None,
             tray: options.disc.clone(),
             usb: Vec::new(),
+            left_out: Vec::new(),
+            named_drives: options.hdd.is_some() || !options.usb.is_empty(),
+            spare: Vec::new(),
+            changes: VecDeque::new(),
+            changing: None,
             picking_disc: None,
+            picking_drive: None,
             question: None,
             cause: options.eject.then_some(EJECT_BUTTON),
             toast: None,
@@ -220,6 +258,8 @@ impl App {
                 Order::Run => self.console.send(Cmd::Run),
                 Order::Restart => self.restart(ctx, None),
                 Order::Off => self.leave(ctx),
+                Order::Connect(drive) => self.changes.push_back(Change { drive, plug: true, ordered: true, waits: None }),
+                Order::Disconnect(drive) => self.changes.push_back(Change { drive, plug: false, ordered: true, waits: None }),
             }
         }
         remote.tell(&self.console);
@@ -230,18 +270,108 @@ impl App {
         self.options.hdd.clone().or_else(|| self.settings.attached(&self.home))
     }
 
+    /// The console's dashboard, if there are drives that it may not read. Every system
+    /// update that is offered reads all.
+    fn dashboard(&self) -> Option<u16> {
+        let files = self.boot();
+        if files.update.is_some() { None } else { About::of_files(&files)?.dashboard }
+    }
+
+    /// Change the USB drives, one after the other. The launcher opens a drive once it
+    /// hears that it is out, so the console has to be done with it.
+    fn change_drives(&mut self, ctx: &egui::Context) {
+        if let Some((change, done)) = self.changing.take() {
+            if done.try_recv() == Err(TryRecvError::Empty) {
+                self.changing = Some((change, done));
+                return ctx.request_repaint_after(Duration::from_millis(20));
+            }
+            // Before the launcher hears of it, which then uses the drive.
+            self.spare = drives::spare_usb(&self.home);
+            let what = if change.plug { "connected" } else { "disconnected" };
+            if let Some(r) = &self.remote {
+                r.say(&format!("{what} {}", change.drive.display()));
+            }
+            self.say(format!("{} is {what}.", drives::name(&change.drive)), false);
+        }
+        if self.changes.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(20));
+        if self.console.about_to_start() {
+            return;
+        }
+        let Some(mut change) = self.changes.pop_front() else { return };
+        let (tx, done) = channel();
+        let drive = change.drive.clone();
+        let ready = match change.plug {
+            true => self.plug(&drive).map(|image| Cmd::PlugDrive(Box::new(image), tx)),
+            false => self.pull(&drive).map(|()| Cmd::PullDrive(drive, tx)),
+        };
+        match ready {
+            Ok(cmd) => {
+                self.console.send(cmd);
+                self.changing = Some((change, done));
+            }
+            Err(Refused { in_use: true, .. }) if change.waits.get_or_insert_with(Instant::now).elapsed() < PATIENCE => {
+                self.changes.push_front(change);
+            }
+            Err(Refused { why, .. }) => {
+                if let Some(r) = self.remote.as_ref().filter(|_| change.ordered) {
+                    r.say(&format!("refused {}", why.replace('\n', " ")));
+                }
+                self.say(why, true);
+            }
+        }
+    }
+
+    fn not_the_hard_drive(&self, drive: &Path) -> Result<(), String> {
+        if self.drive().is_some_and(|d| d == drive) {
+            return Err(format!("{} is the hard drive. Turn the console off to change that.", drives::name(drive)));
+        }
+        Ok(())
+    }
+
+    fn plug(&mut self, drive: &Path) -> Result<DiskImage, Refused> {
+        self.not_the_hard_drive(drive)?;
+        let keep = (!self.named_drives).then_some(self.home.as_path());
+        let image = drives::plug(drive, &self.usb, self.options.hdd_scratch, keep, || self.dashboard())?;
+        self.usb.push(drive.into());
+        self.keep_drives();
+        Ok(image)
+    }
+
+    fn pull(&mut self, drive: &Path) -> Result<(), Refused> {
+        self.not_the_hard_drive(drive)?;
+        if !self.usb.iter().chain(&self.left_out).any(|d| d == drive) {
+            return Err(format!("{} is not connected.", drives::name(drive)).into());
+        }
+        if !self.named_drives {
+            drives::disconnect(&self.home, drive)?;
+        }
+        self.usb.retain(|d| d != drive);
+        self.left_out.retain(|d| d != drive);
+        self.keep_drives();
+        Ok(())
+    }
+
+    /// Have the console start with the same USB drives the next time.
+    fn keep_drives(&mut self) {
+        if self.named_drives {
+            self.options.usb = self.usb.clone();
+        } else {
+            self.settings.usb = Settings::load(&self.home).0.usb;
+        }
+    }
+
     fn plug_drives(&mut self) {
-        if self.options.hdd.is_some() || !self.options.usb.is_empty() {
+        if self.named_drives {
             self.usb = self.options.usb.clone();
             return;
         }
-        let files = self.boot();
-        // Every system update that is offered reads all drives.
-        let dashboard = || if files.update.is_some() { None } else { About::of_files(&files)?.dashboard };
-        let (usb, left_out) = drives::plugged(&self.home, &self.settings, dashboard);
-        self.usb = usb;
-        if !left_out.is_empty() {
-            let names: Vec<_> = left_out.iter().map(|d| d.file_stem().unwrap_or_default().to_string_lossy()).collect();
+        let (usb, left_out) = drives::plugged(&self.home, &self.settings, || self.dashboard());
+        (self.usb, self.left_out) = (usb, left_out);
+        if !self.left_out.is_empty() {
+            let names: Vec<_> = self.left_out.iter().map(|d| drives::name(d)).collect();
             self.say(format!("Left out, as this dashboard cannot read it: {}", names.join(", ")), true);
         }
     }
@@ -352,6 +482,12 @@ impl App {
                 self.console.send(Cmd::Disc(None));
             }
             Act::Eject => self.console.send(Cmd::Eject),
+            Act::LookForDrives => self.spare = drives::spare_usb(&self.home),
+            Act::PickDrive => {
+                self.picking_drive = Some(job::pick_file(ctx, frame, "USB drive", ("Drives of xbox-eos", &["img"])));
+            }
+            Act::Connect(drive) => self.changes.push_back(Change { drive, plug: true, ordered: false, waits: None }),
+            Act::Disconnect(drive) => self.changes.push_back(Change { drive, plug: false, ordered: false, waits: None }),
             Act::Save => {
                 let to = self.quick();
                 match std::fs::create_dir_all(to.parent().unwrap_or(&self.home)) {
@@ -487,9 +623,11 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        match paths.into_iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"))) {
-            Some(disc) => self.act(ctx, frame, Act::Insert(disc)),
-            None => self.say("Only a disc image (.iso) can go in here.", false),
+        let find = |ending: &str| paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ending))).cloned();
+        match (find("iso"), find("img")) {
+            (Some(disc), _) => self.act(ctx, frame, Act::Insert(disc)),
+            (_, Some(drive)) => self.act(ctx, frame, Act::Connect(drive)),
+            _ => self.say("Only a disc image (.iso) or a USB drive (.img) can go in here.", false),
         }
     }
 
@@ -765,8 +903,13 @@ fn state_name(game: Option<&str>, disc: Option<[u8; 2]>, update: Option<&Path>) 
 fn plain(why: &str) -> String {
     let text = if why.contains("written to since") {
         "This quick save does not fit any more. The console has written to its drives since, and going back would damage what is on them."
-    } else if ["made with another drive", "drive, and there is none now", "cannot resume with one"].iter().any(|s| why.contains(s)) {
-        "This quick save was made with other drives connected to the console."
+    } else if ["made with another", "drive, and there is none now", "cannot resume with one"].iter().any(|s| why.contains(s)) {
+        if why.contains("hard drive") {
+            "This quick save was made with another hard drive, or with none. To change the hard drive, turn the console off. The save fits only as long as the console has not written to its drives since."
+        } else {
+            // A console that runs writes to a USB drive as soon as it is there.
+            "This quick save was made with other USB drives connected to the console. To go back to it, pause, connect the same ones and load it again."
+        }
     } else {
         return why.into();
     };
@@ -821,6 +964,7 @@ impl eframe::App for App {
             _ => {}
         }
         self.obey(ctx);
+        self.change_drives(ctx);
         self.sound.update();
         let asked = self.options.bench.is_some() || self.options.record.is_some();
         let watched = asked || self.options.stats != crate::perf::Panel::Off;
@@ -857,6 +1001,9 @@ impl eframe::App for App {
         self.drive_controller(&ctx);
         if let Some(p) = job::take(&mut self.picking_disc).flatten() {
             self.act(&ctx, frame, Act::Insert(p));
+        }
+        if let Some(p) = job::take(&mut self.picking_drive).flatten() {
+            self.act(&ctx, frame, Act::Connect(p));
         }
         if let Some(saved) = self.console.cover.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.console.cover = None;
@@ -936,12 +1083,14 @@ impl App {
 
     fn bar(&mut self, ui: &mut Ui) -> Vec<Act> {
         let (disc, gamepad) = (self.disc_name(), self.input.gamepad());
-        let drives = self.drive().into_iter().chain(self.usb.iter().cloned());
-        let drives: Vec<_> = drives.map(|d| d.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
+        let hard = self.drive().map(|d| drives::name(&d));
         let facts = bar::Facts {
             console: &self.console,
             disc: disc.as_deref(),
-            drives: &drives,
+            hard: hard.as_deref(),
+            usb: &self.usb,
+            left_out: &self.left_out,
+            spare: &self.spare,
             gamepad: gamepad.as_deref(),
             fullscreen: self.fullscreen,
             from_nand: self.update().is_none(),
@@ -1091,6 +1240,114 @@ mod tests {
         app.act(&ctx, &frame, Act::Insert(bad));
         assert_eq!(app.tray, Some(good));
         assert!(app.toast.as_ref().is_some_and(|t| t.bad));
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// Do one thing with the drives, and tell what the user is told.
+    fn change(app: &mut App, act: Act) -> (String, bool) {
+        app.act(&egui::Context::default(), &eframe::Frame::_new_kittest(), act);
+        settle(app);
+        app.toast.take().map(|t| (t.text, t.bad)).unwrap()
+    }
+
+    fn settle(app: &mut App) {
+        let ctx = egui::Context::default();
+        while !app.changes.is_empty() || app.changing.is_some() {
+            let _ = ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest()));
+        }
+    }
+
+    #[test]
+    fn usb_drives_come_and_go_and_the_settings_follow() {
+        let (mut app, home) = app("drives");
+        let folder = drives::usual_folder(&home);
+        let hard = drives::make(&folder, "Hard", 8, false).unwrap();
+        let stick = drives::make(&folder, "Stick", 8, true).unwrap();
+        app.settings = drives::connect(&home, &hard).unwrap();
+        let kept = || Settings::load(&home).0.usb(&home);
+
+        app.act(&egui::Context::default(), &eframe::Frame::_new_kittest(), Act::LookForDrives);
+        assert_eq!(app.spare, std::slice::from_ref(&stick));
+        assert_eq!(change(&mut app, Act::Connect(stick.clone())), ("Stick is connected.".into(), false));
+        assert_eq!((&app.usb, kept(), app.boot().usb), (&vec![stick.clone()], vec![stick.clone()], vec![stick.clone()]));
+        assert!(change(&mut app, Act::Connect(stick.clone())).1, "it is in already");
+        assert_eq!(app.usb.len(), 1);
+
+        assert_eq!(change(&mut app, Act::Disconnect(stick.clone())), ("Stick is disconnected.".into(), false));
+        assert!(app.usb.is_empty() && kept().is_empty() && app.boot().usb.is_empty());
+        for act in [Act::Connect(hard.clone()), Act::Disconnect(hard.clone())] {
+            assert_eq!(change(&mut app, act), ("Hard is the hard drive. Turn the console off to change that.".into(), true));
+        }
+        assert_eq!(app.drive(), Some(hard));
+        assert_eq!(change(&mut app, Act::Disconnect(stick)), ("Stick is not connected.".into(), true));
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The launcher looks into free drives whenever one was changed.
+    #[test]
+    fn a_drive_that_is_in_use_for_a_moment_is_waited_for() {
+        let (mut app, home) = app("busy");
+        let stick = drives::make(&drives::usual_folder(&home), "Stick", 8, true).unwrap();
+        let ctx = egui::Context::default();
+        let user = DiskImage::open(&stick, true).unwrap();
+        app.act(&ctx, &eframe::Frame::_new_kittest(), Act::Connect(stick.clone()));
+        for _ in 0..10 {
+            let _ = ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        }
+        assert!(app.toast.is_none() && app.usb.is_empty());
+        app.changes[0].waits = Instant::now().checked_sub(PATIENCE);
+        settle(&mut app);
+        assert_eq!(app.toast.take().unwrap().text, "Stick is in use by another window of xbox-eos.");
+
+        app.act(&ctx, &eframe::Frame::_new_kittest(), Act::Connect(stick.clone()));
+        let _ = ctx.run_logic(&Default::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        drop(user);
+        settle(&mut app);
+        assert_eq!(app.usb, [stick]);
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_the_dashboard_cannot_read_can_be_disconnected() {
+        let (mut app, home) = app("left-out");
+        let stick = drives::make(&drives::usual_folder(&home), "Stick", 8, true).unwrap();
+        app.settings = drives::connect(&home, &stick).unwrap();
+        app.left_out = vec![stick.clone()];
+        assert_eq!(change(&mut app, Act::Disconnect(stick)), ("Stick is disconnected.".into(), false));
+        assert!(app.left_out.is_empty() && Settings::load(&home).0.usb.is_empty());
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_quick_save_with_other_drives_tells_what_can_be_done() {
+        for (why, does) in [
+            ("save state: made with a USB drive, and there is none now", "pause"),
+            ("save state: made with another USB drive", "pause"),
+            ("save state: made with another hard drive", "turn the console off"),
+            ("save state: made with a hard drive, and there is none now", "turn the console off"),
+            ("save state: made without a hard drive, so it cannot resume with one", "turn the console off"),
+        ] {
+            assert!(plain(why).contains(does), "{why}: {}", plain(why));
+        }
+    }
+
+    #[test]
+    fn drives_named_on_the_command_line_leave_the_settings_alone() {
+        let home = std::env::temp_dir().join(format!("xe-view-named-{}", std::process::id()));
+        let [a, b] = ["A", "B"].map(|n| drives::make(&home, n, 8, true).unwrap());
+        let options = Options { home: home.clone(), mute: true, usb: vec![a.clone()], ..Default::default() };
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, options, Err(String::new()), Arc::default());
+        app.plug_drives();
+        change(&mut app, Act::Connect(b.clone()));
+        change(&mut app, Act::Disconnect(a));
+        app.plug_drives();
+        assert_eq!(app.usb, [b], "also at the next start");
+        assert!(Settings::load(&home).0.usb.is_empty());
         eframe::App::on_exit(&mut app);
         std::fs::remove_dir_all(&home).unwrap();
     }

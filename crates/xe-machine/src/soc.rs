@@ -4,9 +4,11 @@
 //! translation, with the top four bits of the effective address dropped).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use xe_cpu::{Bus, BusFault};
 
+use crate::disk_image::DiskImage;
 use crate::dma::Shared;
 
 /// Physical address regions.
@@ -334,6 +336,20 @@ impl Soc {
     pub fn plug_pad(&mut self, on: bool) {
         self.usb.plug(on);
         self.usb_irq();
+    }
+
+    /// As [`Usb::plug_drive`](crate::usb::Usb::plug_drive).
+    pub fn plug_drive(&mut self, image: DiskImage) -> Result<(), DiskImage> {
+        let done = self.usb.plug_drive(image);
+        self.usb_irq();
+        done
+    }
+
+    /// As [`Usb::pull_drive`](crate::usb::Usb::pull_drive).
+    pub fn pull_drive(&mut self, path: &Path) -> Option<DiskImage> {
+        let image = self.usb.pull_drive(path);
+        self.usb_irq();
+        image
     }
 
     fn usb_irq(&mut self) {
