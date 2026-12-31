@@ -220,8 +220,10 @@ impl Kernel {
     fn remove(&mut self, i: usize) {
         let m = self.modules.remove(i);
         self.memory.release(m.base);
-        self.free(m.header);
-        self.free(m.handle);
+        let text = self.r32(m.handle + record::NAME + 4);
+        for at in [m.header, text, m.handle] {
+            self.free(at);
+        }
     }
 
     /// Unload everything that belongs to the title.
@@ -317,6 +319,16 @@ pub(crate) mod tests {
         put(IMPORTS + 24 + 0x24, &[1, base]);
         put(HEADER, &[5]);
         file
+    }
+
+    #[test]
+    fn a_program_that_is_unloaded_leaves_nothing_in_the_pool() {
+        let mut k = Kernel::new(Update::default(), 0).unwrap();
+        let before = k.pool.sizes.clone();
+        let handle = k.load_program("test.xex", &title(0x8800_0000, u32::MAX)).unwrap();
+        assert_ne!(k.pool.sizes, before);
+        k.unload(handle);
+        assert_eq!(k.pool.sizes, before);
     }
 
     #[test]
