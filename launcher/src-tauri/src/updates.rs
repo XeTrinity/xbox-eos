@@ -15,7 +15,7 @@ use tauri_plugin_dialog::DialogExt;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use xe_boot::settings::Settings;
 use xe_boot::updates::{self, OFFERS, Version};
-use xe_boot::{BootConfig, drives};
+use xe_boot::{BootConfig, drives, versions};
 
 use crate::Home;
 use crate::console::Console;
@@ -44,6 +44,12 @@ pub struct Updates {
 pub fn updates(home: State<'_, Home>) -> Updates {
     let s = Settings::load(&home.0).0;
     Updates { versions: updates::list(&home.0), used: s.update, ready: BootConfig::chosen(&home.0, &s).complete() }
+}
+
+/// What to tell the user before they start this dashboard, or their own console with none.
+#[tauri::command(async)]
+pub fn update_warnings(home: State<'_, Home>, dashboard: Option<u16>) -> Vec<String> {
+    versions::warnings(&home.0, &Settings { update: dashboard, ..Settings::load(&home.0).0 })
 }
 
 fn request(address: &str) -> Result<impl Read + use<>, String> {

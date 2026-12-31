@@ -237,7 +237,7 @@ impl Settings {
 
 /// A path as the settings have it: from `home` if it is in there, so that the
 /// folder can be moved.
-fn within(home: &Path, path: &Path) -> PathBuf {
+pub(crate) fn within(home: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(home).unwrap_or(path).to_path_buf()
 }
 

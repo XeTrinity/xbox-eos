@@ -202,4 +202,6 @@ export const isUpdate = (path: string) => invoke<boolean>("is_update", { path })
 export const addUpdate = (path: string) => invoke<number>("add_update", { path });
 /** Start from the user's NAND files with null. Tells what is wrong with the hard drive, if anything is. */
 export const useUpdate = (dashboard: number | null) => invoke<string | null>("use_update", { dashboard });
+/** What to tell the user about their drives before they start this one, or their own console with null. */
+export const updateWarnings = (dashboard: number | null) => invoke<string[]>("update_warnings", { dashboard });
 export const deleteUpdate = (dashboard: number) => invoke<void>("delete_update", { dashboard });

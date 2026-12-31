@@ -86,6 +86,7 @@ fn main() {
             updates::is_update,
             updates::pick_update,
             updates::stop_download,
+            updates::update_warnings,
             updates::updates,
             updates::use_update,
         ])

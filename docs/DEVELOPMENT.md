@@ -198,19 +198,27 @@ was. The start of the file has all options and tells how to describe a scene.
   that stays. Drives that the console formatted as a USB storage device, with its folder `Content` right
   on the FAT32 volume, cannot be looked into or filled outside of the console.
 - **Our own kernel:** [6 functions](#our-own-kernel) are missing. It checks no signature of Microsoft:
-  all count as good. It cannot be a console for Hong Kong, the rest of Asia or China, as sources contradict
-  each other about their numbers: free of regions, it starts a disc only for China as one for North
-  America. Discs only for Europe, Australia or Japan were not tried. The console always has an HDMI cable
-  and a screen that takes any size without interlacing. Upper and lower case follow today's Unicode,
-  where the console leaves letters alone that were added later. The dashboard starts with every system
-  update from 16091 to 17559, betas included, and two or three games were tried with each of the twelve
-  Microsoft still offers (16547 to 17559). Older updates [do not start](CONSOLES.md#microsofts-updates): a
-  key or whole files are missing. Profiles made here have no signature of a real console.
+  all count as good. Nor does it check whether a game is made for a newer system: the console would ask
+  for an update, and here the game starts. "Play Now" on the page with a game's details asks for the disc
+  of an installed game, although it is in the drive; the tile of the disc starts the game. It cannot be a
+  console for Hong Kong, the rest of Asia or China, as sources contradict each other about their numbers:
+  free of regions, it starts a disc only for China as one for North America. Discs only for Europe,
+  Australia or Japan were not tried. The console always has an HDMI cable and a screen that takes any size
+  without interlacing. Upper and lower case follow today's Unicode, where the console leaves letters alone
+  that were added later. The dashboard starts with every system update from 16091 to 17559, betas included,
+  and two or three games were tried with each of the twelve Microsoft still offers (16547 to 17559). Older
+  updates [do not start](CONSOLES.md#microsofts-updates): a key or whole files are missing. Profiles made
+  here have no signature of a real console. Nor can it read the profiles of one: the file with the account
+  is locked with a key that all consoles share, and ours has zeros in its place.
 - **Letters with our own kernel:** without [a NAND dump for its fonts](#our-own-kernel), Korean letters and
   many Chinese and Japanese ones are missing or have another shape, and so is most text if the update is
   only the package for the flash memory. Microsoft does not allow its fonts to be passed on
   ([font FAQ](https://learn.microsoft.com/typography/fonts/font-faq)). A free font such as Noto could
   stand in.
+- **Changing the dashboard:** what is known to go wrong with a user's drives is in
+  `crates/xe-boot/src/versions.rs`, and the warnings come from there. A dashboard counts as tried once it
+  is in a group there. Put it there after its console signed in with a profile that both ends of the
+  group had used, and showed its saves.
 - **`xeos nand`:** does not decrypt CG.
 - **Consoles:** the emulator has the devices of a slim Xbox 360 and supports 16 MB of flash or
   the Corona's 4 GB. See [which consoles and dashboards we tried](CONSOLES.md#what-we-tried).

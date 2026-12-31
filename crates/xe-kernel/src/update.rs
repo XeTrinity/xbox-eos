@@ -89,6 +89,11 @@ impl Update {
         Ok(Update { version, files, flash, own_fonts })
     }
 
+    /// The number that players know the dashboard by, such as 17559.
+    pub fn dashboard(&self) -> u16 {
+        (self.version >> 8) as u16
+    }
+
     /// A program by name, wherever it is. Files outside the package are the
     /// complete ones where both exist.
     pub fn program(&self, name: &str) -> Option<&Vec<u8>> {

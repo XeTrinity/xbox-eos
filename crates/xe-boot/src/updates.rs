@@ -93,7 +93,7 @@ pub fn add(home: &Path, from: &Path) -> Result<u16, String> {
         return Err(named(&"this is a folder. Add the ZIP file as it comes from Microsoft."));
     }
     let update = Update::open(from, None).map_err(|e| named(&e))?;
-    let dashboard = (update.version >> 8) as u16;
+    let dashboard = update.dashboard();
     if !update.is_whole() && Update::open(&file(home, dashboard), None).is_ok_and(|old| old.is_whole()) {
         return Err(named(&format!(
             "this is only the package for the console's flash memory, and most text would be missing. \

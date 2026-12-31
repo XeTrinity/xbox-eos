@@ -16,6 +16,7 @@ pub mod settings;
 pub mod setup;
 pub mod shelf;
 pub mod updates;
+pub mod versions;
 
 use std::fs::File;
 use std::io::Read;
@@ -26,7 +27,9 @@ use xe_machine::disk_image::{DiskImage, Kind};
 use xe_machine::{Machine, Soc, disc::Disc, fuses, usb::DISKS};
 use xe_nand::{Keys, Nand, NandImage};
 
+use about::About;
 use console::{Console, Dumped, Updated};
+use versions::Used;
 
 /// Where the user's files are. Defaults match the repo's gitignored
 /// `user/` folder.
@@ -45,6 +48,8 @@ pub struct BootConfig {
     /// A file that keeps the console's settings. With a NAND dump it is one
     /// beside it, whose name also has an ID of the dump.
     pub settings: Option<PathBuf>,
+    /// The user's folder, where it is kept which dashboard used a drive last.
+    pub home: Option<PathBuf>,
     /// Stop on accesses to devices that are not modeled (off: log them
     /// and read zero).
     pub strict: bool,
@@ -84,6 +89,7 @@ impl Default for BootConfig {
             update: None,
             region: Default::default(),
             settings: None,
+            home: None,
             strict: true,
             stub_regs: Vec::new(),
             trace_len: 48,
@@ -111,8 +117,13 @@ impl BootConfig {
     /// The console the user has chosen to start: the one whose files are in
     /// `home`, or one from a system update.
     pub fn chosen(home: &Path, s: &settings::Settings) -> Self {
-        let settings = Some(home.join("console-settings.bin"));
-        BootConfig { update: s.update(home), region: s.region, settings, ..Self::in_folder(home) }
+        BootConfig {
+            update: s.update(home),
+            region: s.region,
+            settings: Some(home.join("console-settings.bin")),
+            home: Some(home.into()),
+            ..Self::in_folder(home)
+        }
     }
 
     /// The console whose files are in `dir`.
@@ -131,6 +142,9 @@ impl BootConfig {
 pub struct Prepared {
     pub machine: Console,
     pub notes: Vec<String>,
+    /// What the change from another dashboard does to the user's drives.
+    pub warnings: Vec<String>,
+    pub used: Used,
     /// e.g. "CB 13181 / CB 13181 / CD 13181 / CF 17511".
     pub chain: String,
 }
@@ -193,8 +207,33 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     p.machine.soc.smc.cause = cfg.cause;
     p.machine.trace_len = cfg.trace_len;
     p.machine.code_cache = cfg.cache.clone();
+    // It cannot look into drives that the console has.
+    p.warnings = before_start(cfg, p.used);
     connect(cfg, &mut p.machine.soc, &mut p.notes)?;
+    remember(cfg, p.used, &mut p.notes);
     Ok(p)
+}
+
+fn before_start(cfg: &BootConfig, to: Used) -> Vec<String> {
+    cfg.home.as_ref().map_or_else(Vec::new, |home| versions::before_start(home, cfg, to))
+}
+
+fn remember(cfg: &BootConfig, used: Used, notes: &mut Vec<String>) {
+    if let Some(home) = &cfg.home
+        && !cfg.hdd_scratch
+        && let Err(e) = versions::remember(home, cfg, used)
+    {
+        notes.push(format!("which dashboard used the drives cannot be kept: {e}"));
+    }
+}
+
+/// The console `cfg`, which is `used`, got another USB drive while it was on. What the
+/// user has to know about it, as in [`Prepared::warnings`].
+pub fn plugged(cfg: &BootConfig, used: Used, drive: &Path, notes: &mut Vec<String>) -> Vec<String> {
+    let cfg = BootConfig { hdd: None, usb: vec![drive.into()], ..cfg.clone() };
+    let warnings = before_start(&cfg, used);
+    remember(&cfg, used, notes);
+    warnings
 }
 
 /// The time at power-on.
@@ -233,11 +272,13 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     let dump = flash_memory(&cfg.nand);
     let update = Update::open(update, dump.as_deref().ok())?;
     notes.push(about_fonts(&update, &cfg.nand, dump.as_deref()));
+    let used = Used { dashboard: Some(update.dashboard()), backup: false };
     let mut machine = Updated::new(update, power_on(cfg), cfg.region)?;
     if let Some(file) = &cfg.settings {
         machine.use_settings(file, !cfg.hdd_scratch)?;
     }
-    Ok(Prepared { machine: Console::Update(Box::new(machine)), notes, chain: "system update".into() })
+    let machine = Console::Update(Box::new(machine));
+    Ok(Prepared { machine, notes, warnings: Vec::new(), used, chain: "system update".into() })
 }
 
 /// A machine positioned at the first instruction of CB.
@@ -261,6 +302,7 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
         .map(|l| format!("{} {}", l.header.name(), l.header.build))
         .collect::<Vec<_>>()
         .join(" / ");
+    let used = Used { dashboard: About::of(&n, Some(&rows)).dashboard, backup: true };
 
     let mut soc = Soc::new(n.image.data.clone(), rows);
     soc.strict = cfg.strict;
@@ -296,7 +338,7 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
     xe_machine::hle::glitch_cb_b_check(&mut m, dec);
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
-    Ok(Prepared { machine: Console::Nand(Box::new(Dumped::new(m, kept))), notes, chain })
+    Ok(Prepared { machine: Console::Nand(Box::new(Dumped::new(m, kept))), notes, warnings: Vec::new(), used, chain })
 }
 
 /// Connect the drives and put the disc in.

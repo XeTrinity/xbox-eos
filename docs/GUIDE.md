@@ -3,7 +3,7 @@
 ## Two ways to start
 
 The console setup page has both. You can set up both and switch while the console is off. They share
-your drives.
+your drives, but [not your profiles](#changing-the-dashboard).
 
 - **Microsoft's update** is downloaded from Microsoft's own server and needs nothing else. Under "Other
   versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
@@ -12,6 +12,33 @@ your drives.
   [do not have all that is needed](CONSOLES.md#microsofts-updates). The console's serial number, which it
   wants before it formats a hard drive, is twelve zeros.
 - **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here.
+
+## Changing the dashboard
+
+You can use the same drives with a newer or an older dashboard, and go back. Inside a group of the
+table nothing went wrong in our tests: profiles, their settings, saves, add-ons and installed games
+were all still there.
+
+| From | To 9199 to 16091 | To 16113 to 17559 |
+|---|---|---|
+| **9199 to 16091** | Nothing goes wrong | Nothing goes wrong |
+| **16113 to 17559** | A USB drive with more than 16 GB cannot be read | Nothing goes wrong |
+
+- **USB drives:** the older dashboards offer to set up such a drive anew, which deletes what is on it. So
+  xbox-eos leaves it out of the console. It goes back in by itself with a newer dashboard. To use a USB
+  drive with both, take one of 16 GB or less.
+- **Your own console and Microsoft's update** cannot use each other's profiles, whatever the dashboard.
+  The storage settings call them "Corrupted Profile". They are not: do not delete them, and they work
+  again where they were made. Their saves stay too, but belong to that profile.
+- **Games you installed with Microsoft's update** are "Corrupted" to your own console as well. Leave them
+  there for the update. The disc of such a game still starts.
+- **A game newer than the dashboard** asks for an update on your own console. If you say no, you are back
+  in the dashboard. With Microsoft's update there is no such question, and the game just starts.
+
+When the console starts, xbox-eos tells you if any of this applies to your drives, or if nobody has tried
+that dashboard yet. It cannot do so the first time it sees a drive, as it does not know yet which
+dashboard had it. Before you use a dashboard that nobody has tried, turn the console off and copy the
+files of your drives. Here are [the versions we tried](CONSOLES.md#changing-between-versions).
 
 ## Controls
 
@@ -85,9 +112,7 @@ drive back for it, pause first: a console that runs writes to a USB drive as soo
 - A new USB drive has to be formatted by the console: Settings, System, Storage, Unformatted. The
   console uses no more than 32 GB of one. A drive it formatted as a USB storage device works on the
   console, but the drives page cannot show what is on it or install anything there.
-- You can use the same drives with another dashboard version. Take a USB drive of 16 GB or less if one of
-  them is 15574 or older: those cannot read a 32 GB drive that a newer dashboard formatted. Such a
-  drive is left out of the console, and goes back in by itself once you use a newer dashboard.
+- You can use the same drives with [another dashboard](#changing-the-dashboard).
 - Packages (games, demos and add-ons) are installed on the drives page. If one has a `.data`
   folder, keep it beside the package.
 - A purchased game starts only on the console or with the profile that bought it. An `.xcp` straight

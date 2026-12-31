@@ -433,6 +433,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         update: o.get("update").map(Into::into),
         region: o.get("region").map(str::parse).transpose()?.unwrap_or_default(),
         settings: o.get("settings").map(Into::into),
+        home: Some(xe_boot::settings::home()),
         strict: o.get("lax").is_none(),
         trace_len: o.num("trace", 0)? as usize,
         hdd: o.get("hdd").map(Into::into),
@@ -457,6 +458,10 @@ fn boot(o: &Opts) -> Result<(), String> {
     for note in &prepared.notes {
         println!("{note}");
     }
+    for warning in &prepared.warnings {
+        println!("warning: {warning}");
+    }
+    let used = prepared.used;
     let mut m = prepared.machine;
     if let Some(list) = o.get("trace-skip") {
         for r in list.split(',') {
@@ -569,9 +574,16 @@ fn boot(o: &Opts) -> Result<(), String> {
             Do::Eject => m.soc.press_eject(),
             Do::Connect(drive) => {
                 let inside: Vec<_> = m.soc.usb.disks.iter().flat_map(|d| &d.image).map(|i| i.path.clone()).collect();
-                let image = xe_boot::drives::plug(&drive, &inside, cfg.hdd_scratch, None, || None).map_err(|r| r.why)?;
+                let image = xe_boot::drives::plug(&drive, &inside, cfg.hdd_scratch, None, || used.dashboard).map_err(|r| r.why)?;
                 m.soc.plug_drive(image).map_err(|_| "there is no free USB port")?;
                 println!("  @{} connected {}", m.icount, drive.display());
+                let mut notes = Vec::new();
+                for warning in xe_boot::plugged(&cfg, used, &drive, &mut notes) {
+                    println!("warning: {warning}");
+                }
+                for note in notes {
+                    println!("{note}");
+                }
             }
             Do::Disconnect(drive) => {
                 m.soc.pull_drive(&drive).ok_or_else(|| format!("{} is not connected", drive.display()))?;

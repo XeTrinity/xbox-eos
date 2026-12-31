@@ -2,7 +2,7 @@
 //! picture it sends.
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -25,6 +25,7 @@ pub struct Launch {
     pub card: Result<Option<Card>, String>,
     pub script: Vec<(f64, String, i32)>,
     pub menu: Option<menu::Shown>,
+    pub warn: Sender<String>,
 }
 
 #[derive(Default)]
@@ -122,7 +123,7 @@ impl Console {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
         } else if let Some(l) = self.waiting.take() {
             let step = self.step.clone();
-            let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel, script: l.script, menu: l.menu };
+            let cfg = worker::Config { boot: l.boot, card: l.card, parallel: l.parallel, script: l.script, menu: l.menu, warn: l.warn };
             sound.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.worker = Some(worker::spawn(cfg, l.resume, !l.paused, sound.clone(), move || step.news()));
         }

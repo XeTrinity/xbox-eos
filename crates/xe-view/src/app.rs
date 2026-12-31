@@ -1,9 +1,10 @@
 //! The console's window: its picture, the bar over it, and what the user can do
 //! there. The launcher has the rest.
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -97,7 +98,16 @@ const PATIENCE: Duration = Duration::from_secs(2);
 struct Toast {
     text: String,
     bad: bool,
+    /// Good news that came while this warning was up.
+    news: Option<String>,
     since: Instant,
+}
+
+impl Toast {
+    /// How long it is shown. A long one takes longer to read.
+    fn stay(&self) -> Duration {
+        Duration::from_secs(if self.bad { 9.max(self.text.len() as u64 / 12) } else { 4 })
+    }
 }
 
 pub struct App {
@@ -133,6 +143,10 @@ pub struct App {
     /// What turns the console on, if not the power button.
     cause: Option<u8>,
     toast: Option<Toast>,
+    /// What consoles warn of. It is there before them, and they can come and go.
+    warnings: (Sender<String>, Receiver<String>),
+    /// The dashboard, if it had to be read from the console's files since the start.
+    read_dashboard: OnceCell<Option<u16>>,
     /// The last message of the emulator that was shown.
     told: Arc<str>,
     overlay: Overlay,
@@ -193,6 +207,8 @@ impl App {
             question: None,
             cause: options.eject.then_some(EJECT_BUTTON),
             toast: None,
+            warnings: channel(),
+            read_dashboard: OnceCell::new(),
             told: Arc::default(),
             overlay: Overlay::default(),
             measured: Instant::now(),
@@ -278,11 +294,11 @@ impl App {
         self.options.hdd.clone().or_else(|| self.settings.attached(&self.home))
     }
 
-    /// The console's dashboard, if there are drives that it may not read. Every system
-    /// update that is offered reads all.
     fn dashboard(&self) -> Option<u16> {
-        let files = self.boot();
-        if files.update.is_some() { None } else { About::of_files(&files)?.dashboard }
+        let named = self.options.update.is_some() || self.options.nand.is_some();
+        // To read it takes a while, and the window stands still.
+        let read = || *self.read_dashboard.get_or_init(|| About::of_files(&self.boot())?.dashboard);
+        self.settings.update.filter(|_| !named).or_else(read)
     }
 
     /// Change the USB drives, one after the other. The launcher opens a drive once it
@@ -386,6 +402,7 @@ impl App {
 
     fn restart(&mut self, ctx: &egui::Context, cause: Option<u8>) {
         (self.question, self.cause) = (None, cause);
+        self.toast = self.toast.take().filter(|t| t.bad).map(|t| Toast { news: None, ..t });
         self.start(ctx, None);
     }
 
@@ -396,6 +413,7 @@ impl App {
         {
             self.settings.region = now.region;
         }
+        self.read_dashboard = OnceCell::new();
         self.plug_drives();
         if let Some(disc) = &self.tray {
             self.shelf.add(&self.home, &self.settings.folders, disc);
@@ -415,11 +433,15 @@ impl App {
             card,
             script: self.options.script.clone(),
             menu: (self.settings.mouse != settings::Mouse::Off).then(|| self.page_shown.clone()),
+            warn: self.warnings.0.clone(),
         });
     }
 
     /// Pass on what the emulator has said since the last time.
     fn hear(&mut self) {
+        while let Ok(warning) = self.warnings.1.try_recv() {
+            self.say(warning, true);
+        }
         if Arc::ptr_eq(&self.console.snap.message, &self.told) {
             return;
         }
@@ -438,7 +460,15 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>, bad: bool) {
-        self.toast = Some(Toast { text: text.into(), bad, since: Instant::now() });
+        let text = text.into();
+        let since = Instant::now();
+        // A warning that is up is told only once, so nothing takes its place.
+        self.toast = Some(match self.toast.take_if(|t| t.bad && t.since.elapsed() < t.stay()) {
+            None => Toast { text, bad, news: None, since },
+            Some(t) if !bad => Toast { news: Some(text), since, ..t },
+            Some(t) if t.text.split("\n\n").any(|told| told == text) => Toast { since, ..t },
+            Some(t) => Toast { text: format!("{}\n\n{text}", t.text), since, ..t },
+        });
     }
 
     /// Keep the volume. The rest of the settings is the launcher's.
@@ -838,8 +868,7 @@ impl App {
 
     fn toast(&mut self, ctx: &egui::Context) {
         let Some(t) = &self.toast else { return };
-        let stay = Duration::from_secs(if t.bad { 9 } else { 4 });
-        let Some(left) = stay.checked_sub(t.since.elapsed()) else {
+        let Some(left) = t.stay().checked_sub(t.since.elapsed()) else {
             self.toast = None;
             return;
         };
@@ -855,6 +884,10 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_max_width(560.0_f32.min(ctx.content_rect().width() - 80.0));
                     ui.label(&t.text);
+                    if let Some(news) = &t.news {
+                        ui.add_space(8.0);
+                        ui.label(news);
+                    }
                 });
         });
         if r.response.interact(Sense::click()).clicked() {
@@ -1264,6 +1297,55 @@ mod tests {
             app.hear();
             assert!(app.toast.is_none(), "once each");
         }
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn two_warnings_at_a_start_can_both_be_read() {
+        let (mut app, home) = app("warnings");
+        app.say("The USB drive is left out.", true);
+        app.warnings.0.send("Profiles are corrupted.".into()).unwrap();
+        app.console.snap.message = "quick.state: the drive was written to since".into();
+        app.hear();
+        let text = app.toast.as_ref().unwrap().text.clone();
+        assert!(["USB drive", "Profiles", "quick save"].iter().all(|w| text.contains(w)), "{text}");
+        app.say("The USB drive is left out.", true);
+        assert_eq!(app.toast.as_ref().unwrap().text, text, "once each");
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_warning_stays_when_there_is_good_news_or_a_restart() {
+        let (mut app, home) = app("stays");
+        let warned = |app: &App| app.toast.as_ref().is_some_and(|t| t.bad && t.text == "Profiles are corrupted.");
+        app.say("Profiles are corrupted.", true);
+        app.console.snap.message = "saved quick.state".into();
+        app.hear();
+        assert!(warned(&app) && app.toast.as_ref().unwrap().news.is_some());
+        app.restart(&egui::Context::default(), None);
+        assert!(warned(&app) && app.toast.as_ref().unwrap().news.is_none());
+
+        app.toast = None;
+        let before = app.warnings.0.clone();
+        app.restart(&egui::Context::default(), None);
+        before.send("Profiles are corrupted.".into()).unwrap();
+        app.hear();
+        assert!(warned(&app), "from the console that was still starting at the restart");
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_dashboard_is_known_without_a_look_into_the_update() {
+        let (mut app, home) = app("dashboard");
+        app.settings.update = Some(17559);
+        assert_eq!(app.dashboard(), Some(17559));
+        app.options.update = Some("other.zip".into());
+        assert_eq!(app.dashboard(), None, "the command line's is another");
+        app.options = Options { nand: Some("other.bin".into()), ..Default::default() };
+        assert_eq!(app.dashboard(), None);
         eframe::App::on_exit(&mut app);
         std::fs::remove_dir_all(&home).unwrap();
     }

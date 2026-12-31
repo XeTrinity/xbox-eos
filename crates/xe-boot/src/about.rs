@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use serde::Serialize;
+use xe_kernel::update::Update;
 use xe_machine::fuses;
 use xe_nand::{Keys, Nand};
 
@@ -93,6 +94,9 @@ impl About {
     pub fn of_files(files: &BootConfig) -> Option<About> {
         if !files.complete() {
             return None;
+        }
+        if let Some(update) = &files.update {
+            return Some(About::of_update(Update::open(update, None).ok()?.dashboard()));
         }
         let keys: Keys = load_keys(&files.keys).ok()?;
         let nand = Nand::open(std::fs::read(&files.nand).ok()?, &keys).ok()?;

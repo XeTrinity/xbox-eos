@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::input::Controls;
 use crate::perf::{Made, Meter, Ran, SoundState};
 use crate::sound::Queue;
-use xe_boot::{BootConfig, console::Console};
+use xe_boot::{BootConfig, console::Console, versions::Used};
 use xe_gpu::host::Card;
 use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, disk_image::DiskImage, menu, smc::Power, tray, usb::DISKS};
 use xe_probe::Track;
@@ -190,6 +190,17 @@ pub struct Config {
     /// the start, name and position.
     pub script: Vec<(f64, String, i32)>,
     pub menu: Option<menu::Shown>,
+    /// What the user has to know about their drives. It is told only once, so a restart must
+    /// not lose it, as it does the snapshot.
+    pub warn: Sender<String>,
+}
+
+impl Config {
+    fn warn(&self, warnings: Vec<String>) {
+        for w in warnings {
+            let _ = self.warn.send(w);
+        }
+    }
 }
 
 pub struct Worker {
@@ -259,11 +270,13 @@ struct Session {
     fps: f32,
     speed: f32,
     message: Arc<str>,
+    used: Used,
 }
 
 fn start(cfg: &Config) -> Result<Session, String> {
     let card = cfg.card.clone()?;
     let mut p = xe_boot::prepare(&cfg.boot)?;
+    cfg.warn(p.warnings);
     p.machine.soc.plug_pad(true);
     p.machine.parallel = cfg.parallel;
     p.machine.real_time = true;
@@ -285,6 +298,7 @@ fn start(cfg: &Config) -> Result<Session, String> {
         fps: 0.0,
         speed: 0.0,
         message: Arc::default(),
+        used: p.used,
     })
 }
 
@@ -494,7 +508,10 @@ fn run(
                     s.m.soc.change_disc(Some(*d));
                 }
                 // The window has made sure that there is a free port.
-                Cmd::PlugDrive(d, _done) => drop(s.m.soc.plug_drive(*d)),
+                Cmd::PlugDrive(d, _done) => {
+                    cfg.warn(xe_boot::plugged(&cfg.boot, s.used, &d.path, &mut s.notes));
+                    drop(s.m.soc.plug_drive(*d));
+                }
                 Cmd::PullDrive(p, _done) => drop(s.m.soc.pull_drive(&p)),
                 Cmd::Name(id, tell) => {
                     if let Some(found) = xe_boot::games::find_resource(&s.m.soc.ram, id) {
@@ -737,7 +754,7 @@ mod tests {
     #[test]
     fn without_a_graphics_card_the_console_does_not_start() {
         let boot = BootConfig::in_folder("no console".as_ref());
-        let cfg = Config { boot, card: Err("no card".into()), menu: None, parallel: false, script: Vec::new() };
+        let cfg = Config { boot, card: Err("no card".into()), menu: None, parallel: false, script: Vec::new(), warn: channel().0 };
         assert_eq!(start(&cfg).err().as_deref(), Some("no card"));
     }
 }

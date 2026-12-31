@@ -208,7 +208,7 @@ function DrivePanel(props: PanelProps) {
             {d.unread_by !== null && (
               <Warning title={`Dashboard ${d.unread_by} can't read this drive`}>
                 It has more than 16 GB of storage. The console would call it unformatted, and formatting it erases what is on it.{" "}
-                {d.attached ? "It goes back in by itself with dashboard 16202 or newer." : "You can connect it with dashboard 16202 or newer."}
+                {d.attached ? "It goes back in by itself with dashboard 16113 or newer." : "You can connect it with dashboard 16113 or newer."}
               </Warning>
             )}
           </h2>
@@ -544,7 +544,7 @@ function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
         </div>
         {usb && (
           <p className="text-pretty text-muted">
-            The console takes two of these besides its hard drive, and uses up to 32 GB of each. Choose 16 GB or less for dashboard 15574 or older. Format it on the console: Settings, System, Storage.
+            The console takes two of these besides its hard drive, and uses up to 32 GB of each. Choose 16 GB or less for dashboard 16091 or older. Format it on the console: Settings, System, Storage.
           </p>
         )}
         <label className="block space-y-1.5">

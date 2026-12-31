@@ -285,7 +285,8 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
     call themselves removable or not. Dashboards 9199 to 15574 stop at 16 GB:
     9199 showed 16.0 GB free on a 32 GB drive it formatted. A 32 GB drive formatted by
     17559 worked on 16202, but 9199, 12416, 12625, 13604 and 15574 did not read it. They
-    list it like a drive without a format.
+    list it like a drive without a format. With our own kernel the update 16091 does the
+    same, and 16113 is the first to read it.
   - One that is pulled and plugged in again while the console is on leaves the storage settings
     and comes back. A profile that was signed in from it stays signed in, but its package is not
     opened anew. The storage settings still show its name, which the kernel has in memory: it

@@ -132,9 +132,7 @@ The last column lists successful starts. It does not say how far a game ran or w
 the other consoles. For each version from 16202 down, we also tried sound on at least one console.
 
 On the Trinity, every version in the table showed a hard drive made in the launcher and could rename
-it. Each one also formatted a USB drive and then showed its free space. We also moved drives between
-versions. 9199 signed in with a profile that 15574 had saved on the hard drive. For USB drives, see the
-size limit in the [guide](GUIDE.md#drives).
+it. Each one also formatted a USB drive and then showed its free space.
 
 The [boot log](BOOT_LOG.md#older-kernels) has the details for developers.
 
@@ -159,6 +157,46 @@ We tried 92 versions, betas included. **Works** means the same as above.
   the table above.
 - The updates up to 9199 can only be completed with the files of 1888. Their patches name exactly those.
   That still takes the missing key, and no update has `aac.xex` whole.
+
+## Changing between versions
+
+The [guide](GUIDE.md#changing-the-dashboard) says what goes wrong. This is what we did to find out, with
+copies of one hard drive, and with a list of its files and their contents from before and after.
+
+**Own console,** with images for a Trinity with 16 MB: 9199, 12416, 12625, 13599, 13604, 14719, 15574,
+16202, 17511 and 17559.
+
+- A profile that 17559 had used signed in on each of them. 9199 showed the settings made on 17559, and
+  17559 those changed on 9199. A profile made on 9199 signed in on 17559.
+- The saves of three games stayed the same to the last byte. 9199 and 15574 listed saves and add-ons
+  with their names and sizes. We did not load a save in its game.
+- A game installed on 17559 was listed and started on 9199, and the other way round.
+- 9199 and 15574 took a 32 GB USB drive that 17559 had formatted for one that is not set up. 16202 read
+  it. All of them read a 16 GB drive.
+- 15574 asked for an update when it started Grand Theft Auto V, which brings 16202 on its disc.
+- These images have no avatars: the dashboard asks for an update when you open the avatar editor.
+
+**Microsoft's update,** with our own kernel: all 37 versions that start, 16091 to 17559.
+
+- A profile with an avatar, made on 17559, signed in on each of them, and again on 17559 after them. It
+  kept its avatar. The first setup of the console did not come back.
+- 16113, 16133 and 16145 read the 32 GB USB drive. 16091 did not, and offered to set it up with up to
+  16 GB. It read a 16 GB drive. Here our kernel reads the drives, not Microsoft's, so this does not tell
+  for sure what a real console with those versions does.
+- 16091, 16113 and 16133 listed a game that 17559 had installed. The first two also started it, from its
+  disc.
+- 16145 started Grand Theft Auto V without asking for an update.
+- 17309, 17335, 17345, 17419 and 17423 were tried without a NAND backup, so without most text. They
+  showed no avatar either.
+
+**Between the two,** with 17559 on both sides:
+
+- Each called the other's profile corrupted and changed nothing in it.
+- A game installed with the update was corrupted to the own console, which started its disc all the same.
+  Back with the update it was fine. One installed on the own console was listed as installed with the
+  update.
+
+Each dashboard writes its own cache on the drive, and the next one makes it anew. Nothing else changed.
 
 ## Sources
 

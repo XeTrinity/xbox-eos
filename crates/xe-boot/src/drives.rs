@@ -24,8 +24,8 @@ const USB_SIZES: std::ops::RangeInclusive<u64> = 8..=32;
 const GB: u64 = 1_000_000_000;
 pub const USB_DRIVES: usize = DISKS;
 /// The last dashboard seen to read no more than `OLD_MOST` bytes of storage on a USB
-/// drive. It calls a drive with more unformatted. 16202 reads such drives.
-const OLD_DASHBOARD: u16 = 15574;
+/// drive. It calls a drive with more unformatted. 16113 reads such drives.
+const OLD_DASHBOARD: u16 = 16091;
 const OLD_MOST: u64 = 16 << 30;
 
 /// A file or folder on a drive.
@@ -94,6 +94,15 @@ pub fn name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
+fn storage(drive: &Path) -> IoResult<u64> {
+    Volume::open(&mut DiskImage::open(drive, true)?).map(|v| v.bytes())
+}
+
+/// Whether the older dashboards cannot read this USB drive.
+pub(crate) fn too_large(drive: &Path) -> bool {
+    storage(drive).is_ok_and(|bytes| bytes > OLD_MOST)
+}
+
 /// `dashboard` is slow to tell, so it is asked only about a drive with much storage.
 fn unread_by(storage: u64, dashboard: impl Fn() -> Option<u16>) -> Option<u16> {
     (storage > OLD_MOST).then(dashboard).flatten().filter(|&d| d <= OLD_DASHBOARD)
@@ -103,7 +112,6 @@ fn unread_by(storage: u64, dashboard: impl Fn() -> Option<u16>) -> Option<u16> {
 /// call them unformatted, and the user could lose what is on them.
 pub fn plugged(home: &Path, s: &Settings, dashboard: impl Fn() -> Option<u16>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let dashboard = LazyCell::new(dashboard);
-    let storage = |d: &PathBuf| Volume::open(&mut DiskImage::open(d, true)?).map(|v| v.bytes());
     s.usb(home).into_iter().partition(|d| storage(d).map_or(true, |bytes| unread_by(bytes, || *dashboard).is_none()))
 }
 
@@ -528,7 +536,7 @@ fn plain(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
@@ -545,7 +553,7 @@ mod tests {
 
     /// Lay a USB drive out as the console does it, with this much storage and without
     /// what the console signs.
-    fn lay_out(path: &Path, gib: u32) {
+    pub(crate) fn lay_out(path: &Path, gib: u32) {
         const CLUSTER: u32 = 128 * 512;
         const TABLE: u64 = 32;
         const TABLE_SECTORS: u64 = 4096;
@@ -607,10 +615,10 @@ mod tests {
         lay_out(&small, 16);
         connect(&home, &large).unwrap();
         let s = connect(&home, &small).unwrap();
-        for dashboard in [None, Some(16202), Some(17559)] {
+        for dashboard in [None, Some(16113), Some(16202), Some(17559)] {
             assert_eq!(plugged(&home, &s, || dashboard), (vec![large.clone(), small.clone()], vec![]));
         }
-        for dashboard in [9199, 15574] {
+        for dashboard in [9199, 15574, 16091] {
             assert_eq!(plugged(&home, &s, || Some(dashboard)), (vec![small.clone()], vec![large.clone()]));
         }
 
