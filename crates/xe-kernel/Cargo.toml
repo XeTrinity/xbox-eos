@@ -1,0 +1,13 @@
+[package]
+name = "xe-kernel"
+description = "A kernel for the console in Rust, which starts Microsoft's system update without a NAND dump"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xe-crypto = { path = "../xe-crypto" }
+xe-machine = { path = "../xe-machine" }
+xe-state = { path = "../xe-state" }
+aes = "0.9"
+flate2 = "1"

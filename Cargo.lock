@@ -4959,6 +4959,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xe-kernel"
+version = "0.0.1"
+dependencies = [
+ "aes",
+ "flate2",
+ "xe-crypto",
+ "xe-machine",
+ "xe-state",
+]
+
+[[package]]
 name = "xe-machine"
 version = "0.0.1"
 dependencies = [
