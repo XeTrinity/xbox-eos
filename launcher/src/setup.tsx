@@ -3,11 +3,14 @@ import { Check, ChevronDown, ChevronRight, FileInput, LoaderCircle, Minus, Repla
 import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import type { PageProps } from "./app";
 import * as native from "./native";
-import { Column, Group, Page } from "./page";
+import { Column, Group, Page, Row } from "./page";
 import { Button } from "./ui/button";
+import { Choice } from "./ui/choice";
 import { Dialog } from "./ui/dialog";
 import { Field } from "./ui/field";
+import { UpdateSetup } from "./update";
 import { useDrop } from "./use-drop";
+import type { Updates } from "./use-updates";
 
 const needs = [
   {
@@ -38,10 +41,20 @@ const needs = [
 
 type NeedOf = (typeof needs)[number];
 
-const fileName = (path: string) => path.split(/[\\/]/).pop();
+const ways = [
+  { value: "update", name: "Microsoft's update", what: "The dashboard as Microsoft offers it for download. You don't need an Xbox." },
+  { value: "nand", name: "My own console", what: "The files of an Xbox 360 you own." },
+] as const satisfies { value: string; [more: string]: unknown }[];
 
-export function SetupPage({ running, tell, attempt }: PageProps) {
+type Way = (typeof ways)[number]["value"];
+
+const fileName = (path: string) => path.split(/[\\/]/).pop();
+const isUpdate = (path: string) => path.toLowerCase().endsWith(".zip");
+
+export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps & { updates: Updates }) {
   const [setup, setSetup] = useState<native.Setup>();
+  const [looked, setLooked] = useState<Way>();
+  const lookAtUpdates = updates.look;
   const [looking, setLooking] = useState(false);
   const [another, setAnother] = useState(false);
   const [saved, setSaved] = useState<boolean | null>(null);
@@ -50,10 +63,11 @@ export function SetupPage({ running, tell, attempt }: PageProps) {
   useEffect(() => {
     let here = true;
     void native.consoleFiles(false).then((s) => here && setSetup(s));
+    void lookAtUpdates();
     return () => {
       here = false;
     };
-  }, []);
+  }, [lookAtUpdates]);
 
   const show = (setup: native.Setup, saved: boolean | null = null) => {
     setSetup(setup);
@@ -67,6 +81,7 @@ export function SetupPage({ running, tell, attempt }: PageProps) {
       if (trouble) tell("Your console is set up, but it has no hard drive", trouble);
     });
     const good = await attempt(title, shown);
+    await lookAtUpdates();
     setLooking(false);
     return good;
   };
@@ -75,7 +90,12 @@ export function SetupPage({ running, tell, attempt }: PageProps) {
     const paths = await native.pickFiles();
     if (paths.length) await add(paths);
   };
-  const over = useDrop((paths) => void (looking || add(paths)));
+  const over = useDrop((paths) => {
+    const update = paths.length === 1 ? paths.find(isUpdate) : undefined;
+    setLooked(update ? "update" : "nand");
+    if (update) void updates.add(update);
+    else if (!looking) void add(paths);
+  });
   const remove = async () => {
     setAsking(false);
     await attempt("The console was not removed", native.unlinkConsole().then((s) => show(s)));
@@ -96,7 +116,7 @@ export function SetupPage({ running, tell, attempt }: PageProps) {
     if (setup.ready && setup.in_place) {
       return (
         <>
-          <AboutConsole about={setup.about} />
+          <AboutConsole about={setup.about} used={prefs.update === null} off={off} onUse={() => updates.use(null)} />
           {(another || over || looking) && <Drop {...drop} title="Drop or select the other console's NAND files" />}
           <Said setup={setup} saved={saved} />
           {files(setup, true)}
@@ -134,9 +154,33 @@ export function SetupPage({ running, tell, attempt }: PageProps) {
     );
   };
 
+  const { now } = updates;
+  const page = (setup: native.Setup, now: native.Updates) => {
+    const begun = needs.some((n) => setup[n.id].state !== "missing");
+    const inUse = prefs.update === null ? "nand" : "update";
+    const way = looked ?? (prefs.ready || begun ? inUse : "update");
+    const choose = (way: Way) => {
+      setLooked(way);
+      const update = now.versions.find((v) => v.here);
+      if (off || way === inUse) return;
+      if (way === "nand" && setup.ready && setup.in_place) void updates.use(null);
+      if (way === "update" && update) void updates.use(update.dashboard);
+    };
+    return (
+      <>
+        <Group name="Start the console from">
+          <Row name={<p className="font-normal text-pretty text-muted">{ways.find((w) => w.value === way)?.what}</p>}>
+            <Choice name="Start the console from" value={way} options={[...ways]} onChange={choose} />
+          </Row>
+        </Group>
+        {way === "nand" ? body(setup) : <UpdateSetup updates={updates} now={now} gameKey={prefs.game_key} over={over} off={off} />}
+      </>
+    );
+  };
+
   return (
     <Page name="Console setup">
-      <Column>{setup ? body(setup) : <LoaderCircle className="mx-auto mt-16 size-5 animate-spin text-muted" />}</Column>
+      <Column>{setup && now ? page(setup, now) : <LoaderCircle className="mx-auto mt-16 size-5 animate-spin text-muted" />}</Column>
       <Dialog
         open={asking}
         onClose={() => setAsking(false)}
@@ -185,7 +229,15 @@ function Drop({ title, over, looking, off, onPick }: DropProps) {
   );
 }
 
-function AboutConsole({ about }: { about: native.About | null }) {
+type AboutProps = {
+  about: native.About | null;
+  /** Whether the console starts as this one. */
+  used: boolean;
+  off?: string;
+  onUse?: () => void;
+};
+
+export function AboutConsole({ about, used, off, onUse }: AboutProps) {
   const facts = [
     ["Dashboard", about?.dashboard && `2.0.${about.dashboard}.0`],
     ["Storage", about?.storage],
@@ -196,7 +248,12 @@ function AboutConsole({ about }: { about: native.About | null }) {
     <section className="rounded-ui border border-line bg-panel">
       <div className="flex items-center gap-3 px-4 py-3">
         <Check className="size-5 shrink-0 text-good" />
-        <h2 className="text-[15px] font-medium">Your {about?.board ?? "Xbox 360"} is ready</h2>
+        <h2 className="flex-1 text-[15px] font-medium">Your {about?.board ?? "Xbox 360"} is ready</h2>
+        {!used && (
+          <Button look="primary" disabled={off !== undefined} title={off} onClick={onUse}>
+            Use this console
+          </Button>
+        )}
       </div>
       {facts.length > 0 && (
         <dl className="flex flex-wrap gap-x-10 gap-y-3 border-t border-line px-4 py-3 text-[13px]">

@@ -9,6 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::about::About;
+use xe_boot::settings::Settings;
 use xe_boot::setup::{self, Collection};
 use xe_boot::{BootConfig, drives};
 
@@ -96,6 +97,9 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
         return Ok(Taken { setup: Setup::of(&b, home), saved: None, trouble: None });
     }
     let news = console.while_off(|| b.all.store(&v, home))?;
+    if !BootConfig::chosen(home, &Settings::load(home).0).complete() {
+        Settings::change(home, |s| s.update = None)?;
+    }
     let refused = std::mem::take(&mut b.all.refused);
     *b = Brought { all: Collection::of_home(home), unsaved: false };
     b.all.refused = refused;
@@ -104,13 +108,18 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
 
 type Stamps = [(PathBuf, Option<SystemTime>); 3];
 
-/// The console in the user's folder, looked at once for as long as its files stay the same.
+/// The console the user has chosen. The files of one with a NAND dump are looked at
+/// once for as long as they stay the same.
 #[derive(Default)]
 pub struct Known(Mutex<Option<(Stamps, Option<About>)>>);
 
 impl Known {
     fn about(&self, home: &Path) -> Option<About> {
-        let b = BootConfig::in_folder(home);
+        let s = Settings::load(home).0;
+        let b = BootConfig::chosen(home, &s);
+        if let Some(dashboard) = s.update {
+            return b.complete().then(|| About::of_update(dashboard));
+        }
         let files = [b.nand, b.keys, b.fuses].map(|p| {
             let changed = p.metadata().and_then(|m| m.modified()).ok();
             (p, changed)

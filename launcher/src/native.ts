@@ -57,6 +57,10 @@ export type Preferences = Settings & {
   cache: number;
   /** Whether the console's files are there. */
   ready: boolean;
+  /** The dashboard of Microsoft's update that the console starts from, or null for the user's NAND files. */
+  update: number | null;
+  /** Whether the key is there that games from discs need with such an update. */
+  game_key: boolean;
   /** Why the settings had to start afresh. Told once. */
   trouble: string | null;
 };
@@ -112,6 +116,7 @@ export type Drive = {
 } & (
   | ({ state: "ready" } & Inside)
   | { state: "blank" }
+  | { state: "plain" }
   | { state: "in_use" }
   | { state: "bad"; why: string }
 );
@@ -141,7 +146,7 @@ export const copyOut = (drive: string, path: string[], then: (p: Progress) => vo
 
 export type About = {
   board: string | null;
-  storage: string;
+  storage: string | null;
   dashboard: number | null;
   region: string | null;
   made: string | null;
@@ -173,3 +178,25 @@ export const addFiles = (paths: string[]) => invoke<Taken>("add_files", { paths 
 export const pickFiles = () => invoke<string[]>("pick_files");
 export const typeKey = (text: string) => invoke<Taken>("type_key", { text });
 export const unlinkConsole = () => invoke<Setup>("unlink_console");
+
+/** A system update that is `here` or that Microsoft has for download, which is `offered`. */
+export type Version = { dashboard: number; bytes: number; here: boolean; offered: boolean };
+export type Updates = {
+  /** The newest first. */
+  versions: Version[];
+  used: number | null;
+  /** Whether the console the user has chosen can be started. */
+  ready: boolean;
+};
+
+export const updates = () => invoke<Updates>("updates");
+/** Tells whether it is there now. It is not if the user stopped it. */
+export const downloadUpdate = (dashboard: number, then: (p: Progress) => void) =>
+  invoke<boolean>("download_update", { dashboard, progress: new Channel(then) });
+export const stopDownload = () => invoke<void>("stop_download");
+export const pickUpdate = () => invoke<string | null>("pick_update");
+/** Tells its dashboard. */
+export const addUpdate = (path: string) => invoke<number>("add_update", { path });
+/** Start from the user's NAND files with null. Tells what is wrong with the hard drive, if anything is. */
+export const useUpdate = (dashboard: number | null) => invoke<string | null>("use_update", { dashboard });
+export const deleteUpdate = (dashboard: number) => invoke<void>("delete_update", { dashboard });

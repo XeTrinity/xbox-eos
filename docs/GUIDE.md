@@ -1,5 +1,17 @@
 # Using xbox-eos
 
+## Two ways to start
+
+The console setup page has both. You can set up both and switch while the console is off. They share
+your drives.
+
+- **Microsoft's update** is the dashboard alone, downloaded from Microsoft's own server. Under "Other
+  versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
+  sticks that you downloaded yourself, as a ZIP file. Games from discs do not work this way yet. Some
+  Chinese, Japanese and Korean letters are missing or have another shape. The console's serial number,
+  which it wants before it formats a hard drive, is twelve zeros.
+- **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here.
+
 ## Controls
 
 A gamepad works as soon as it is plugged in. On the keyboard, unless you change it in the
@@ -31,7 +43,7 @@ for the bar.
 | Key | |
 |---|---|
 | Esc, or move the mouse | Bar with pause, restart, disc, volume and off |
-| F5, F9 | Quick save, quick load: one for each disc |
+| F5, F9 | Quick save, quick load: one for each disc and each way to start |
 | F8 | Pause |
 | F11 | Full screen |
 | F3 | How well the game runs, and what holds it up: a little, then all, then nothing |
@@ -58,11 +70,12 @@ saved, or once you connect other drives or expand one.
 - Only drives made here can be used, so that a dump of a real one is never written to. On Windows
   they need a disk with NTFS.
 - The console takes one hard drive and two USB drives at a time. Its storage settings call a USB drive
-  a memory unit.
+  a memory unit or a USB storage device. The console needs to be off to connect or disconnect one.
 - "Expand" gives a hard drive more room, up to 2000 GB, and keeps what is on it. Meanwhile your disk needs
   room for a second copy of that.
 - A new USB drive has to be formatted by the console: Settings, System, Storage, Unformatted. The
-  console uses no more than 32 GB of one.
+  console uses no more than 32 GB of one. A drive it formatted as a USB storage device works on the
+  console, but the drives page cannot show what is on it or install anything there.
 - You can use the same drives with another dashboard version. Take a USB drive of 16 GB or less if one of
   them is 15574 or older: those cannot read a 32 GB drive that a newer dashboard formatted. Such a
   drive is left out of the console, and goes back in by itself once you use a newer dashboard.
@@ -70,6 +83,8 @@ saved, or once you connect other drives or expand one.
   folder, keep it beside the package.
 - A purchased game starts only on the console or with the profile that bought it. An `.xcp` straight
   from Microsoft's servers is listed but does not start.
+- Do not move profiles or saves to a real Xbox 360 that were made on a console started from Microsoft's
+  system update. It takes them for corrupted, because no real console signed them.
 
 ## XeLL and homebrew
 
@@ -85,5 +100,6 @@ These need an image made for a console with a glitch chip (RGH).
 ## Your files
 
 Removing a console deletes nothing: its files stay in your `user` folder, with `-old-1` in their
-names. To take everything with you, make a folder called `user` next to the program, and it is kept
+names. System updates are in its folder `updates`, and you can delete them on the console setup page. To
+take everything with you, make a folder called `user` next to the program, and it is kept
 in there instead of in your account.

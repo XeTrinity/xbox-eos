@@ -13,7 +13,7 @@ import {
   Usb,
   X,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import type { PageProps } from "./app";
 import { size } from "./game";
 import * as native from "./native";
@@ -138,7 +138,8 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
   );
 }
 
-function Working({ work: { title, done, all } }: { work: Work }) {
+/** How far a long piece of work is, with what there is to do about it as `children`. */
+export function Working({ work: { title, done, all }, children }: { work: Work; children?: ReactNode }) {
   const part = all > 0 ? Math.min(done / all, 1) : null;
   return (
     <div className="rounded-ui border border-line bg-panel px-4 py-3">
@@ -146,6 +147,7 @@ function Working({ work: { title, done, all } }: { work: Work }) {
         <LoaderCircle className="size-4 shrink-0 animate-spin text-muted" />
         <span className="min-w-0 flex-1 truncate">{title}</span>
         {part !== null && <span className="text-muted tabular-nums">{Math.floor(part * 100)}%</span>}
+        {children}
       </div>
       {part !== null && (
         <div className="mt-2.5 h-1 bg-line">
@@ -210,6 +212,7 @@ function DrivePanel(props: PanelProps) {
               {d.state === "blank" &&
                 d.usb &&
                 `. ${d.attached ? "Format" : "Connect it, then format"} it on the console: Settings, System, Storage.`}
+              {d.state === "plain" && ". What is on it can only be seen on the console: Settings, System, Storage."}
             </p>
           )}
         </div>

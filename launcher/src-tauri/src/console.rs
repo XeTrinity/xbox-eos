@@ -130,7 +130,7 @@ pub fn play(
     // console is on, nothing here touches that drive.
     let _looking = lock(&drives.looking);
     let s = Settings::load(&home.0).0;
-    let (usb, _) = plugged(&home.0, &s, || known.dashboard(&home.0));
+    let usb = plugged(&home.0, &s, || known.dashboard(&home.0)).0;
     console.start(app, &home.0, disc, s.attached(&home.0).into_iter().chain(usb).collect())
 }
 

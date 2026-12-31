@@ -28,8 +28,8 @@ pub struct Drives {
 /// How far a long piece of work is. There is no telling while `all` is 0.
 #[derive(Clone, Serialize)]
 pub struct Progress {
-    done: u64,
-    all: u64,
+    pub done: u64,
+    pub all: u64,
 }
 
 impl Drives {

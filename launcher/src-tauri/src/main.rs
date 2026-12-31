@@ -9,6 +9,7 @@ mod drives;
 mod library;
 mod settings;
 mod setup;
+mod updates;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -40,6 +41,7 @@ fn main() {
         .manage(library::Pictures::default())
         .manage(setup::Files::default())
         .manage(setup::Known::default())
+        .manage(updates::Download::default())
         .register_uri_scheme_protocol("picture", |ctx, request| library::serve(ctx.app_handle(), &request))
         .invoke_handler(tauri::generate_handler![
             console::order,
@@ -78,6 +80,13 @@ fn main() {
             setup::pick_files,
             setup::type_key,
             setup::unlink_console,
+            updates::add_update,
+            updates::delete_update,
+            updates::download_update,
+            updates::pick_update,
+            updates::stop_download,
+            updates::updates,
+            updates::use_update,
         ])
         // Here rather than from the configuration, to keep what the browser stores with
         // everything else of the user's.

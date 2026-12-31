@@ -41,7 +41,8 @@ export function Power({ prefs, games, running, about, go, attempt }: PageProps) 
     );
   }
   if (!running) {
-    const what = [about?.board, about?.dashboard && `dashboard ${about.dashboard}`].filter(Boolean).join(", ");
+    const dashboard = about?.dashboard && `${about.board ? "dashboard" : "Dashboard"} ${about.dashboard}`;
+    const what = [about?.board, dashboard].filter(Boolean).join(", ");
     return (
       <div className={box}>
         <Words mark="bg-strong" title="Console is off" text={what} />

@@ -17,6 +17,9 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
+# With the system's own certificates, and without OpenSSL.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 xe-boot = { path = "../../crates/xe-boot" }
 xe-view = { path = "../../crates/xe-view" }
 
@@ -34,6 +37,7 @@ xe-cpu = { debug = 1 }
 xe-crypto = { debug = 1 }
 xe-gpu = { debug = 1 }
 xe-jit = { debug = 1 }
+xe-kernel = { debug = 1 }
 xe-machine = { debug = 1 }
 xe-nand = { debug = 1 }
 xe-probe = { debug = 1 }
@@ -53,6 +57,7 @@ xe-cpu = { debug = false }
 xe-crypto = { debug = false }
 xe-gpu = { debug = false }
 xe-jit = { debug = false }
+xe-kernel = { debug = false }
 xe-machine = { debug = false }
 xe-nand = { debug = false }
 xe-probe = { debug = false }

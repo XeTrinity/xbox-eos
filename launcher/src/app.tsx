@@ -8,6 +8,7 @@ import { SetupPage } from "./setup";
 import { type PageName, Sidebar } from "./sidebar";
 import { Dialog } from "./ui/dialog";
 import { useDrives } from "./use-drives";
+import { useUpdates } from "./use-updates";
 
 type Told = { title: string; text: string; details?: string };
 
@@ -68,6 +69,7 @@ export function App() {
     [look, tell],
   );
   const drives = useDrives(tell);
+  const updates = useUpdates({ attempt, tell });
 
   useEffect(() => {
     void look();
@@ -108,7 +110,7 @@ export function App() {
       </Sidebar>
       {page === "library" && <LibraryPage {...props} />}
       {page === "drives" && <DrivesPage {...props} drives={drives} />}
-      {page === "console" && <SetupPage {...props} />}
+      {page === "console" && <SetupPage {...props} updates={updates} />}
       {page === "settings" && <SettingsPage {...props} />}
 
       <Dialog open={asked} onClose={() => setAsked(false)} title={told?.title ?? ""}>
