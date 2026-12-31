@@ -45,6 +45,11 @@ pub(super) const TABLE: Table = &[
     (ON_SYSTEM_REQUEST, "DrvSetSysReqCallback", |k, a| listen(k, ON_SYSTEM_REQUEST, a[0])),
     (ON_BINDING, "DrvSetUserBindingCallback", |k, a| listen(k, ON_BINDING, a[0])),
     (0x386, "XInputdSetFailedConnectionOrBindCallback", |k, a| listen(k, 0x386, a[0])),
+    // Only the betas 16091 to 16133 call it. It has no public name, and no NAND
+    // to watch has a kernel with it: 15574 has no such number, and later systems
+    // do not use it. They name one of xam's functions with it at the start, as
+    // with the one before. What that waits for is not known, so it is never told.
+    (0x387, "a callback of betas", |k, a| listen(k, 0x387, a[0])),
     (0x385, "XInputdGetFailedConnectionOrBind", |k, a| {
         k.w32(a[0], 0);
         status::SUCCESS.into()

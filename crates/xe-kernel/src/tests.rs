@@ -92,6 +92,7 @@ mod call {
     pub const CHANGE_SETTING: u32 = 0x2BC;
     pub const END_POWER_LOSS: u32 = 0x2BA;
     pub const DISC_DRIVE_RESETS: u32 = 0x2C7;
+    pub const ON_CONTROLLER_BETA: u32 = 0x387;
     pub const RESET_FEWEST_PAGES: u32 = 0x38D;
     pub const SYSTEM_TIME: u32 = 0x84;
     pub const MAP_SEGMENTS: u32 = 0xC0;
@@ -1026,6 +1027,19 @@ fn older_updates_ask_for_the_fewest_pages_of_only_two() {
     let sizes = c.room(0x10);
     assert_eq!(answers(&mut c, &[(call::RESET_FEWEST_PAGES, &[Is(sizes), Is(sizes + 4), UNUSED, UNUSED])]), [status::SUCCESS]);
     assert!(c.k.r32(sizes) != 0 && c.k.r32(sizes + 4) != 0);
+}
+
+#[test]
+fn the_betas_from_16091_to_16133_can_name_a_callback_that_others_do_not_have() {
+    let mut c = Console::new();
+    c.k.update.version = 16091 << 8;
+    let (callback, done) = (c.room(4), c.room(4));
+    let mut p = Program::new();
+    p.call(&c.k, call::ON_CONTROLLER_BETA, &[Is(callback)]);
+    p.put(done, 1);
+    c.start(0, 13, p);
+    c.run();
+    assert_eq!(c.k.r32(done), 1);
 }
 
 #[test]
