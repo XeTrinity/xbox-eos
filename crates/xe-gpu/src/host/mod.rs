@@ -1086,8 +1086,15 @@ impl Drawing {
                 continue;
             }
             let key = target::Key::new(info & 0xFFF, width, msaa, format);
-            colors[n] = Some(key);
             let blend = blend(regs[reg::BLENDCONTROL[n]], &mut blends);
+            // The host takes a surface only once. The last colour stays.
+            if let Some(twice) = colors.iter().position(|c| *c == Some(key)) {
+                if mask & has != has || blend.is_some() {
+                    return Err(Unable);
+                }
+                (colors[twice], targets[twice]) = (None, None);
+            }
+            colors[n] = Some(key);
             targets[n] = Some((key.host(), blend, ColorWrites::from_bits_truncate(mask)));
         }
         if blends.color && blends.alpha {

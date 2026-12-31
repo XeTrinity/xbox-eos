@@ -661,6 +661,27 @@ fn a_copy_to_an_unknown_format_still_clears() {
     });
 }
 
+/// Halo 3: ODST does this.
+#[test]
+fn a_draw_may_have_the_same_surface_twice() {
+    const REPLACE: u32 = 0x0001_0001;
+    const ADD: u32 = 0x0101_0101;
+    both(|new| {
+        for (mask, blend, want) in [(0xFF, REPLACE, 0x8844_2211), (0x3F, REPLACE, 0x4433_2211), (0xFF, ADD, 0xCC77_4422)] {
+            let mut s = new(32, 32);
+            s.regs[0x2104] = mask;
+            s.regs[0x2209] = blend;
+            for (n, v) in [0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x44, 0x88].into_iter().enumerate() {
+                s.regs[0x4400 + n] = (v as f32 / 255.0).to_bits();
+            }
+            s.ps = [cf(exec_end(1, 2, 0), 0), alu(2, 0, 15, true, 0, [0; 3]), alu(2, 1, 15, true, 0, [1, 1, 0])].concat();
+            s.draw(6, &quad(32.0, 32.0));
+            let got = s.resolve(32, 32);
+            assert!(got.iter().all(|&v| v == want), "mask {mask:x} blend {blend:x}: {:08x}, software {}", got[0], s.software);
+        }
+    });
+}
+
 #[test]
 fn a_draw_without_a_surface_pitch_changes_nothing() {
     both(|new| {
