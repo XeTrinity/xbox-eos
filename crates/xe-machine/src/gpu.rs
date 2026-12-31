@@ -74,6 +74,8 @@ pub mod reg {
     pub const D1GRPH_PITCH: u32 = 0x6120 / 4;
     pub const D1GRPH_X_END: u32 = 0x6134 / 4;
     pub const D1GRPH_Y_END: u32 = 0x6138 / 4;
+    /// The part of the surface that is on screen: width in the high half, height in the low.
+    pub const D1MODE_VIEWPORT_SIZE: u32 = 0x6584 / 4;
 }
 
 /// PM4 type-3 opcodes.
@@ -439,10 +441,16 @@ impl Gpu {
     pub fn front(&self) -> Option<Front> {
         let r = |n: u32| self.regs[n as usize];
         let base = r(reg::D1GRPH_PRIMARY_SURFACE_ADDRESS);
+        // The console's kernel gives the surface its width in memory, a multiple of 32: 864 for
+        // the guide, whose picture has 852 (observed).
+        let viewport = match r(reg::D1MODE_VIEWPORT_SIZE) >> 16 {
+            0 => u32::MAX,
+            width => width,
+        };
         let f = Front {
             base,
             pitch: r(reg::D1GRPH_PITCH),
-            width: r(reg::D1GRPH_X_END),
+            width: r(reg::D1GRPH_X_END).min(viewport),
             height: r(reg::D1GRPH_Y_END),
             deep: r(reg::D1GRPH_CONTROL) >> 8 & 7 == 1,
         };
@@ -1040,6 +1048,27 @@ xe_state::state!(Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_beside_the_picture_in_memory_is_not_shown() {
+        let mut g = Gpu::default();
+        let set = [
+            (reg::D1GRPH_ENABLE, 1),
+            (reg::D1GRPH_PRIMARY_SURFACE_ADDRESS, 0x10_0000),
+            (reg::D1GRPH_PITCH, 864),
+            (reg::D1GRPH_X_END, 864),
+            (reg::D1GRPH_Y_END, 480),
+        ];
+        for (r, v) in set {
+            g.write(BASE + 4 * r as u64, v, &mut []);
+        }
+        let size = |g: &Gpu| g.front().map(|f| (f.width, f.height, f.pitch));
+        assert_eq!(size(&g), Some((864, 480, 864)), "our own kernel sets no viewport");
+        g.write(BASE + 4 * reg::D1MODE_VIEWPORT_SIZE as u64, 852 << 16 | 480, &mut []);
+        assert_eq!(size(&g), Some((852, 480, 864)));
+        g.write(BASE + 4 * reg::D1MODE_VIEWPORT_SIZE as u64, 1280 << 16 | 720, &mut []);
+        assert_eq!(size(&g), Some((864, 480, 864)));
+    }
 
     #[test]
     fn ring_packets_and_fences() {
