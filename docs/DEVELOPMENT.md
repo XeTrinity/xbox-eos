@@ -136,6 +136,22 @@ takes a callback that is never called: nobody knows what for.
 To write one, start a small program with a NAND dump, see what the real kernel answers, and take it
 off this list.
 
+## Checking dashboards
+
+`bun scripts/dashboards.ts --updates DIR` starts dashboard 17559 without a window, goes to the next
+tab, opens the guide, and compares the pictures with the right ones. DIR has Microsoft's updates.
+`--groups` does one version of each group, `--all` every one that starts, and `--nand DIR` a console
+of your own. [AGENTS.md](../AGENTS.md#check-your-work) says when to run which.
+
+- **"Not compared":** there are no right pictures yet. Look at `target/dashboards/index.html`, then
+  run it with `--keep`. Do the same after a change that is meant to look different.
+- The pictures show Microsoft's graphics: never commit or upload them. They are in `user/test/dashboards`
+  of the main checkout, and worktrees share them.
+- Another graphics card or driver can draw a little differently: compare on one computer.
+- It says nothing about sound, speed, games, the software renderer, code kept from an earlier run, the
+  console window or what is behind the other tabs. The dashboards use no compressed textures, so a
+  fault in those does not show either.
+
 ## Checking games
 
 `bun scripts/games.ts` plays saved scenes of your games without a window. Each leaves one picture to

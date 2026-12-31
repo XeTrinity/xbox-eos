@@ -77,6 +77,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --release
 cargo test --workspace --release -- --test-threads=4
 cargo test --workspace --test against_interpreter   # after a change to xe-cpu or xe-jit
+bun scripts/dashboards.ts --updates DIR             # after a change to the CPU, devices, drawing or our kernel
+bun test scripts                                    # after a change to a script
 cd launcher && bun install && bun run build         # after a change to the launcher's page
 ```
 
@@ -87,9 +89,12 @@ cd launcher && bun install && bun run build         # after a change to the laun
   `launcher/src-tauri`, also run `cargo clippy` in `launcher/src-tauri`.
 - Always run `cargo fmt`. In `launcher/src-tauri` and `tools/security-value` it has to run
   separately. Tables that read better by hand are exempt with `#[rustfmt::skip]`.
-- Tests cannot show that a console still boots, since they have no console files. If
-  you changed the CPU, devices or drawing, boot to the dashboard. If you have no
-  console files, say that this was not checked.
+- Tests cannot show that a console still boots, since they have no console files.
+  `scripts/dashboards.ts` does, with Microsoft's updates: 17559 after every change to the
+  CPU, devices, drawing or our kernel, `--groups` before something big is merged, and
+  `--all` before a release. Add `--nand DIR` if you have a console of your own. If you have
+  neither, say that this was not checked.
+- Open a window only for what that cannot tell: graphics problems, sound and speed.
 - To look for a bug, run without `--parallel`: only then does a run repeat exactly.
 - For a claim about speed, measure before and after in the same sitting with
   `xe-view --bench`, and give both numbers.
