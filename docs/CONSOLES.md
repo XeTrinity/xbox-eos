@@ -3,11 +3,21 @@
 We have tried three Xbox 360s. We would especially like to hear from anyone with an older
 Xbox 360 or a console that was never updated. A black screen is worth reporting too.
 
-[How to help](#how-to-help) · [What we tried](#what-we-tried)
+[What we support](#what-we-support) · [How to help](#how-to-help) · [What we tried](#what-we-tried)
 
 **If your console has never been updated, leave it that way.** An update can burn fuses, and that
 cannot be undone. Do not update your console or try to put an older dashboard on it for this test.
 All testing here is done on a PC.
+
+## What we support
+
+| Dashboard | What to expect |
+|---|---|
+| 17559, the newest | Everything. New features are made for it and tried with it. |
+| Older ones that start | The basics: a controller works, games run, and your drives are safe. A feature such as the mouse may not work. |
+
+If you have no reason to choose another one, use 17559. A problem with an older dashboard is still worth
+reporting, but the newest comes first.
 
 ## What we still need
 

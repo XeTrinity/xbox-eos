@@ -16,6 +16,17 @@ keys or games.
 > Profiles and saves made with Microsoft's system update are for this emulator only. A real Xbox 360
 > takes them for corrupted, because no real console signed them.
 
+## What it is meant to be
+
+- **The console is a real Xbox 360,** as closely as we can make it. We add nothing to the dashboard or
+  to games.
+- **What we add is around it:** the launcher, a mouse and keyboard, quick saves, speed.
+- **Mods and homebrew are up to you.** They are off unless you want them, and load as on a modified
+  console. Some homebrew starts already, mods are planned.
+
+Dashboard 2.0.17559.0, the newest, has full support. For older ones we make sure of
+[the basics](docs/CONSOLES.md#what-we-support).
+
 ## What works
 
 - The dashboard, with sound, a controller, profiles, a hard drive and USB drives.
