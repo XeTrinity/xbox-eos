@@ -48,7 +48,7 @@ impl Layout {
     fn new(disk: &DiskImage, base: u64, cluster: usize) -> Option<Layout> {
         let size = (disk.sectors * SECTOR as u64).saturating_sub(base);
         let count = size / cluster as u64;
-        let table = (count * 4).next_multiple_of(PAGE);
+        let table = ((count + 1) * 4).next_multiple_of(PAGE);
         let entries = 1 + (size.checked_sub(PAGE + table)? / cluster as u64) as usize;
         (count >= WIDE).then_some(Layout { base, table, data: base + PAGE + table, entries })
     }

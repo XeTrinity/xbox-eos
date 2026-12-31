@@ -671,6 +671,20 @@ fn a_format_is_the_one_the_console_makes() {
     assert_eq!(page(0x1_3122_D000)[..0x16], *b"\xFE\xFF\0H\0a\0r\0d\0 \0D\0r\0i\0v\0e");
 }
 
+/// The table has one entry more than the drive has clusters (observed), which
+/// can take a page of its own.
+#[test]
+fn a_drives_table_has_room_for_one_entry_more_than_its_clusters() {
+    const CLUSTERS: u64 = 0x1_0000;
+    let img = Temp::new("table");
+    DiskImage::create(&img.0, (STORAGE + CLUSTERS * 0x4000) / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    fatx::format(&mut d).unwrap();
+    let mut root = [0; 512];
+    d.read((STORAGE + 0x1000 + 4 * CLUSTERS + 0x1000) / 512, &mut root).unwrap();
+    assert_eq!(root[..10], *b"\x08\0name.txt");
+}
+
 #[test]
 fn files_come_back_from_a_drive_as_they_went_in() {
     let img = Temp::new("copy");
