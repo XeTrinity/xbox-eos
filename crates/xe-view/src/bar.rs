@@ -17,6 +17,8 @@ pub struct Facts<'a> {
     pub drives: &'a [String],
     pub gamepad: Option<&'a str>,
     pub fullscreen: bool,
+    /// Only such a console has something to start with the eject button.
+    pub from_nand: bool,
 }
 
 pub fn show(ui: &mut Ui, f: &Facts, sound: &mut Sound) -> Vec<Act> {
@@ -140,7 +142,7 @@ fn more(ui: &mut Ui, f: &Facts, acts: &mut Vec<Act>) {
         ui.separator();
         for (enabled, text, key, act) in [
             (f.console.has_picture(), "Use this picture in the library", "", Act::Cover),
-            (true, "Restart with the eject button", "", Act::AskRestartByEject),
+            (f.from_nand, "Restart with the eject button", "", Act::AskRestartByEject),
             (true, "Record the last 10 seconds", "Shift+F3", Act::Record),
             (true, "Developer view", "F12", Act::Developer),
         ] {

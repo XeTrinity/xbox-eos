@@ -39,6 +39,7 @@ Without a card, `xe-view` only starts the console with `--renderer software`.
 | `crates/xe-gpu`, `xe-xma` | Graphics and XMA audio |
 | `crates/xe-nand`, `xe-crypto` | NAND images and their decryption |
 | `crates/xe-machine` | Devices, boot ROM stand-in, `hle.rs` |
+| `crates/xe-kernel` | Our own kernel, for a console without a NAND dump ([more](#our-own-kernel)) |
 | `crates/xe-boot` | What all programs share: the user's files, library, drives, settings |
 | `crates/xe-view`, `xeos` | The console's window, and the command line |
 | `crates/xe-probe` | Records what each thread did in the last seconds |
@@ -79,6 +80,55 @@ What is easy to get wrong:
   in it with `--record`, and otherwise only if F3 was on. Both files have only names and times, nothing
   out of the console. To see something new there, call `xe_probe::record` or `xe_probe::span`.
 
+## Our own kernel
+
+```
+target/release/xe-view --update SystemUpdate.zip --hdd user/hdd.img
+```
+
+This starts the dashboard from Microsoft's
+[system update for USB sticks](https://www.xbox.com/system-update-usb) alone. There is no NAND dump,
+no boot chain and no hypervisor: `crates/xe-kernel` does what the console's kernel would, and the
+update's programs run unchanged on the emulated processor.
+
+The launcher downloads an update and keeps it in `updates` in the user's folder. The dashboard to start
+is `update` in `settings.toml`, which `xe-view` follows too, unless `--nand` or `--update` is given.
+Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-boot/src/updates.rs`.
+
+- Programs on Microsoft's discs are encrypted with a key that is in no update. They only start with
+  `game_key` in [keys.toml](KEYS.md#game_key). Others start without it, also those made only for
+  downloads that are on a disc.
+- Every processor stands still while the kernel runs on the host. What games call many thousand times
+  a second is code for the console's processors instead (`src/calls/short.rs`). To find out why a game
+  is slow, count its calls first.
+- A function of the kernel that is missing stops the console and says its number. `xeos boot --update`
+  repeats exactly, and prints what the kernel has to say at the end.
+- What a function does comes from public descriptions and from what the real kernel answers, never
+  from its code. Try the same program with a NAND dump to compare.
+- A saved state has the kernel's part and the machine's, and fits only the same version of the update.
+  `state!` does not compile until each field is saved or named in `skip`. What happens after a program has
+  waited is therefore data (`After` in `src/after.rs`), not a closure.
+- The tests in `crates/xe-kernel/src/tests.rs` run small programs that call it, without any files.
+
+These 6 functions are missing although the dashboard, its programs or one of 40 games name them. Of
+those games only Dance Central 2 is known to call one, `XeKeysSetKey`, and stops there. xam, the
+system's library, names about 60 more, and the kernel has some that no program tried here names; those
+are not listed. The functions of xam that the 40 games import call 12 of them directly: for playing
+online, for headsets, and `XexActivation...` for programs that have to be activated.
+
+| Missing | Why |
+|---|---|
+| `XAudioBeginDigitalBypassMode`, `XAudioEndDigitalBypassMode`, `XAudioSubmitDigitalPacket` | there is no digital sound output they could send to |
+| `XeKeysSetKey` | games put 16 bytes in keys 0xE0 to 0xE7 for `XeKeysAesCbc`, but the console changes them with a secret first (observed) |
+| `XeKeysQwNeRsaPrvCrypt` | needs the private key of a console |
+| `XexTitleHash` | its key is not known |
+
+Three others only do a part: `XeKeysAesCbc` has two of the console's keys, and `MicDeviceRequest` and
+`RmcDeviceRequest` only say that nothing is connected.
+
+To write one, start a small program with a NAND dump, see what the real kernel answers, and take it
+off this list.
+
 ## Checking games
 
 `bun scripts/games.ts` plays saved scenes of your games without a window. Each leaves one picture to
@@ -106,11 +156,27 @@ was. The start of the file has all options and tells how to describe a scene.
 
 - **CPU:** exact inexact flags (XX, FR, FI) and floating-point traps.
 - **Kernel and devices:** digital audio, network, Kinect, and page protection (a store to a
-  read-only page succeeds).
+  read-only page succeeds). A console that is turned off from the dashboard is off at once, without the
+  mode in which it still downloads.
 - **Graphics:** anisotropic filtering, and the gamma ramp on scan-out.
 - **Mouse:** the menus are found by what they draw. That was checked with dashboards 9199, 12416, 12625,
   13599, 13604, 14719, 15574, 16202, 17511 and 17559. Pages with a layout of their own only have the
   buttons, such as the tabs in the network settings.
+- **Cable:** a console with a NAND dump has a composite and S-Video cable, so its picture has 480 lines.
+  With HDMI the real kernel waits forever for a chip that is missing here. It does work with VGA, up to
+  1080p, but nothing lets you choose that.
+- **Drives:** both kernels notice USB drives that come and go, but the launcher and the console window
+  only change drives while the console is off. A real kernel does not notice a hard drive that comes or
+  goes, and neither does ours. Drives that the console formatted as a USB storage device, with its
+  folder `Content` right on the FAT32 volume, cannot be looked into or filled outside of the console.
+- **Our own kernel:** [6 functions](#our-own-kernel) are missing. It checks no signature of Microsoft:
+  all count as good. The console is always one for North America; discs only for other regions were not
+  tried. The console always has an HDMI cable and a screen that takes any size without interlacing.
+  Upper and lower case follow today's Unicode, where the console leaves letters alone that were added
+  later. The dashboard starts with the twelve system updates Microsoft still offers (16547 to 17559), and so do the
+  two or three games tried with each; older ones were not tried. The update has only one of the
+  console's big fonts whole, so Korean letters and many Chinese and Japanese ones are missing or have
+  another shape. Profiles made here have no signature of a real console.
 - **`xeos nand`:** does not decrypt CG.
 - **Consoles:** the emulator has the devices of a slim Xbox 360 and supports 16 MB of flash or
   the Corona's 4 GB. See [which consoles and dashboards we tried](CONSOLES.md#what-we-tried).

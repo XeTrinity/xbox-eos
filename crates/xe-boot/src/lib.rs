@@ -1,22 +1,27 @@
-//! Turn the user's own console files into a machine ready to boot.
+//! Turn the user's own console files, or Microsoft's system update, into a
+//! machine ready to boot.
 //!
 //! Shared by the command line (`xeos boot`) and the viewer (`xe-view`), so
 //! both start from exactly the same state.
 
 pub mod about;
 pub mod cache;
+pub mod console;
 pub mod controls;
 pub mod drives;
 pub mod games;
 pub mod settings;
 pub mod setup;
 pub mod shelf;
+pub mod updates;
 
 use std::path::{Path, PathBuf};
 
 use xe_machine::disk_image::{DiskImage, Kind};
 use xe_machine::{Machine, Soc, disc::Disc, fuses, usb::DISKS};
 use xe_nand::{Keys, Nand};
+
+use console::{Console, Updated};
 
 /// Where the user's files are. Defaults match the repo's gitignored
 /// `user/` folder.
@@ -25,6 +30,11 @@ pub struct BootConfig {
     pub nand: PathBuf,
     pub keys: PathBuf,
     pub fuses: PathBuf,
+    /// Microsoft's system update, to start with our own kernel from that. The
+    /// NAND dump and the fuses are not used then, nor most of the keys.
+    pub update: Option<PathBuf>,
+    /// With an update: a file that keeps the console's settings.
+    pub settings: Option<PathBuf>,
     /// Stop on accesses to devices that are not modeled (off: log them
     /// and read zero).
     pub strict: bool,
@@ -60,6 +70,8 @@ impl Default for BootConfig {
             nand: PathBuf::from("user/nand.bin"),
             keys: PathBuf::from("user/keys.toml"),
             fuses: PathBuf::from("user/fuses.txt"),
+            update: None,
+            settings: None,
             strict: true,
             stub_regs: Vec::new(),
             trace_len: 48,
@@ -76,8 +88,18 @@ impl Default for BootConfig {
 }
 
 impl BootConfig {
+    /// Whether all that a console cannot start without is there.
     pub fn complete(&self) -> bool {
+        if let Some(update) = &self.update {
+            return update.exists();
+        }
         self.nand.exists() && self.fuses.exists() && load_keys(&self.keys).is_ok_and(|k| k.onebl.is_some())
+    }
+
+    /// The console the user has chosen to start: the one whose files are in
+    /// `home`, or one from a system update.
+    pub fn chosen(home: &Path, s: &settings::Settings) -> Self {
+        BootConfig { update: s.update(home), settings: Some(home.join("console-settings.bin")), ..Self::in_folder(home) }
     }
 
     /// The console whose files are in `dir`.
@@ -91,10 +113,10 @@ impl BootConfig {
     }
 }
 
-/// A machine positioned at the first instruction of CB, plus what the
-/// setup did, in words a person can read.
+/// A console that has not run yet, plus what the setup did, in words a person
+/// can read.
 pub struct Prepared {
-    pub machine: Machine,
+    pub machine: Console,
     pub notes: Vec<String>,
     /// e.g. "CB 13181 / CB 13181 / CD 13181 / CF 17511".
     pub chain: String,
@@ -148,6 +170,41 @@ pub fn load_keys(path: &Path) -> Result<Keys, String> {
 }
 
 pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
+    let mut p = match &cfg.update {
+        Some(update) => from_update(cfg, update)?,
+        None => from_nand(cfg)?,
+    };
+    for &(a, v) in &cfg.stub_regs {
+        p.machine.soc.stub_regs.insert(a | 0x200_0000_0000, v);
+    }
+    p.machine.soc.smc.cause = cfg.cause;
+    p.machine.trace_len = cfg.trace_len;
+    p.machine.code_cache = cfg.cache.clone();
+    connect(cfg, &mut p.machine.soc, &mut p.notes)?;
+    Ok(p)
+}
+
+/// The time at power-on.
+fn power_on(cfg: &BootConfig) -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    cfg.rtc.unwrap_or(now)
+}
+
+fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
+    let mut notes = Vec::new();
+    let game_key = if cfg.keys.exists() { load_keys(&cfg.keys)?.game } else { None };
+    if game_key.is_none() {
+        notes.push("no game_key in keys.toml: only games that are not encrypted can be started (see docs/KEYS.md)".into());
+    }
+    let mut machine = Updated::new(update, power_on(cfg), game_key)?;
+    if let Some(file) = &cfg.settings {
+        machine.use_settings(file, !cfg.hdd_scratch)?;
+    }
+    Ok(Prepared { machine: Console::Update(Box::new(machine)), notes, chain: "system update".into() })
+}
+
+/// A machine positioned at the first instruction of CB.
+fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
     let keys = load_keys(&cfg.keys)?;
     let raw = std::fs::read(&cfg.nand).map_err(|e| format!("{}: {e}", cfg.nand.display()))?;
     let n = Nand::open(raw, &keys)?;
@@ -174,18 +231,13 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         soc.fit_emmc();
         notes.push("flash: eMMC".into());
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    soc.smc.set_clock(cfg.rtc.unwrap_or(now));
-    soc.smc.cause = cfg.cause;
+    soc.smc.set_clock(power_on(cfg));
     if let Some(sp) = &n.image.spare {
         soc.nand_spare = sp.clone();
     }
     match keys.security_value {
         Some(v) => soc.security_value = v,
         None => notes.push("no security_value in keys.toml: games cannot be decrypted (see docs/KEYS.md)".into()),
-    }
-    for &(a, v) in &cfg.stub_regs {
-        soc.stub_regs.insert(a | 0x200_0000_0000, v);
     }
     if let Some(Ok(kv)) = &n.keyvault {
         use xe_nand::kv::{DEVICE_KEYS, DVD_KEY, WIRED_CONTROLLER_KEYS};
@@ -198,6 +250,19 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
     }
+    let mut m = Machine::new(soc);
+    let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
+    let key = cb.key.ok_or("CB has no key")?;
+    let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
+    xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
+    xe_machine::hle::glitch_cb_b_check(&mut m, dec);
+    xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
+    notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
+    Ok(Prepared { machine: Console::Nand(Box::new(m)), notes, chain })
+}
+
+/// Connect the drives and put the disc in.
+fn connect(cfg: &BootConfig, soc: &mut Soc, notes: &mut Vec<String>) -> Result<(), String> {
     let mut open = |kind: Kind, p: &Path| {
         let image = DiskImage::open(p, cfg.hdd_scratch).map_err(|e| format!("{}: {e}", p.display()))?;
         let name = |k| if k == Kind::Hard { "hard drive" } else { "USB drive" };
@@ -220,15 +285,5 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
         soc.dvd.unit.disc = Some(Disc::open(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
     (soc.hdd.unit.fast, soc.dvd.unit.fast, soc.usb.fast) = (cfg.fast_drives, cfg.fast_drives, cfg.fast_drives);
-    let mut m = Machine::new(soc);
-    m.trace_len = cfg.trace_len;
-    m.code_cache = cfg.cache.clone();
-    let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
-    let key = cb.key.ok_or("CB has no key")?;
-    let onebl = keys.onebl.ok_or("need onebl_key in keys.toml")?;
-    xe_machine::hle_rom(&mut m.soc, &onebl, keys.rom_pubkey.as_deref());
-    xe_machine::hle::glitch_cb_b_check(&mut m, dec);
-    xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
-    notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
-    Ok(Prepared { machine: m, notes, chain })
+    Ok(())
 }

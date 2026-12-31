@@ -9,6 +9,7 @@ use xe_machine::iic::prio;
 use xe_machine::smc::{RX_DATA, RX_STATUS, TX_DATA, TX_STATUS};
 
 use super::Table;
+use super::video::{HDMI_SIZE, USUAL_SIZE};
 use crate::after::After;
 use crate::kernel::{Kernel, Out, status};
 use crate::objects::Body;
@@ -48,10 +49,13 @@ pub(crate) struct Devices {
     /// Keys and flags that programs keep themselves, by number.
     pub keys: BTreeMap<u32, Vec<u8>>,
     pub flags: BTreeMap<u32, u32>,
+    pub input: super::input::Input,
+    pub sound: super::sound::Sound,
+    pub video: super::video::Video,
 }
 
 xe_state::state!(Devices {
-    tls_used, title_tls, listeners, settings, unasked, unpackers, keys, flags,
+    tls_used, title_tls, listeners, settings, unasked, unpackers, keys, flags, input, sound, video,
 } skip { unkept });
 
 pub(super) const TABLE: Table = &[
@@ -281,6 +285,7 @@ fn state_of_none(k: &mut Kernel, request: u32) -> Out {
 /// Let go of what the title had of the devices.
 pub(crate) fn forget_title(k: &mut Kernel) {
     k.devices.tls_used &= !std::mem::take(&mut k.devices.title_tls);
+    super::sound::forget_title(k);
 }
 
 /// Remember whom to tell about something.
@@ -309,6 +314,7 @@ fn setting(id: (u16, u16), size: usize) -> Vec<u8> {
         (FACTORY, DVD_REGION) => 1u32.to_be_bytes().to_vec(),
         (USER, LANGUAGE) => ENGLISH.to_be_bytes().to_vec(),
         (USER, COUNTRY) => vec![UNITED_STATES],
+        (USER, HDMI_SIZE) => USUAL_SIZE.to_be_bytes().to_vec(),
         _ => vec![0; size],
     }
 }
@@ -450,5 +456,10 @@ fn set_power(k: &mut Kernel, what: [u8; 3]) {
 
 /// An interrupt that is not the clock's.
 pub(crate) fn device_interrupt(k: &mut Kernel, priority: u8) {
-    k.halt_with(format!("no driver for the interrupt of {}", prio::name(priority)));
+    match priority {
+        prio::AUDIO => super::sound::interrupt(k),
+        prio::DISPLAY => super::video::displayed(k),
+        prio::GPU_CP => super::video::commanded(k),
+        _ => k.halt_with(format!("no driver for the interrupt of {}", prio::name(priority))),
+    }
 }

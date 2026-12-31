@@ -13,18 +13,21 @@ use crate::objects::Body;
 
 /// Priorities at which the kernel does its own part, before a program's
 /// function with the same one. They are signed: 0x81000000 comes last.
-const OWN: [(i32, Step); 2] = [(0x6D80_0000, Step::EndThreads), (-1, Step::FreeMemory)];
+const OWN: [(i32, Step); 4] =
+    [(0x6E80_0000, Step::LeaveScreen), (0x6D80_0000, Step::EndThreads), (0x6C80_0000, Step::KeepPicture), (-1, Step::FreeMemory)];
 
 #[derive(Default)]
 pub(crate) enum Step {
     /// The address of {function, priority, list}.
     Notice(u32),
+    LeaveScreen,
     EndThreads,
+    KeepPicture,
     #[default]
     FreeMemory,
 }
 
-xe_state::state_enum!(Step { Notice(at), EndThreads, FreeMemory });
+xe_state::state_enum!(Step { Notice(at), LeaveScreen, EndThreads, KeepPicture, FreeMemory });
 
 /// What is left to do.
 pub(crate) type Steps = VecDeque<Step>;
@@ -52,7 +55,9 @@ impl Kernel {
         let Some(step) = steps.pop_front() else { return };
         self.then(After::EndTitle(steps));
         match step {
+            Step::LeaveScreen => calls::title_leaves_screen(self),
             Step::EndThreads => end_threads(self),
+            Step::KeepPicture => calls::keep_picture(self),
             Step::FreeMemory => free_memory(self),
             // One can take back another.
             Step::Notice(at) if self.notices.contains(&at) => {

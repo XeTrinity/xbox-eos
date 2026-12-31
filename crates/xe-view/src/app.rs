@@ -183,16 +183,23 @@ impl App {
         app
     }
 
+    /// The system update that the console starts from, if it does.
+    fn update(&self) -> Option<PathBuf> {
+        let o = &self.options;
+        if o.update.is_some() || o.nand.is_some() { o.update.clone() } else { self.settings.update(&self.home) }
+    }
+
     /// Where the files of the console are, unless the command line names
     /// others.
     fn boot(&self) -> BootConfig {
-        let mut b = BootConfig::in_folder(&self.home);
+        let mut b = BootConfig::chosen(&self.home, &self.settings);
         let o = &self.options;
         for (to, from) in [(&mut b.nand, &o.nand), (&mut b.keys, &o.keys), (&mut b.fuses, &o.fuses)] {
             if let Some(f) = from {
                 *to = f.clone();
             }
         }
+        b.update = self.update();
         b.strict = o.strict;
         b.cause = self.cause;
         b.trace_len = 0;
@@ -229,7 +236,9 @@ impl App {
             return;
         }
         let files = self.boot();
-        let (usb, left_out) = drives::plugged(&self.home, &self.settings, || About::of_files(&files)?.dashboard);
+        // Every system update that is offered reads all drives.
+        let dashboard = || if files.update.is_some() { None } else { About::of_files(&files)?.dashboard };
+        let (usb, left_out) = drives::plugged(&self.home, &self.settings, dashboard);
         self.usb = usb;
         if !left_out.is_empty() {
             let names: Vec<_> = left_out.iter().map(|d| d.file_stem().unwrap_or_default().to_string_lossy()).collect();
@@ -304,11 +313,11 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// One quick save for each disc, since a state only fits the disc it was
-    /// made with.
+    /// One quick save for each disc and each system update, since a state only
+    /// fits those it was made with.
     fn quick(&self) -> PathBuf {
         let disc = self.tray.as_deref().and_then(|p| self.shelf.entry(p)).and_then(|e| e.disc);
-        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc))
+        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc, self.update().as_deref()))
     }
 
     fn disc_name(&self) -> Option<String> {
@@ -588,7 +597,10 @@ impl App {
     fn trouble(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let Some(why) = self.console.trouble().map(str::to_string) else { return };
         let boot = self.boot();
-        let no_files = [&boot.nand, &boot.keys, &boot.fuses].iter().any(|p| !p.exists());
+        let no_files = match &boot.update {
+            Some(update) => !update.exists(),
+            None => [&boot.nand, &boot.keys, &boot.fuses].iter().any(|p| !p.exists()),
+        };
         let no_drive = boot.hdd.iter().chain(&boot.usb).any(|p| !p.exists());
         let no_disc = boot.disc.is_some_and(|p| !p.exists());
         let no_card = self.card.is_err() && !self.options.software;
@@ -740,11 +752,13 @@ fn file_name(game: Option<&str>) -> String {
 }
 
 /// What the quick save of a game is called. `disc` is which of its discs it is
-/// made with, and how many there are.
-fn state_name(game: Option<&str>, disc: Option<[u8; 2]>) -> String {
+/// made with, and how many there are. `update` is what the console started from,
+/// if not from a NAND dump.
+fn state_name(game: Option<&str>, disc: Option<[u8; 2]>, update: Option<&Path>) -> String {
     let name = file_name(game);
     let disc = disc.map_or(String::new(), |[n, _]| format!("-disc-{n}"));
-    format!("{name}{disc}.state")
+    let update = update.and_then(Path::file_stem).map_or(String::new(), |u| format!("-update-{}", file_name(u.to_str())));
+    format!("{name}{disc}{update}.state")
 }
 
 /// Why a quick save or a disc was turned down.
@@ -930,6 +944,7 @@ impl App {
             drives: &drives,
             gamepad: gamepad.as_deref(),
             fullscreen: self.fullscreen,
+            from_nand: self.update().is_none(),
         };
         bar::show(ui, &facts, &mut self.sound)
     }
@@ -1031,6 +1046,27 @@ mod tests {
     }
 
     #[test]
+    fn the_console_starts_from_the_update_the_launcher_has_set() {
+        let (mut app, home) = app("update");
+        app.settings.usb = vec!["stick.img".into()];
+        app.settings.update = Some(17559);
+        app.plug_drives();
+        assert_eq!(app.boot().update, Some(xe_boot::updates::file(&home, 17559)));
+        assert_eq!(app.boot().usb, [home.join("stick.img")]);
+        app.act(&egui::Context::default(), &eframe::Frame::_new_kittest(), Act::Save);
+        assert!(app.toast.is_none() && home.join("states").exists());
+        let quick = app.quick();
+
+        app.options.nand = Some("other.bin".into());
+        assert_ne!(app.quick(), quick, "one does not take the place of the other");
+        assert_eq!((app.boot().update, app.boot().nand), (None, "other.bin".into()));
+        app.plug_drives();
+        assert_eq!(app.boot().usb, [home.join("stick.img")]);
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn saving_twice_is_confirmed_twice() {
         let (mut app, home) = app("told");
         for _ in 0..2 {
@@ -1061,8 +1097,9 @@ mod tests {
 
     #[test]
     fn each_disc_of_a_game_has_a_quick_save_of_its_own() {
-        assert_eq!(state_name(None, None), "console.state");
-        assert_eq!(state_name(Some("Harbour: Lights"), None), "Harbour--Lights.state");
-        assert_ne!(state_name(Some("Far"), Some([1, 2])), state_name(Some("Far"), Some([2, 2])));
+        assert_eq!(state_name(None, None, None), "console.state");
+        assert_eq!(state_name(Some("Harbour: Lights"), None, None), "Harbour--Lights.state");
+        assert_ne!(state_name(Some("Far"), Some([1, 2]), None), state_name(Some("Far"), Some([2, 2]), None));
+        assert_eq!(state_name(None, None, Some("updates/17559.zip".as_ref())), "console-update-17559.state");
     }
 }

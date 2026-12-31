@@ -8,8 +8,6 @@
 //! from public documentation, from other open source projects (named where it
 //! matters) and from watching what the real kernel answers.
 
-#![allow(dead_code)]
-
 mod after;
 mod calls;
 mod drive;

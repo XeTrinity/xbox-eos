@@ -85,6 +85,7 @@ mod call {
     pub const OBSCURE_KEY: u32 = 0x24E;
     pub const AES_USING_KEY: u32 = 0x251;
     pub const OBFUSCATE: u32 = 0x254;
+    pub const OPEN_SOUND_STREAM: u32 = 0x224;
     pub const ALLOCATE_ENCRYPTED: u32 = 0x28A;
     pub const FREE_ENCRYPTED: u32 = 0x28B;
     pub const GET_SETTING: u32 = 0x10;
@@ -701,6 +702,82 @@ fn a_wait_ends_with_the_event_or_when_its_time_is_over() {
 }
 
 #[test]
+fn programs_see_the_controller_while_it_is_there() {
+    const PAD: u32 = 0x2000_0000;
+    let mut c = Console::new();
+    c.k.machine.soc.usb.plug(false);
+    let nothing = c.code(&[0x4E80_0020]);
+    let mut p = Program::new();
+    p.call(&c.k, call::ON_BINDING, &[Is(nothing)]);
+    c.start(0, 13, p);
+    c.run();
+    let read = |c: &mut Console, pad: u32| {
+        let (short, result, changes, state, zero) = (c.room(8), c.room(4), c.room(4), c.room(12), c.room(4));
+        // As long as it takes to notice.
+        c.k.w64(short, -100_000i64 as u64);
+        c.k.w32(zero, 1);
+        let mut p = Program::new();
+        p.call(&c.k, call::DELAY, &[Is(1), Is(0), Is(short)]);
+        p.call(&c.k, call::READ_PAD, &[Is(pad), Is(changes), Is(state), Is(zero)]);
+        p.keep(result);
+        c.start(3, 13, p);
+        c.run();
+        let state = [0, 4, 8].map(|i| c.k.r32(state + i));
+        (c.k.r32(result), c.k.r32(changes), state, c.k.r32(zero))
+    };
+    let none = (status::DEVICE_NOT_CONNECTED, 0, [0; 3], 1);
+    assert_eq!(read(&mut c, PAD), none);
+    c.k.machine.soc.usb.plug(true);
+    c.k.machine.soc.usb.pad.set(0x1000, [0x12, 0xFF], [1, -2, 3, -4]);
+    let state = [0x1000_12FF, 0x0001_FFFE, 0x0003_FFFC];
+    let (result, before, seen, zero) = read(&mut c, PAD);
+    assert_eq!((result, seen, zero), (status::SUCCESS, state, 0));
+    c.k.machine.soc.usb.pad.set(0, [0; 2], [0; 4]);
+    assert_eq!(read(&mut c, PAD), (status::SUCCESS, before + 1, [0; 3], 0));
+    assert_eq!(read(&mut c, PAD + 1), none);
+    c.k.machine.soc.usb.plug(false);
+    assert_eq!(read(&mut c, PAD), none);
+}
+
+/// What the console's own kernel answers with a wired controller.
+#[test]
+fn programs_get_a_controllers_report_as_it_came() {
+    const PAD: Arg = Is(0x2000_0000);
+    const RECEIVE: Arg = Is(0);
+    const SEND: Arg = Is(1);
+    let mut c = Console::new();
+    let (nothing, report) = (c.code(&[0x4E80_0020]), c.room(0x28));
+    answers(&mut c, &[(call::ON_BINDING, &[Is(nothing)])]);
+    let ask: &[(u32, &[Arg])] = &[
+        (call::RAW_PAD, &[PAD, Is(0), RECEIVE, Is(report)]),
+        (call::RAW_PAD, &[PAD, Is(0), SEND, Is(report)]),
+        (call::RAW_PAD, &[PAD, Is(1), RECEIVE, Is(report)]),
+        (call::STAY_ON, &[PAD]),
+        (call::READ_KEYBOARD, &[PAD, Is(report)]),
+    ];
+    c.k.machine.soc.usb.plug(false);
+    c.k.fill(report, 0x28, 0xEE);
+    let none = status::DEVICE_NOT_CONNECTED;
+    assert_eq!(answers(&mut c, ask), [none, none, none, status::UNSUCCESSFUL, status::NO_INPUT]);
+    assert_eq!(c.k.r32(report), 0xEEEE_EEEE);
+
+    c.k.machine.soc.usb.plug(true);
+    c.k.machine.soc.usb.pad.set(0x1000, [0x12, 0xFF], [1, -2, 3, -4]);
+    // As long as it takes to notice.
+    let short = c.room(8);
+    c.k.w64(short, -100_000i64 as u64);
+    answers(&mut c, &[(call::DELAY, &[Is(1), Is(0), Is(short)])]);
+    // How much there is room for.
+    c.k.w8(report + 0x20, 0x18);
+    let bad = status::UNSUCCESSFUL;
+    assert_eq!(answers(&mut c, ask), [0, 0, bad, bad, status::NO_INPUT]);
+    let words = (0..10).map(|i| c.k.r32(report + 4 * i)).collect::<Vec<_>>();
+    assert_eq!(words[..7], [0x0014_0010, 0x12FF_0100, 0xFEFF_0300, 0xFCFF_0000, 0, 0, 0xEEEE_EEEE]);
+    assert_eq!(words[8], 0x18EE_EEEE);
+    assert_eq!(words[9], 1, "how often it changed");
+}
+
+#[test]
 fn memory_can_be_told_to_outlast_the_title() {
     const TITLES: Arg = Is(1);
     const SYSTEMS: Arg = Is(2);
@@ -728,6 +805,18 @@ fn memory_can_be_told_to_outlast_the_title() {
     crate::title::free_memory(&mut c.k);
     let left = [stays, goes].map(|at| c.k.memory.physical.contains_key(&crate::memory::physical_of(at)));
     assert_eq!(left, [true, false]);
+}
+
+#[test]
+fn a_title_that_ends_leaves_the_sound_decoder_to_the_next() {
+    const MOST: usize = 320;
+    let mut c = Console::new();
+    let out = Is(c.room(4));
+    let all = vec![(call::OPEN_SOUND_STREAM, std::slice::from_ref(&out)); MOST + 1];
+    let given = answers(&mut c, &all);
+    assert_eq!((given[MOST - 1], given[MOST]), (status::SUCCESS, status::NO_MEMORY));
+    crate::calls::forget_title(&mut c.k);
+    assert_eq!(answers(&mut c, &all[..1]), [status::SUCCESS]);
 }
 
 #[test]
@@ -841,9 +930,10 @@ fn files_of_a_programs_driver_are_read_one_part_after_the_other() {
 fn calls_that_worked_say_so() {
     let mut c = Console::new();
     let (data, sizes) = (c.room(0x100), c.room(0x10));
-    let calls: [(u32, &[Arg]); 4] = [
+    let calls: [(u32, &[Arg]); 5] = [
         (call::END_POWER_LOSS, &[Is(data)]),
         (call::DISC_DRIVE_RESETS, &[Is(data)]),
+        (call::MULTICAST, &[Is(data)]),
         (call::RESET_FEWEST_PAGES, &[Is(sizes), Is(sizes + 4), Is(sizes + 8), Is(sizes + 0xC)]),
         (call::OBFUSCATE, &[Is(1), Is(data), Is(0x20), Is(data + 0x40), Is(sizes)]),
     ];
@@ -986,6 +1076,68 @@ fn the_date_can_be_set() {
     assert_eq!(got[0], status::SUCCESS);
     assert!((before..before + 10_000_000).contains(&c.k.r64(old)));
     assert!((DATE..DATE + 10_000_000).contains(&c.k.r64(now)));
+}
+
+#[test]
+fn programs_are_told_about_pictures_until_they_have_enough() {
+    let mut c = Console::new();
+    // It counts, keeps the size of the record and the width, and answers how
+    // many more it wants: lwz r5, 0(r4); addi r5, r5, 1; stw r5, 0(r4);
+    // lwz r6, 0(r3); stw r6, 4(r4); lwz r7, 8(r4); subf r3, r5, r7; blr
+    let count = [0x80A4_0000, 0x38A5_0001, 0x90A4_0000, 0x80C3_0000, 0x90C4_0004, 0x80E4_0008, 0x7C65_3850, 0x4E80_0020];
+    let count = c.code(&count);
+    for (wanted, told, last) in [(100, 15, 640), (7, 7, 1280)] {
+        let seen = c.room(0xC);
+        c.k.w32(seen + 8, wanted);
+        assert_eq!(answers(&mut c, &[(call::ENUMERATE_MODES, &[Is(count), Is(seen)])]), [status::SUCCESS]);
+        assert_eq!([c.k.r32(seen), c.k.r32(seen + 4)], [told, 0x16 << 16 | last]);
+    }
+}
+
+/// As a dashboard changes it: ask for a size, keep it as a setting, set it.
+#[test]
+fn the_picture_has_the_size_that_was_chosen() {
+    const HDMI_SIZE: [Arg; 2] = [Is(3), Is(0x13)];
+    let mut c = Console::new();
+    let [mode, real, info, about, rate] = std::array::from_fn(|_| c.room(0x60));
+    let mut try_size = |width: u32, height: u32, which: u32, hertz: f64| {
+        c.k.w8(about + 0xC, which as u8);
+        c.k.w64(rate, hertz.to_bits());
+        let taken = c.room(4);
+        let mut p = Program::new();
+        p.set(11, rate);
+        // lfd f1, 0(r11)
+        p.code.push(0xC82B_0000);
+        p.call(&c.k, call::ASK_FOR_MODE, &[Is(width), Is(height), Is(0), Is(2), Is(about)]);
+        p.keep(taken);
+        p.call(&c.k, call::QUERY_MODE, &[Is(mode)]);
+        p.call(&c.k, call::QUERY_REAL_MODE, &[Is(real)]);
+        p.call(&c.k, call::SET_MODE, &[Is(0x4000_0000)]);
+        p.call(&c.k, call::DISPLAY_INFORMATION, &[Is(info)]);
+        c.start(0, 13, p);
+        c.run();
+        let mut size = |at| [c.k.r32(at), c.k.r32(at + 4)];
+        let (mode_size, real_size) = (size(mode), size(real));
+        (c.k.r32(taken), mode_size, real_size, c.k.r32(mode + 0x1C), c.k.r32(info))
+    };
+    let usual = (0, [1280, 720], [1280, 720], 0x4A, 0x500_02D0);
+    assert_eq!(try_size(1920, 1080, 0, 59.94), (1, [1920, 1080], [1920, 1080], 0x8A, 0x780_0438));
+    assert_eq!(try_size(1920, 1080, 1, 59.94).3, 0x94);
+    // Programs draw 720p for these.
+    assert_eq!(try_size(1440, 900, 0, 59.94), (1, [1280, 720], [1440, 900], 0x6A, 0x500_02D0));
+    assert_eq!(try_size(1920, 1080, 2, 59.94), usual, "there is no third one");
+    assert_eq!(try_size(1920, 1080, 0, 50.0), usual);
+    assert_eq!(try_size(1234, 720, 0, 59.94), usual);
+    assert_eq!(try_size(0, 0, 0, 0.0), (1, usual.1, usual.2, usual.3, usual.4), "back to the setting");
+
+    let value = c.room(4);
+    c.k.w32(value, 1024 << 16 | 768);
+    let [category, setting] = HDMI_SIZE;
+    let flags = answers(
+        &mut c,
+        &[(call::SET_SETTING, &[category, setting, Is(value), Is(4)]), (call::QUERY_MODE, &[Is(mode)]), (call::VIDEO_FLAGS, &[])],
+    );
+    assert_eq!((flags[2], c.k.r32(mode), c.k.r32(mode + 4)), (2, 1024, 768));
 }
 
 #[test]

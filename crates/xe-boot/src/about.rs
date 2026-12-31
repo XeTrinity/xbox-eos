@@ -12,7 +12,7 @@ use crate::{BootConfig, load_keys};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct About {
     pub board: Option<&'static str>,
-    pub storage: String,
+    pub storage: Option<String>,
     pub dashboard: Option<u16>,
     pub region: Option<&'static str>,
     pub made: Option<String>,
@@ -72,11 +72,16 @@ impl About {
         let field = |at: usize, len: usize| vault.and_then(|k| k.data.get(at..at + len));
         About {
             board: nand.chain.loaders.first().and_then(|l| board(l.header.build)),
-            storage: if nand.image.is_emmc() { "4 GB".into() } else { format!("{} MB", nand.image.data.len() >> 20) },
+            storage: Some(if nand.image.is_emmc() { "4 GB".into() } else { format!("{} MB", nand.image.data.len() >> 20) }),
             dashboard,
             region: field(0xC8, 2).and_then(|c| region([c[0], c[1]])),
             made: field(0x9E4, 8).and_then(month),
         }
+    }
+
+    /// A console that starts from the system update with this dashboard.
+    pub fn of_update(dashboard: u16) -> About {
+        About { board: None, storage: None, dashboard: Some(dashboard), region: None, made: None }
     }
 
     pub fn in_folder(dir: &Path) -> Option<About> {
@@ -112,7 +117,7 @@ mod tests {
     fn a_real_console_is_known() {
         let dir = std::env::var_os("XEOS_CONSOLE").expect("XEOS_CONSOLE");
         let a = About::in_folder(Path::new(&dir)).expect("complete");
-        println!("{:?} {} {:?}", a.board, a.storage, a.dashboard);
+        println!("{:?} {:?} {:?}", a.board, a.storage, a.dashboard);
         assert!(a.board.is_some() && a.dashboard.is_some() && a.region.is_some() && a.made.is_some());
     }
 }

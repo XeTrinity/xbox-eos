@@ -79,6 +79,9 @@ pub struct Settings {
     /// Whether the console's drives are quicker than real ones.
     pub fast_drives: bool,
     pub mouse: Mouse,
+    /// The dashboard of the system update that the console starts from. Without
+    /// one it starts from the user's NAND dump.
+    pub update: Option<u16>,
     /// Folders with disc images, besides the user's own.
     pub folders: Vec<PathBuf>,
     /// The attached hard drive, relative to the user's folder if it is in it.
@@ -105,6 +108,7 @@ impl Default for Settings {
             fullscreen: false,
             fast_drives: false,
             mouse: Mouse::default(),
+            update: None,
             folders: Vec::new(),
             drive: None,
             usb: Vec::new(),
@@ -158,6 +162,11 @@ impl Settings {
         self.folders.extend(folders);
         self.folders.sort();
         self.folders.dedup();
+    }
+
+    /// The system update that the console starts from.
+    pub fn update(&self, home: &Path) -> Option<PathBuf> {
+        self.update.map(|dashboard| crate::updates::file(home, dashboard))
     }
 
     /// The hard drive in the console.

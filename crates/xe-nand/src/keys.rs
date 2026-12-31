@@ -18,6 +18,9 @@ pub struct Keys {
     /// What the CPU's security engine works out about itself, from which the
     /// hypervisor makes the keys to games. The same on every retail console.
     pub security_value: Option<u64>,
+    /// The key to the programs of games, which the hypervisor makes from the
+    /// security value. Only needed where there is no hypervisor to do it.
+    pub game: Option<[u8; 16]>,
 }
 
 impl Keys {
@@ -51,6 +54,7 @@ impl Keys {
                 "cpu_key" | "cpukey" => k.cpu = Some(key),
                 "dvd_key" | "dvdkey" => k.dvd = Some(key),
                 "onebl_key" | "1bl_key" => k.onebl = Some(key),
+                "game_key" => k.game = Some(key),
                 other => return Err(format!("keys.toml line {}: unknown key name `{other}`", n + 1)),
             }
         }
@@ -60,12 +64,13 @@ impl Keys {
     /// The text [`Keys::parse`] reads.
     pub fn write(&self) -> String {
         let value = self.security_value.map(u64::to_be_bytes);
-        let all: [(&str, Option<&[u8]>); 5] = [
+        let all: [(&str, Option<&[u8]>); 6] = [
             ("cpu_key", self.cpu.as_ref().map(|k| &k[..])),
             ("dvd_key", self.dvd.as_ref().map(|k| &k[..])),
             ("onebl_key", self.onebl.as_ref().map(|k| &k[..])),
             ("rom_pubkey", self.rom_pubkey.as_deref()),
             ("security_value", value.as_ref().map(|v| &v[..])),
+            ("game_key", self.game.as_ref().map(|k| &k[..])),
         ];
         all.iter().filter_map(|(name, k)| Some(format!("{name} = \"{}\"\n", hex((*k)?)))).collect()
     }
@@ -85,6 +90,8 @@ mod tests {
         assert_eq!(k.dvd.unwrap()[10], 0xAA);
         assert!(k.onebl.is_none());
         assert_eq!(k.security_value, Some(0x0102030405060708));
+        let k = Keys::parse("game_key = \"000102030405060708090A0B0C0D0E0F\"").unwrap();
+        assert_eq!(Keys::parse(&k.write()).unwrap().game.unwrap()[15], 0x0F);
         assert!(Keys::parse("security_value = \"01020304\"").is_err());
         assert!(Keys::parse("cpu_key = \"0011\"").is_err());
         assert!(Keys::parse("bogus = \"000102030405060708090A0B0C0D0E0F\"").is_err());

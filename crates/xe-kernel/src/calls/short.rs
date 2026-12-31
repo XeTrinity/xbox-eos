@@ -675,6 +675,8 @@ pub(crate) fn place(k: &mut Kernel, stubs: u32) -> HashMap<u32, u32> {
     const SIZE: u32 = 0x180;
     let [event, semaphore] = [types::EVENT, types::SEMAPHORE].map(|n| k.variable(n));
     k.posted = k.data(posted::SIZE, 0x80);
+    super::input::post(k);
+    super::video::post(k);
     let posted = k.posted;
     let start = k.data(SIZE * FUNCTIONS.len() as u32, 0x80);
     let places = (start..).step_by(SIZE as usize);

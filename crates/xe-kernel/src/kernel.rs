@@ -637,6 +637,10 @@ impl Kernel {
                 let code = self.machine.cpu().gpr[3] as u32;
                 self.end_thread(code);
             }
+            SOUND => {
+                self.machine.cpu_mut().pc = self.sound_thread() as u64;
+                calls::sound_turn(self);
+            }
             ordinal => self.serve(ordinal)?,
         }
         Ok(())
@@ -694,6 +698,7 @@ impl Kernel {
             match p {
                 iic::prio::CLOCK => {
                     self.tick();
+                    calls::input_turn(self);
                     calls::controller_turn(self);
                     self.storage_turn();
                 }

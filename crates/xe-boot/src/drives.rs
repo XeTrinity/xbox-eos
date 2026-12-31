@@ -11,6 +11,7 @@ use xe_machine::disk_image::{self, DiskImage, Kind as Port};
 use xe_machine::fatx::{self, Item, Volume};
 use xe_machine::package::Package;
 use xe_machine::usb::DISKS;
+use xe_machine::usb_volume;
 
 use crate::settings::Settings;
 
@@ -62,6 +63,9 @@ pub enum State {
     /// A USB drive that the console has yet to format, or a hard drive made
     /// before xbox-eos formatted them itself.
     Blank,
+    /// A USB drive that the console has its files on without a storage of its
+    /// own around them. They cannot be listed or added to yet.
+    Plain,
     /// A console has it, and nothing else may touch it.
     InUse,
     Bad {
@@ -180,7 +184,8 @@ fn look_into(path: &Path) -> (Option<Port>, State) {
         let mut disk = DiskImage::open(path, true)?;
         port = Some(disk.kind);
         if !fatx::formatted(&mut disk)? {
-            return Ok(State::Blank);
+            let plain = disk.kind == Port::Usb && usb_volume::formatted(&mut disk)?;
+            return Ok(if plain { State::Plain } else { State::Blank });
         }
         let mut v = Volume::open(&mut disk)?;
         let root = v.root()?;
@@ -679,6 +684,19 @@ mod tests {
         unlink(&home, &usb[1]).unwrap();
         let s = connect(&home, &usb[2]).unwrap();
         assert_eq!((s.attached(&home), s.usb(&home)), (Some(hard[1].clone()), usb[2..].to_vec()));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_usb_drive_without_the_consoles_own_storage_is_not_called_blank() {
+        let home = folder("plain");
+        let path = make(&usual_folder(&home), "Stick", 8, true).unwrap();
+        lay_out(&path, 1);
+        // An empty root folder.
+        DiskImage::open(&path, false).unwrap().write(32 + 4096, &[0; 512]).unwrap();
+        assert!(matches!(look_into(&path).1, State::Plain));
+        let s = connect(&home, &path).unwrap();
+        assert_eq!(plugged(&home, &s, || Some(17559)), (vec![path], vec![]));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

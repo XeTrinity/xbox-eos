@@ -46,6 +46,8 @@ It starts your console as the launcher has set it up. Options for this once:
   --load FILE.state    from a state saved with F5 or `xeos boot --save`
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
+  --update FILE.zip    with our own kernel from Microsoft's system update for USB
+                       sticks, without a NAND dump
   --eject              turned on with the eject button, which starts XeLL on a
                        console with a glitch chip
   --paused             but do not let it run yet
@@ -79,6 +81,7 @@ struct Options {
     pub nand: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub fuses: Option<PathBuf>,
+    pub update: Option<PathBuf>,
     pub hdd: Option<PathBuf>,
     pub usb: Vec<PathBuf>,
     pub hdd_scratch: bool,
@@ -113,6 +116,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--nand" => o.nand = Some(value()?.into()),
             "--keys" => o.keys = Some(value()?.into()),
             "--fuses" => o.fuses = Some(value()?.into()),
+            "--update" => o.update = Some(value()?.into()),
             "--hdd" => o.hdd = Some(value()?.into()),
             "--usb" => o.usb.push(value()?.into()),
             "--hdd-scratch" => o.hdd_scratch = true,

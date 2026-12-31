@@ -33,6 +33,9 @@ USAGE:
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       [--frames DIR [--every N]]
                       run the NAND boot chain from CB until it stops
+  xeos boot --update FILE.zip [--settings FILE] ...
+                      start with our own kernel from Microsoft's system update
+                      for USB sticks, without a NAND dump and fuses
   xeos disk create FILE [--gb N]
                       make an empty hard drive, by default 20 GB, formatted as
                       the console does it; the file only takes the space that
@@ -56,6 +59,7 @@ time. Runs from power-on only repeat exactly with the same --rtc.
 --hdd-scratch leaves the drives' files as they are: what the console writes lasts
 until the end of the run (and goes into --save states).
 --fast-drives makes the disc and the drives quicker than real ones.
+--settings keeps the console's settings, such as its language, for the next run.
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch and --interpret run every instruction in the
@@ -417,6 +421,8 @@ fn boot(o: &Opts) -> Result<(), String> {
         },
         keys: o.path("keys", "user/keys.toml"),
         fuses: o.path("fuses", "user/fuses.txt"),
+        update: o.get("update").map(Into::into),
+        settings: o.get("settings").map(Into::into),
         strict: o.get("lax").is_none(),
         trace_len: o.num("trace", 0)? as usize,
         hdd: o.get("hdd").map(Into::into),
@@ -477,6 +483,9 @@ fn boot(o: &Opts) -> Result<(), String> {
         m.soc.watch = Some(Watch::Bytes(b.filter(|b| !b.is_empty()).ok_or("--watch-bytes wants hex bytes")?));
     }
     m.bp_thread = o.get("break-thread").map(parse_num).transpose()?.map(|t| t as usize);
+    if m.bp_thread.is_some() && cfg.update.is_some() {
+        return Err("--break-thread cannot be used with --update: our kernel needs breakpoints on every thread".into());
+    }
 
     if let Some(p) = o.get("load") {
         if cfg.rtc.is_some() {
@@ -502,7 +511,7 @@ fn boot(o: &Opts) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let mut last = String::new();
     let mut repeats = 0u64;
-    let mut advance = |m: &mut xe_machine::Machine, to: u64| {
+    let mut advance = |m: &mut xe_boot::console::Console, to: u64| {
         while m.icount < to {
             match m.run(to - m.icount, &bps) {
                 Stop::Breakpoint(a) if logged.contains(&a) => {
@@ -518,7 +527,8 @@ fn boot(o: &Opts) -> Result<(), String> {
                         last = line;
                         repeats = 0;
                     }
-                    if let Err(h) = m.step_thread(m.cur) {
+                    let t = m.cur;
+                    if let Err(h) = m.step_thread(t) {
                         return Stop::Halt(h);
                     }
                 }
@@ -690,6 +700,12 @@ fn boot(o: &Opts) -> Result<(), String> {
     if !m.hle_log.is_empty() {
         println!("\n-- emulator stand-ins");
         for (at, what) in &m.hle_log {
+            println!("  @{at:>10}  {what}");
+        }
+    }
+    if !m.said().is_empty() {
+        println!("\n-- our kernel says");
+        for (at, what) in m.said() {
             println!("  @{at:>10}  {what}");
         }
     }

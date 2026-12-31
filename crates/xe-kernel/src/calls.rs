@@ -5,12 +5,15 @@
 //! What is not in these tables stops the machine and says which function was
 //! asked for. Nothing pretends to work.
 
+mod camera;
 mod crypt;
 mod drivers;
 mod errors;
 mod hardware;
 mod hash;
+mod input;
 mod memory;
+mod network;
 mod nt;
 mod objects;
 mod packed;
@@ -18,8 +21,10 @@ mod plain;
 mod programs;
 mod short;
 mod signatures;
+mod sound;
 mod text;
 mod threads;
+mod video;
 mod volumes;
 
 use std::collections::HashMap;
@@ -28,11 +33,14 @@ pub(crate) use crypt::rot_sum_sha;
 pub(crate) use drivers::{Reply, Request, asked, served};
 pub(crate) use errors::Scopes;
 pub(crate) use hardware::{Devices, controller_turn, device_interrupt, forget_title};
+pub(crate) use input::turn as input_turn;
 pub(crate) use nt::take_message;
 pub(crate) use short::place as place_short;
 pub(crate) use short::posted::{handle, waits};
+pub(crate) use sound::{ask_for_sound, tell_listeners, turn as sound_turn};
 #[cfg(test)]
 pub(crate) use threads::new_section;
+pub(crate) use video::{keep_picture, picture_over, start_display, title_leaves_screen, told_of_mode};
 
 use crate::kernel::{Call, Kernel};
 use crate::objects::types;
@@ -40,21 +48,26 @@ use crate::objects::types;
 pub(crate) type Table = &'static [(u32, &'static str, Call)];
 
 pub(crate) fn all() -> HashMap<u32, (&'static str, Call)> {
-    let tables: [Table; 15] = [
+    let tables: [Table; 20] = [
+        camera::TABLE,
         crypt::TABLE,
         drivers::TABLE,
         errors::TABLE,
         hardware::TABLE,
         hash::TABLE,
+        input::TABLE,
         memory::TABLE,
+        network::TABLE,
         nt::TABLE,
         objects::TABLE,
         packed::TABLE,
         plain::TABLE,
         programs::TABLE,
         signatures::TABLE,
+        sound::TABLE,
         text::TABLE,
         threads::TABLE,
+        video::TABLE,
         volumes::TABLE,
     ];
     tables.into_iter().flatten().map(|&(ordinal, name, call)| (ordinal, (name, call))).collect()

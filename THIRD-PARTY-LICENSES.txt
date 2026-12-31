@@ -1422,6 +1422,7 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License, for:
   sha1 0.10.7  https://github.com/RustCrypto/hashes
+  sha2 0.10.9  https://github.com/RustCrypto/hashes
       Copyright (c) 2006-2009 Graydon Hoare
       Copyright (c) 2009-2013 Mozilla Foundation
       Copyright (c) 2016 Artyom Pavlov

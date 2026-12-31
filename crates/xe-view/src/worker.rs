@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use crate::input::Controls;
 use crate::perf::{Made, Meter, Ran, SoundState};
 use crate::sound::Queue;
-use xe_boot::BootConfig;
+use xe_boot::{BootConfig, console::Console};
 use xe_gpu::host::Card;
-use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, menu, smc::Power, tray};
+use xe_machine::{Machine, Soc, Stage, Stop, disc::Disc, disk_image::DiskImage, menu, smc::Power, tray};
 use xe_probe::Track;
 
 pub enum Cmd {
@@ -243,7 +243,7 @@ pub fn spawn(
 }
 
 struct Session {
-    m: Machine,
+    m: Console,
     chain: String,
     notes: Vec<String>,
     post_seen: Vec<(u8, u64, Stage)>,
@@ -332,12 +332,19 @@ fn swap_drives(a: &mut Session, b: &mut Session) {
     std::mem::swap(&mut a.m.soc.dvd.unit.disc, &mut b.m.soc.dvd.unit.disc);
 }
 
+fn drives(soc: &mut Soc) -> impl Iterator<Item = &mut DiskImage> {
+    soc.usb.disks.iter_mut().map(|d| &mut d.image).chain([&mut soc.hdd.unit.image]).flatten()
+}
+
 /// Replace the session's machine with a saved one. The drives stay: `cfg`
 /// must not name them, since the old machine still holds their files.
 fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String> {
     let mut new = start(cfg)?;
     swap_drives(s, &mut new);
+    let mut scratch: Vec<_> = drives(&mut new.m.soc).map(|_| Default::default()).collect();
+    drives(&mut new.m.soc).zip(&mut scratch).for_each(|(d, kept)| d.swap_scratch(kept));
     if let Err(e) = new.m.load_file(path) {
+        drives(&mut new.m.soc).zip(&mut scratch).for_each(|(d, kept)| d.swap_scratch(kept));
         let unit = &mut new.m.soc.dvd.unit;
         if let Some(Some(disc)) = unit.next.take() {
             unit.disc = Some(disc);
@@ -397,7 +404,7 @@ fn run(
     loop {
         // Commands: block while idle, poll while running.
         let now = s.m.cpus[0].tb;
-        let ahead = if running && s.stop.is_none() { s.m.pace.ahead(Instant::now(), s.m.ticks) } else { Duration::ZERO };
+        let ahead = if running && s.stop.is_none() { time_ahead(&mut s.m) } else { Duration::ZERO };
         let cmd = if ahead > Duration::from_micros(200) {
             let t = Instant::now();
             std::thread::sleep(ahead.min(Duration::from_millis(4)));
@@ -481,7 +488,7 @@ fn run(
             }
         }
 
-        if running && s.stop.is_none() && s.m.pace.ahead(Instant::now(), s.m.ticks) <= Duration::from_micros(200) {
+        if running && s.stop.is_none() && time_ahead(&mut s.m) <= Duration::from_micros(200) {
             while let Some((_, name, to)) = script.next_if(|e| now.saturating_sub(began) as f64 / 50e6 >= e.0) {
                 s.m.soc.usb.pad.hold(&name, to);
             }
@@ -584,6 +591,11 @@ fn run(
             }
         }
     }
+}
+
+/// How far the console is ahead of real time.
+fn time_ahead(m: &mut Machine) -> Duration {
+    m.pace.ahead(Instant::now(), m.ticks)
 }
 
 /// Time base ticks to run at a time: 1 ms. The controls and new pictures wait

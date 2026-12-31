@@ -17,6 +17,7 @@ cpu_key = "32 hex digits"    # per console: unlocks the keyvault and later loade
 dvd_key = "32 hex digits"    # optional: used to confirm the keyvault decrypted
 onebl_key = "32 hex digits"  # unlocks CB, the first bootloader
 security_value = "16 hex digits"  # only for games, see below
+game_key = "32 hex digits"   # only for games without a NAND dump, see below
 ```
 
 `fuses.txt` is the `fuseset 00: ...` listing XeLL and J-Runner produce.
@@ -46,3 +47,10 @@ To get it from a console that starts XeLL:
 4. Turn the console off and take the stick out.
 
 The program only reads that register and draws; it changes nothing.
+
+## game_key
+
+With [our own kernel](DEVELOPMENT.md#our-own-kernel) there is no hypervisor that
+could make the key to games from the security value, so it takes the finished key.
+Without it the dashboard runs, but no game from one of Microsoft's discs starts:
+their programs are all encrypted with it. This project does not have it.

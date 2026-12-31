@@ -30,6 +30,20 @@ pub(crate) enum After {
     /// Go on with the end of the title.
     EndTitle(Steps),
     EndThreads,
+    StartDisplay,
+    /// The program knows that a picture is over.
+    PictureOver,
+    /// The program knows about this mode of the display. The record about it is
+    /// at `at`, and `call` is the program's function and what it is given.
+    ToldOfMode {
+        i: usize,
+        at: u32,
+        call: [u32; 2],
+    },
+    /// Tell the program with this number about the sound, and those after it.
+    TellListeners(usize),
+    /// Ask the program with this number for sound, and those after it.
+    AskForSound(usize),
     /// A library has set itself up. Its handle is at `out`.
     Attached {
         handle: u32,
@@ -71,6 +85,11 @@ xe_state::state_enum!(After {
     TakeMessage { queue, first, second, block },
     EndTitle(steps),
     EndThreads,
+    StartDisplay,
+    PictureOver,
+    ToldOfMode { i, at, call },
+    TellListeners(i),
+    AskForSound(i),
     Attached { handle, out },
     Handled { thread, id, then },
     Searched(search),
@@ -98,6 +117,11 @@ impl After {
             }
             After::EndTitle(steps) => k.go_through(steps),
             After::EndThreads => title::end_threads(k),
+            After::StartDisplay => calls::start_display(k),
+            After::PictureOver => calls::picture_over(k),
+            After::ToldOfMode { i, at, call } => calls::told_of_mode(k, i, at, call, value),
+            After::TellListeners(i) => calls::tell_listeners(k, i),
+            After::AskForSound(i) => calls::ask_for_sound(k, i),
             After::Attached { handle, out } => k.attached(handle, out, value),
             After::Handled { thread, id, then } => {
                 if k.end_handler(thread, id) {

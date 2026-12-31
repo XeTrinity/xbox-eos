@@ -52,6 +52,7 @@ pub struct Collection {
     fuses: Vec<[u64; 12]>,
     security_values: Vec<u64>,
     rom_pubkey: Option<Vec<u8>>,
+    game_key: Option<Key>,
     /// What each file that was of use is, in the order they came.
     pub found: Vec<(PathBuf, String)>,
     /// Files that look right and are not, with the reason.
@@ -273,8 +274,9 @@ impl Collection {
                 note(if label == Label::Cpu { "CPU key" } else { "1BL key" });
             }
         }
-        if let Ok(Some(k)) = Keys::parse(text).map(|k| k.rom_pubkey) {
-            self.rom_pubkey = Some(k);
+        if let Ok(k) = Keys::parse(text) {
+            self.rom_pubkey = k.rom_pubkey.or(self.rom_pubkey.take());
+            self.game_key = k.game.or(self.game_key);
         }
         what
     }
@@ -406,7 +408,14 @@ impl Collection {
             warnings,
             backup,
             rows,
-            keys: Keys { cpu: cpu.copied(), dvd: None, onebl, rom_pubkey: self.rom_pubkey.clone(), security_value: security },
+            keys: Keys {
+                cpu: cpu.copied(),
+                dvd: None,
+                onebl,
+                rom_pubkey: self.rom_pubkey.clone(),
+                security_value: security,
+                game: self.game_key,
+            },
         }
     }
 

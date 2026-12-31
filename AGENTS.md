@@ -1,12 +1,25 @@
 # AGENTS.md
 
 xbox-eos (Xbox Emulated OS) is a low-level Xbox 360 emulator in Rust. It runs the
-user's own console software instead of imitating it. These rules hold for every
-change, whoever or whatever writes it. What a maintainer asks for wins over them.
+console's real system software. These rules hold for every change, whoever or
+whatever writes it. What a maintainer asks for wins over them.
 
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the layout and the command line. Read
 [docs/BOOT_LOG.md](docs/BOOT_LOG.md) before touching boot or devices, and
 [docs/GRAPHICS.md](docs/GRAPHICS.md) before touching drawing.
+
+# Goals
+
+- **Match the console 1:1.** What programs see and do here should be what they see and do on
+  a real Xbox 360. A difference is a bug, even if no game is known to notice it.
+- **Then improve on it.** Running faster, loading faster and what makes the emulator nicer to
+  use are welcome, as long as games keep working as on a console.
+- **Two ways to start, both kept.** From the user's own NAND files, which run the console's
+  whole boot chain, and from Microsoft's system update with our own kernel
+  (`crates/xe-kernel`), which needs no console. Do not break or drop one for the other.
+- **Modified consoles and homebrew are supported,** and that is to grow: images for a glitch
+  chip (RGH), XeLL, unsigned programs. Loading mods and playing together over a network are
+  planned. Do not build anything that shuts them out.
 
 # Never
 
@@ -42,7 +55,8 @@ The most common defect in this repo is a change that works on the path you teste
   (`xeos`). What they share belongs in `xe-boot`, not in a copy.
 - **Settings.** `xe-boot/src/settings.rs`, the launcher's `src-tauri/src/settings.rs`,
   `src/native.ts` and `src/settings.tsx`, and what `xe-view` does with it.
-- **Consoles.** Raw NAND (16 MB) and eMMC (4 GB); Trinity and Corona.
+- **Consoles.** Raw NAND (16 MB) and eMMC (4 GB); Trinity and Corona; stock images and those
+  for a glitch chip. And our own kernel, which has no NAND at all.
 - **Discs.** Images with a real security sector and images without one.
 - **Launcher.** All three library views (cards, covers, list), and every state: empty,
   loading, failed, console running.
