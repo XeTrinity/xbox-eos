@@ -74,6 +74,30 @@ export const openLicenses = () => invoke<void>("open_licenses");
 export const clearCache = () => invoke<void>("clear_cache");
 export const openHome = () => invoke<void>("open_home");
 
+/** What the user can set in the console's dashboard as well. Null is what was never
+ * chosen, for `wide` a size that leaves no choice, and for `start_disc` Media Center. */
+export type DashboardOptions = {
+  language: number | null;
+  country: number | null;
+  size: string | null;
+  wide: boolean | null;
+  zone: string | null;
+  daylight_saving: boolean;
+  day_of_24_hours: boolean;
+  first_setup: boolean;
+  start_disc: boolean | null;
+  sounds: boolean;
+};
+export type ConsoleOptions = {
+  now: DashboardOptions;
+  choices: { languages: [number, string][]; countries: [number, string][]; sizes: string[]; zones: string[] };
+};
+
+/** Null without a console. */
+export const consoleOptions = () => invoke<ConsoleOptions | null>("console_options");
+/** Only while the console is off. */
+export const changeConsoleOptions = (change: Partial<DashboardOptions>) => invoke<void>("change_console_options", { change });
+
 export type Named = { name: string; label: string };
 export type Control = { id: string; name: string; keys: Named[]; button: Named | null };
 export type Controls = {

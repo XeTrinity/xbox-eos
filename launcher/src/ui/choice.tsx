@@ -5,20 +5,23 @@ import type { LucideIcon } from "lucide-react";
 
 type Props<T extends string> = {
   name: string;
-  value: T;
+  /** Null if none of them is chosen. */
+  value: T | null;
   options: { value: T; name: string; icon?: LucideIcon }[];
   onChange: (value: T) => void;
+  disabled?: boolean;
 };
 
 /** One of a few, each an icon or else its name. */
-export function Choice<T extends string>({ name, value, options, onChange }: Props<T>) {
+export function Choice<T extends string>({ name, value, options, onChange, disabled }: Props<T>) {
   return (
     <ToggleGroup
       aria-label={name}
-      value={[value]}
+      value={value === null ? [] : [value]}
       // Empty when the chosen one is pressed again.
       onValueChange={([next]) => next && onChange(next)}
-      className="flex h-8 shrink-0 rounded-ui border border-line p-0.5"
+      disabled={disabled}
+      className="flex h-8 shrink-0 rounded-ui border border-line p-0.5 data-disabled:pointer-events-none data-disabled:opacity-40"
     >
       {options.map(({ value, name, icon: Icon }) => (
         <Toggle

@@ -2,6 +2,7 @@ import clsx from "clsx";
 import { Check, Folder, FolderOpen, FolderPlus, Pipette, Scale, Trash2, X } from "lucide-react";
 import { useCallback, useState } from "react";
 import type { PageProps } from "./app";
+import { ConsoleOptions } from "./console-options";
 import { Controller } from "./controller";
 import { size } from "./game";
 import * as native from "./native";
@@ -81,6 +82,7 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
             <Choice name="Console region" value={prefs.region} options={regions} onChange={(region) => change({ region })} />
           </Row>
         </Group>
+        <ConsoleOptions prefs={prefs} running={running} tell={tell} />
         <Group name="Controller">
           <Controller tell={tell} />
         </Group>

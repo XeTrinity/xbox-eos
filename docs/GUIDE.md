@@ -82,6 +82,22 @@ A quick save stops working once the console writes to one of its drives, for exa
 saved, or once you expand one. It needs the drives that were connected when it was made. To put a USB
 drive back for it, pause first: a console that runs writes to a USB drive as soon as you connect it.
 
+## The console's settings
+
+Under "Console" in the launcher's settings are the language, country, resolution, time zone and more. They
+are the same settings as in the console's dashboard, not a second set: what you change in one is
+changed in the other. While the console is on, change them in its dashboard.
+
+- Each console has its own: the one from Microsoft's update, and each NAND backup.
+- "First-time setup at the next start" is on for a new console. Turn it off to go straight to the dashboard. If
+  you have not chosen a language and country, you get those that the setup would have offered first.
+- An older dashboard may not have every language, and is in English then. 16091 has no Dutch, no Turkish and
+  no simplified Chinese.
+- "Normal" or "Widescreen" is only there for the resolutions that can be both, as on the console.
+- With "Disc" under "Start with", a game starts by itself instead of waiting in the dashboard.
+- A new console from Microsoft's update gets your computer's time zone.
+- A quick save brings back the settings it was made with.
+
 ## Games
 
 - With the files of your own console, games also need its [security value](KEYS.md#security_value).

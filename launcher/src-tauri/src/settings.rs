@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::controls::{self, BUTTONS, CONTROLS, Control};
+use xe_boot::options::{self, Choices, Options};
 use xe_boot::region::Region;
 use xe_boot::settings::{Accent, Mouse, Settings, View};
 use xe_boot::{BootConfig, cache, drives, shelf};
@@ -88,6 +89,28 @@ pub fn change_settings(home: State<'_, Home>, change: Change) -> Result<(), Stri
         set(&mut s.mouse, change.mouse);
     };
     Settings::change(&home.0, change).map(drop)
+}
+
+#[derive(Serialize)]
+pub struct ConsoleOptions {
+    now: Options,
+    choices: Choices,
+}
+
+/// What the user can set in the dashboard as well. None without a console.
+#[tauri::command(async)]
+pub fn console_options(home: State<'_, Home>) -> Result<Option<ConsoleOptions>, String> {
+    let files = BootConfig::chosen(&home.0, &Settings::load(&home.0).0);
+    if !files.complete() {
+        return Ok(None);
+    }
+    options::read(&files).map(|now| Some(ConsoleOptions { now, choices: options::choices() }))
+}
+
+/// Only while the console is off: it would write its own over them.
+#[tauri::command(async)]
+pub fn change_console_options(home: State<'_, Home>, console: State<'_, Console>, change: options::Change) -> Result<(), String> {
+    console.while_off(|| options::change(&BootConfig::chosen(&home.0, &Settings::load(&home.0).0), &change))
 }
 
 /// Let the user choose one more folder with disc images.
