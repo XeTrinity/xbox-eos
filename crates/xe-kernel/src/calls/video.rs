@@ -133,6 +133,14 @@ pub(super) const HDMI_SIZE: u16 = 0x13;
 /// Its value for [`USUAL`]: width and height.
 pub(super) const USUAL_SIZE: u32 = MODES[USUAL].width << 16 | MODES[USUAL].height;
 
+/// Whether the picture is wide: some sizes are, and with others the user can say
+/// that the screen is, among whose settings that is (observed).
+fn wide(k: &Kernel) -> bool {
+    const VIDEO: u16 = 0xA;
+    const WIDE: u32 = 0x1_0000;
+    wanted(k).wide() || user_setting(k, VIDEO).unwrap_or(0) & WIDE != 0
+}
+
 /// How the screen is connected, for programs that ask about it.
 const OVER_HDMI: u32 = 2;
 
@@ -204,7 +212,7 @@ pub(super) const TABLE: Table = &[
     }),
     (0x1C9, "VdQueryVideoFlags", |k, _| {
         let mode = wanted(k);
-        (mode.wide() as u32 | (mode.high_definition() as u32) << 1 | ((mode.height == 1080) as u32) << 2).into()
+        (wide(k) as u32 | (mode.high_definition() as u32) << 1 | ((mode.height == 1080) as u32) << 2).into()
     }),
     // As observed for a screen without 3D. Games look for more bits before
     // they offer 3D.
@@ -372,7 +380,11 @@ pub(super) fn post(k: &mut Kernel) {
 fn next(k: &Kernel) -> u32 {
     let set = || {
         let size = user_setting(k, HDMI_SIZE)?;
-        MODES.iter().position(|m| m.width << 16 | m.height == size)
+        // Of two modes with a size, the dashboard keeps the one with shorter
+        // pauses as minus its height (observed with 1920x1080).
+        let (width, height) = (size >> 16, size as i16);
+        let chosen = |m: &Mode| (m.width, m.height) == (width, height.unsigned_abs() as u32) && (height > 0 || m.short);
+        MODES.iter().position(chosen)
     };
     k.devices.video.asked.unwrap_or_else(|| set().unwrap_or(USUAL) as u32)
 }
@@ -401,7 +413,7 @@ fn send_mode(k: &mut Kernel) {
 /// last words were observed.
 fn put_mode(k: &mut Kernel, at: u32, [width, height]: [u32; 2]) {
     let mode = wanted(k);
-    let (wide, high) = (mode.wide() as u32, mode.high_definition() as u32);
+    let (wide, high) = (wide(k) as u32, mode.high_definition() as u32);
     k.words(at, &[width, height, 0, wide, high, mode.rate, k.region.standard(), mode.number, 3, 0, 0, 0]);
 }
 

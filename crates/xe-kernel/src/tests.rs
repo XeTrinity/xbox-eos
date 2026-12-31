@@ -1154,6 +1154,31 @@ fn the_picture_has_the_size_that_was_chosen() {
         &[(call::SET_SETTING, &[category, setting, Is(value), Is(4)]), (call::QUERY_MODE, &[Is(mode)]), (call::VIDEO_FLAGS, &[])],
     );
     assert_eq!((flags[2], c.k.r32(mode), c.k.r32(mode + 4)), (2, 1024, 768));
+
+    // Two modes have 1080 lines, and the dashboard keeps the second one as -1080.
+    for (kept, number) in [(0x0780_FBC8, 0x94), (0x0780_0438, 0x8A)] {
+        c.k.w32(value, kept);
+        let [category, setting] = HDMI_SIZE;
+        answers(&mut c, &[(call::SET_SETTING, &[category, setting, Is(value), Is(4)]), (call::QUERY_MODE, &[Is(mode)])]);
+        assert_eq!([0, 4, 0x1C].map(|at| c.k.r32(mode + at)), [1920, 1080, number], "{kept:#x}");
+    }
+}
+
+/// The dashboard offers the choice for sizes that are not wide themselves.
+#[test]
+fn a_small_picture_is_wide_on_a_wide_screen() {
+    const SIZE: u32 = 0x13;
+    const VIDEO: u32 = 0xA;
+    let mut c = Console::new();
+    let (mode, value) = (c.room(0x60), c.room(4));
+    for (size, video, wide) in [(640 << 16 | 480, 0, 0), (640 << 16 | 480, 0x1_0000, 1), (1280 << 16 | 720, 0, 1)] {
+        for (setting, to) in [(SIZE, size), (VIDEO, video)] {
+            c.k.w32(value, to);
+            answers(&mut c, &[(call::SET_SETTING, &[Is(3), Is(setting), Is(value), Is(4)])]);
+        }
+        let flags = answers(&mut c, &[(call::QUERY_MODE, &[Is(mode)]), (call::VIDEO_FLAGS, &[])])[1];
+        assert_eq!((c.k.r32(mode) << 16 | c.k.r32(mode + 4), c.k.r32(mode + 0xC), flags & 1), (size, wide, wide));
+    }
 }
 
 #[test]
