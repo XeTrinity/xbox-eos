@@ -33,13 +33,15 @@ fn board(first_loader: u16) -> Option<&'static str> {
     })
 }
 
-/// Names as in J-Runner with Extras, written out.
+/// Names as in J-Runner with Extras, written out, but for two that it has the other
+/// way round: a kernel starts games that are only for Japan with 0x0101, and refuses
+/// them with 0x01FE (observed).
 fn region(code: [u8; 2]) -> Option<&'static str> {
     Some(match u16::from_be_bytes(code) {
         0x00FF => "North America (NTSC)",
-        0x01FE | 0x01FF => "Japan (NTSC-J)",
+        0x0101 | 0x01FF => "Japan (NTSC-J)",
         0x01FC => "Korea (NTSC-K)",
-        0x0101 => "Hong Kong (NTSC)",
+        0x01FE => "Asia (NTSC-J)",
         0x0201 => "Australia (PAL)",
         0x02FE => "Europe (PAL)",
         _ => return None,
@@ -109,6 +111,12 @@ mod tests {
         for bad in [&b"13-01-11"[..], b"00-01-11", b"\0\0\0\0\0\0\0\0", b"08-21", b"\xFF\xFE-21-11"] {
             assert_eq!(month(bad), None);
         }
+    }
+
+    #[test]
+    fn a_console_that_starts_japans_games_is_japanese() {
+        assert!(region([0x01, 0x01]).is_some_and(|r| r.contains("Japan")));
+        assert!(region([0x01, 0xFE]).is_some_and(|r| !r.contains("Japan")));
     }
 
     /// A check with real files: XEOS_CONSOLE is a folder with one console's.
