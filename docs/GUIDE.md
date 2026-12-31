@@ -8,11 +8,9 @@ your drives.
 - **Microsoft's update** is downloaded from Microsoft's own server and needs nothing else. Under "Other
   versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
   sticks that you downloaded yourself, as a ZIP file, or only the package in it (`su...`), which has little
-  text without the backup below. It has to be dashboard 16091 or newer: older updates
-  [do not have all that is needed](CONSOLES.md#microsofts-updates). Korean letters and some Chinese and
-  Japanese ones are missing or have another shape, unless you have set up your own console too: its NAND
-  backup has them, and they are used by themselves. The console's serial number, which it wants before it
-  formats a hard drive, is twelve zeros.
+  text without a [NAND backup](#known-issues). It has to be dashboard 16091 or newer: older updates
+  [do not have all that is needed](CONSOLES.md#microsofts-updates). The console's serial number, which it
+  wants before it formats a hard drive, is twelve zeros.
 - **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here.
 
 ## Controls
@@ -118,3 +116,10 @@ Removing a console deletes nothing: its files stay in your `user` folder, with `
 names. System updates are in its folder `updates`, and you can delete them on the console setup page. To
 take everything with you, make a folder called `user` next to the program, and it is kept
 in there instead of in your account.
+
+## Known issues
+
+- **Korean, Japanese and Chinese with Microsoft's update:** Korean letters are missing, and so are some
+  Chinese and Japanese ones, or they have another shape. The update does not have the console's whole
+  fonts, and we may not hand them out. If you have set up your own console too, all letters are there:
+  they are taken from its NAND backup.
