@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use xe_kernel::update::Update;
+use xe_kernel::update::{self, Update};
 
 /// An update that Microsoft has for download.
 pub struct Offer {
@@ -81,6 +81,11 @@ pub fn list(home: &Path) -> Vec<Version> {
     all
 }
 
+/// Whether a file is to be added as an update, also if it is damaged.
+pub fn is_update(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) || update::may_be_update(path)
+}
+
 /// Copy an update from anywhere to the user's folder. Tells its dashboard.
 pub fn add(home: &Path, from: &Path) -> Result<u16, String> {
     let named = |e: &dyn std::fmt::Display| format!("{}: {e}", from.display());
@@ -89,6 +94,12 @@ pub fn add(home: &Path, from: &Path) -> Result<u16, String> {
     }
     let update = Update::open(from, None).map_err(|e| named(&e))?;
     let dashboard = (update.version >> 8) as u16;
+    if !update.is_whole() && Update::open(&file(home, dashboard), None).is_ok_and(|old| old.is_whole()) {
+        return Err(named(&format!(
+            "this is only the package for the console's flash memory, and most text would be missing. \
+             The whole update to dashboard {dashboard} is here already. It stays as it is."
+        )));
+    }
     write(home, dashboard, |to| std::io::copy(&mut File::open(from)?, to).map(|_| true)).map_err(|e| named(&e))?;
     Ok(dashboard)
 }
@@ -150,6 +161,9 @@ fn write(home: &Path, dashboard: u16, fill: impl FnOnce(&mut File) -> std::io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xe_kernel::package::{DESCRIPTOR, Package};
+    use xe_kernel::storage::{Res, Storage};
+    use xe_kernel::xex;
 
     fn home(name: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!("xe-boot-updates-{name}-{}", std::process::id()));
@@ -220,6 +234,73 @@ mod tests {
         assert!(add(&home, &home).unwrap_err().contains("folder"));
         assert!(add(&home, &home.join("gone.zip")).is_err());
         assert_eq!(files(&home), [""; 0]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A file in memory that grows as it is written.
+    struct Memory(Vec<u8>);
+
+    impl Storage for Memory {
+        fn read(&mut self, at: u64, bytes: usize) -> Res<Vec<u8>> {
+            Ok(self.0[at as usize..][..bytes].to_vec())
+        }
+        fn write(&mut self, at: u64, data: &[u8]) -> Res<()> {
+            let end = at as usize + data.len();
+            self.0.resize(self.0.len().max(end), 0);
+            self.0[at as usize..end].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// The package for the flash memory of dashboard 17559, without anything
+    /// that runs.
+    fn package() -> Vec<u8> {
+        const START: u32 = 0x1000;
+        let mut system = [0u32; 0x84];
+        system[..6].copy_from_slice(&[u32::from_be_bytes(*b"XEX2"), 0, 0x200, 0, 0x40, 2]);
+        system[6..10].copy_from_slice(&[xex::header::FILE_FORMAT, 0x1C0, xex::header::EXECUTION, 0x1D0]);
+        system[0x1C0 / 4] = 8;
+        system[0x1D4 / 4] = 17559 << 8;
+        let system: Vec<u8> = system.iter().flat_map(|w| w.to_be_bytes()).collect();
+
+        let mut file = Memory(vec![0; START as usize]);
+        let mut p = Package::open(&[0; DESCRIPTOR], START as u64, &mut file).unwrap();
+        let i = p.create("$flash_xam.xex", false, 0, &mut file).unwrap();
+        p.write(i, 0, &system, 0, &mut file).unwrap();
+        p.flush(&mut file).unwrap();
+        let mut file = file.0;
+        file[..4].copy_from_slice(b"PIRS");
+        file[0x340..0x348].copy_from_slice(&[START.to_be_bytes(), 0xB_0000u32.to_be_bytes()].concat());
+        file[0x379..0x379 + DESCRIPTOR].copy_from_slice(&p.descriptor());
+        file
+    }
+
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let n = |v: usize, bytes: usize| v.to_le_bytes()[..bytes].to_vec();
+        let (mut z, mut list) = (Vec::new(), Vec::new());
+        for (name, data) in files {
+            let sizes = [n(data.len(), 4), n(data.len(), 4), n(name.len(), 2)].concat();
+            list.extend([b"PK\x01\x02", &[0; 16][..], &sizes, &[0; 12], &n(z.len(), 4), name.as_bytes()].concat());
+            z.extend([b"PK\x03\x04", &[0; 14][..], &sizes, &[0; 2], name.as_bytes(), data].concat());
+        }
+        let end = [n(0, 4), n(files.len(), 2), n(files.len(), 2), n(list.len(), 4), n(z.len(), 4), n(0, 2)].concat();
+        [&z, &list, &b"PK\x05\x06"[..], &end].concat()
+    }
+
+    #[test]
+    fn a_package_alone_does_not_replace_a_whole_update() {
+        let home = home("whole");
+        let (bare, whole) = (home.join("su20076000_00000000"), home.join("whole.zip"));
+        std::fs::write(&bare, package()).unwrap();
+        std::fs::write(&whole, zip(&[("su20076000_00000000", &package()), ("xenonsclatin.xtt", b"a font")])).unwrap();
+        let kept = || std::fs::read(file(&home, 17559)).unwrap();
+        for from in [&bare, &bare, &whole, &whole] {
+            assert!(is_update(from));
+            assert_eq!(add(&home, from), Ok(17559));
+            assert_eq!(kept(), std::fs::read(from).unwrap());
+        }
+        assert!(add(&home, &bare).unwrap_err().contains("whole"));
+        assert_eq!(kept(), std::fs::read(&whole).unwrap());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

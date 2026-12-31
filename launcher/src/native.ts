@@ -193,6 +193,8 @@ export const downloadUpdate = (dashboard: number, then: (p: Progress) => void) =
   invoke<boolean>("download_update", { dashboard, progress: new Channel(then) });
 export const stopDownload = () => invoke<void>("stop_download");
 export const pickUpdate = () => invoke<string | null>("pick_update");
+/** Whether a file is meant as a system update. */
+export const isUpdate = (path: string) => invoke<boolean>("is_update", { path });
 /** Tells its dashboard. */
 export const addUpdate = (path: string) => invoke<number>("add_update", { path });
 /** Start from the user's NAND files with null. Tells what is wrong with the hard drive, if anything is. */

@@ -49,7 +49,6 @@ const ways = [
 type Way = (typeof ways)[number]["value"];
 
 const fileName = (path: string) => path.split(/[\\/]/).pop();
-const isUpdate = (path: string) => path.toLowerCase().endsWith(".zip");
 
 export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps & { updates: Updates }) {
   const [setup, setSetup] = useState<native.Setup>();
@@ -90,8 +89,9 @@ export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps 
     const paths = await native.pickFiles();
     if (paths.length) await add(paths);
   };
-  const over = useDrop((paths) => {
-    const update = paths.length === 1 ? paths.find(isUpdate) : undefined;
+  const over = useDrop(async (paths) => {
+    const [only, ...more] = paths;
+    const update = only && !more.length && (await native.isUpdate(only)) ? only : undefined;
     setLooked(update ? "update" : "nand");
     if (update) void updates.add(update);
     else if (!looking) void add(paths);

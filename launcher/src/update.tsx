@@ -36,7 +36,7 @@ export function UpdateSetup({ updates, now, over, off }: Props) {
     if (path) await updates.add(path);
   };
   const add = (
-    <Button disabled={busy} onClick={pick} title="Microsoft's system update for USB sticks, as a ZIP file">
+    <Button disabled={busy} onClick={pick} title="Microsoft's system update for USB sticks: the ZIP file, or the package in it">
       <FileInput />
       Select a file I have
     </Button>
@@ -132,14 +132,11 @@ export function UpdateSetup({ updates, now, over, off }: Props) {
   );
 }
 
-function VersionName({ version: { dashboard, bytes, offered } }: { version: native.Version }) {
+function VersionName({ version: { dashboard, bytes } }: { version: native.Version }) {
   return (
     <>
       Dashboard {named(dashboard)}
-      <p className="mt-0.5 font-normal text-muted">
-        {size(bytes)}
-        {!offered && ". Nobody has tried this version yet."}
-      </p>
+      <p className="mt-0.5 font-normal text-muted">{size(bytes)}</p>
     </>
   );
 }

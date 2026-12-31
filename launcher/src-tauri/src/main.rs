@@ -83,6 +83,7 @@ fn main() {
             updates::add_update,
             updates::delete_update,
             updates::download_update,
+            updates::is_update,
             updates::pick_update,
             updates::stop_download,
             updates::updates,

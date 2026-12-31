@@ -7,11 +7,12 @@ your drives.
 
 - **Microsoft's update** is downloaded from Microsoft's own server and needs nothing else. Under "Other
   versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
-  sticks that you downloaded yourself, as a ZIP file. It has to be dashboard 16091 or newer: older
-  updates [do not have all that is needed](CONSOLES.md#microsofts-updates). Korean letters and some
-  Chinese and Japanese ones are missing or have another shape, unless you have set up your own console
-  too: its NAND backup has them, and they are used by themselves. The console's serial number, which it
-  wants before it formats a hard drive, is twelve zeros.
+  sticks that you downloaded yourself, as a ZIP file, or only the package in it (`su...`), which has little
+  text without the backup below. It has to be dashboard 16091 or newer: older updates
+  [do not have all that is needed](CONSOLES.md#microsofts-updates). Korean letters and some Chinese and
+  Japanese ones are missing or have another shape, unless you have set up your own console too: its NAND
+  backup has them, and they are used by themselves. The console's serial number, which it wants before it
+  formats a hard drive, is twelve zeros.
 - **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here.
 
 ## Controls

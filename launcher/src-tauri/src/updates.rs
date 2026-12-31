@@ -100,7 +100,13 @@ pub fn stop_download(download: State<'_, Download>) {
 #[tauri::command(async)]
 pub fn pick_update(app: AppHandle, window: tauri::Window) -> Option<PathBuf> {
     let dialog = app.dialog().file().set_parent(&window).set_title("Xbox 360 system update");
-    dialog.add_filter("System update for USB sticks", &["zip"]).blocking_pick_file()?.into_path().ok()
+    // No filter: what a console downloads can be a file without an extension.
+    dialog.blocking_pick_file()?.into_path().ok()
+}
+
+#[tauri::command(async)]
+pub fn is_update(path: PathBuf) -> bool {
+    updates::is_update(&path)
 }
 
 /// Take in an update the user has. Tells its dashboard.
