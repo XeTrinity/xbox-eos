@@ -27,6 +27,7 @@ use crate::memory::{self, Memory, PAGE};
 use crate::modules::{Module, RECORD};
 use crate::objects::Object;
 use crate::plugs::Plugs;
+use crate::region::Region;
 use crate::threads::{Cpu, Thread, Timer};
 use crate::update::Update;
 
@@ -86,6 +87,9 @@ pub mod status {
     pub const NOT_FOUND: u32 = 0xC000_0225;
     pub const NOT_MOUNTED: u32 = 0xC000_026E;
     pub const DEVICE_REMOVED: u32 = 0xC000_02B6;
+    /// Not from Windows NT: the title is for consoles of other regions. The
+    /// dashboard then says "Wrong Region" (observed).
+    pub const WRONG_REGION: u32 = 0xC005_0001;
     /// Not from Windows NT: there is no key pressed since the last time.
     pub const NO_INPUT: u32 = 0x48F;
 }
@@ -129,7 +133,7 @@ const SHARED: u32 = 0x8E03_0000;
 /// dashboard offers the initial setup only with the first of the three bits,
 /// and xam starts games of the original Xbox only with the second.
 const ALLOWED: (u32, u32) = (SHARED + 0x8614, 0x7_0000);
-/// Also there, in 16 bits: the region of games that the console plays.
+/// Also there: [`Region::games`].
 const REGION: u32 = SHARED + 0x8602;
 /// Timestamps count from 1601 in units of 100 ns.
 const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
@@ -214,6 +218,7 @@ pub struct Kernel {
     pub(crate) pages: Pages,
     /// What the title's drivers are to do, by address.
     pub(crate) requests: BTreeMap<u32, calls::Request>,
+    pub(crate) region: Region,
     /// An address that was used in the current call and is not mapped.
     pub fault: Option<u32>,
     pub(crate) turns: u64,
@@ -260,7 +265,7 @@ xe_state::state!(Kernel {
     memory, cpus, threads, ended, timers, objects, handles, names, modules, disc, discs, drives, plugs, packages, installed, pages, requests, fault,
     turns, reserved_until, next_id, apcs_due, notices, epoch, data_end, pool, devices, errors, stop,
 } skip {
-    machine, update, system_paths, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
+    machine, update, system_paths, region, earlier, call_return, thread_exit, title_process, system_process, kernel_module,
     log, trace, calls, variables, short, posted, stubs,
 });
 
@@ -295,6 +300,7 @@ impl Kernel {
             installed: BTreeMap::new(),
             pages: Pages::default(),
             requests: BTreeMap::new(),
+            region: Region::default(),
             fault: None,
             turns: 0,
             earlier: 0,
@@ -341,13 +347,23 @@ impl Kernel {
         k.memory.allocate(shared, memory::LARGE).ok_or("no memory")?;
         k.tidy();
         k.w32(ALLOWED.0, ALLOWED.1);
-        k.w16(REGION, calls::NORTH_AMERICA);
+        k.set_region(k.region);
         k.start_cpus();
         k.start_interrupts();
         match k.fault {
             Some(at) => Err(format!("the kernel used {at:#x} before it was there")),
             None => Ok(k),
         }
+    }
+
+    /// Make it a console for this region. Programs remember what they read of
+    /// that, so this comes before the first one starts.
+    pub fn set_region(&mut self, region: Region) {
+        self.region = region;
+        // 16 bits, then nothing (observed).
+        let variable = self.variable(calls::GAME_REGION);
+        self.w32(variable, (region.games as u32) << 16);
+        self.w16(REGION, region.games);
     }
 
     fn start_interrupts(&mut self) {
@@ -425,6 +441,7 @@ impl Kernel {
         self.machine.settle();
         self.update.version.save(w)?;
         self.update.sizes().save(w)?;
+        self.region.save(w)?;
         self.update.own_fonts.save(w)?;
         self.layout()?.save(w)?;
         self.ticks().save(w)?;
@@ -443,6 +460,9 @@ impl Kernel {
         if xe_state::read::<Vec<(String, u64)>>(r)? != self.update.sizes() {
             let then = "Use the same as then: the whole update, or only its package";
             return Err(bad(&format!("made with other files of the system update {ours}. {then}")));
+        }
+        if xe_state::read::<Region>(r)? != self.region {
+            return Err(bad("made with a console for another region"));
         }
         // Programs keep a font open and read letters when they need them.
         if !fonts::go_back(&mut self.update, xe_state::read(r)?) {

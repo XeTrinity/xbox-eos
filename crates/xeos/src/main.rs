@@ -33,10 +33,12 @@ USAGE:
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       [--frames DIR [--every N]] [--settings FILE]
                       run the NAND boot chain from CB until it stops
-  xeos boot --update FILE.zip ...
+  xeos boot --update FILE.zip [--region NAME] ...
                       start with our own kernel from Microsoft's system update
                       for USB sticks. Needs no NAND dump, keys or fuses, but
-                      uses the fonts of a dump
+                      uses the fonts of a dump. It is a console for
+                      north-america (the default), europe, australia, japan or
+                      korea
   xeos disk create FILE [--gb N]
                       make an empty hard drive, by default 20 GB, formatted as
                       the console does it; the file only takes the space that
@@ -418,6 +420,9 @@ fn parse_time(s: &str) -> Result<u64, String> {
 fn boot(o: &Opts) -> Result<(), String> {
     use xe_machine::{Stop, Watch, smc::Power};
 
+    if o.get("region").is_some() && o.get("update").is_none() {
+        return Err(xe_boot::region::NEEDS_UPDATE.into());
+    }
     let mut cfg = xe_boot::BootConfig {
         nand: match o.get("nand") {
             Some(p) => p.into(),
@@ -426,6 +431,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         keys: o.path("keys", "user/keys.toml"),
         fuses: o.path("fuses", "user/fuses.txt"),
         update: o.get("update").map(Into::into),
+        region: o.get("region").map(str::parse).transpose()?.unwrap_or_default(),
         settings: o.get("settings").map(Into::into),
         strict: o.get("lax").is_none(),
         trace_len: o.num("trace", 0)? as usize,
@@ -1016,7 +1022,13 @@ fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), Str
 
 #[cfg(test)]
 mod tests {
-    use super::parse_time;
+    use super::{Opts, boot, parse_time};
+
+    #[test]
+    fn a_region_is_refused_without_an_update() {
+        let args = ["--region", "japan", "--nand", "none.bin"].map(String::from);
+        assert!(boot(&Opts::parse(&args).unwrap()).is_err_and(|e| e.contains("--region")));
+    }
 
     #[test]
     fn times_are_read_as_utc() {

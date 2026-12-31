@@ -36,6 +36,7 @@ export const order = (order: "pause" | "run" | "restart" | "off") => invoke<void
 
 export type View = "cards" | "covers" | "list";
 export type Mouse = "off" | "pointer" | "stick";
+export type Region = "north-america" | "europe" | "australia" | "japan" | "korea";
 /** What the page may change by itself. Colours are `#rrggbb`. */
 export type Settings = {
   accent: string;
@@ -46,6 +47,8 @@ export type Settings = {
   fullscreen: boolean;
   /** Whether the console's drives are quicker than real ones. */
   fast_drives: boolean;
+  /** Where a console that starts from Microsoft's update was sold. */
+  region: Region;
   mouse: Mouse;
 };
 export type Preferences = Settings & {

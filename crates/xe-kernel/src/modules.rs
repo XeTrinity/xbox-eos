@@ -2,7 +2,8 @@
 //!
 //! A program names the media it may start from, and the real kernel refuses one
 //! on a disc that is made only for downloads. This one starts it, as the
-//! kernels of images made by xeBuild do. Signatures are not checked either.
+//! kernels of images made by xeBuild do. Signatures are not checked either. The
+//! region is, as on a console, which the user can choose.
 
 use crate::after::After;
 use crate::kernel::{Kernel, Out, status};
@@ -274,28 +275,41 @@ impl Kernel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::update::Update;
     use crate::xex::header;
 
-    /// A program without code that imports something from `other.xex`.
-    fn program(base: u32) -> Vec<u8> {
-        const HEADER: usize = 0x300;
-        const SECURITY: usize = 0x40;
+    const HEADER: usize = 0x300;
+    const SECURITY: usize = 0x40;
+
+    fn put(file: &mut [u8], at: usize, words: &[u32]) {
+        for (to, word) in file[at..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *to = word.to_be_bytes();
+        }
+    }
+
+    /// A program without code for the regions `allowed`.
+    pub fn title(base: u32, allowed: u32) -> Vec<u8> {
         const FORMAT: usize = 0x200;
-        const IMPORTS: usize = 0x210;
         let mut file = vec![0; HEADER + LARGE as usize];
-        let mut put = |at: usize, words: &[u32]| {
-            for (to, word) in file[at..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
-                *to = word.to_be_bytes();
-            }
-        };
-        put(0, &[u32::from_be_bytes(*b"XEX2"), 0, HEADER as u32, 0, SECURITY as u32, 2]);
-        put(0x18, &[header::FILE_FORMAT, FORMAT as u32, header::IMPORTS, IMPORTS as u32]);
+        let mut put = |at, words: &[u32]| put(&mut file, at, words);
+        put(0, &[u32::from_be_bytes(*b"XEX2"), 0, HEADER as u32, 0, SECURITY as u32, 1]);
+        put(0x18, &[header::FILE_FORMAT, FORMAT as u32]);
         put(FORMAT, &[8]);
         put(SECURITY + 4, &[LARGE]);
         put(SECURITY + 0x110, &[base]);
+        put(SECURITY + 0x178, &[allowed]);
+        file
+    }
+
+    /// One that imports something from `other.xex`.
+    fn program(base: u32) -> Vec<u8> {
+        const IMPORTS: usize = 0x210;
+        let mut file = title(base, u32::MAX);
+        let mut put = |at, words: &[u32]| put(&mut file, at, words);
+        put(0x14, &[2]);
+        put(0x20, &[header::IMPORTS, IMPORTS as u32]);
         let name = b"other.xex\0\0\0".as_chunks::<4>().0.iter().map(|&w| u32::from_be_bytes(w));
         put(IMPORTS, &[12 + 12 + 0x2C, 12, 1]);
         put(IMPORTS + 12, &name.collect::<Vec<_>>());

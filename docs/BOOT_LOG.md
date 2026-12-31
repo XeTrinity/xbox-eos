@@ -383,6 +383,34 @@ The images were not dumped: xeBuild made them as type `retail` from the same con
 17511 dumps and Microsoft's update. The update number has to be the one in the
 fuses, so that no new fuse is needed.
 
+### Region (Trinity)
+
+Seen with values changed in the emulator only, never in a dump.
+
+- **Where it is.** The region for games is 16 bits in the keyvault (0xC8). They reach
+  `ExConsoleGameRegion` and address 0x8E03_8602, which the hypervisor shares with programs. The settings
+  for television (category 2, number 2), games (3) and DVDs (4) come from the block of settings that
+  belongs to the SMC, which has no signature. Changed there, `ExGetXConfigSetting` answers the new
+  ones, and `ExConsoleGameRegion` stays.
+- **It cannot be changed in a stock image.** With another region in the keyvault, and its hash made again
+  with the CPU key, `ExConsoleGameRegion` is 0x8000 and the dashboard does not come up. That is why
+  the setting for the region leaves consoles with a NAND dump alone. xeBuild's image for a glitch chip
+  takes it.
+- **Which titles start.** A program has 32 bits for regions at 0x178 of its security information. The high
+  byte of the console's region picks one of those four bytes, counted from the lowest, and one bit in common
+  with the low byte is enough. Only the number at 0x8E03_8602 counts. For another region `XexLoadExecutable`
+  returns 0xC005_0001, and the dashboard says "Wrong Region". The signature is checked first. An
+  exception is 0x0102: such a console starts everything with any bit in the second byte. xeBuild's image
+  starts games of all regions.
+- **Television.** The seventh word of `VdQueryVideoMode` is 1, 2 or 3 for the settings 0x100 (NTSC-M),
+  0x200 (NTSC-J) and 0x300 (PAL). Over VGA there are 59.94 pictures a second with each.
+- **A console that nobody has set up** answers 0 for its language (category 3, number 9) and its country
+  (3, 0xE), seen with the pages of its settings (type 0x31) blank. The initial setup then goes by the
+  region: Japanese and Japan for 0x0101, Korea for 0x01FC, the United Kingdom for 0x02FE and Australia for
+  0x0201 (seen with our own kernel and Microsoft's update).
+
+The numbers of each region are in `crates/xe-boot/src/region.rs`, with where they come from.
+
 ## Older kernels
 
 We tried eight kernels from 9199 to 16202. xeBuild made the images from the three consoles' 17511

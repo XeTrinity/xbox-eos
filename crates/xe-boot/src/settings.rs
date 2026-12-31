@@ -8,6 +8,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::region::Region;
+
 const FILE: &str = "settings.toml";
 
 /// The colour of what can be pressed or is chosen, `#rrggbb` in the file.
@@ -82,6 +84,8 @@ pub struct Settings {
     /// The dashboard of the system update that the console starts from. Without
     /// one it starts from the user's NAND dump.
     pub update: Option<u16>,
+    /// Where such a console was sold. The user's own keeps its region.
+    pub region: Region,
     /// Folders with disc images, besides the user's own.
     pub folders: Vec<PathBuf>,
     /// The attached hard drive, relative to the user's folder if it is in it.
@@ -109,6 +113,7 @@ impl Default for Settings {
             fast_drives: false,
             mouse: Mouse::default(),
             update: None,
+            region: Region::default(),
             folders: Vec::new(),
             drive: None,
             usb: Vec::new(),
@@ -314,6 +319,7 @@ mod tests {
             volume: 0.25,
             fast_drives: true,
             mouse: Mouse::Pointer,
+            region: Region::Europe,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),
             usb: vec!["stick.img".into(), "D:/other.img".into()],
@@ -322,6 +328,7 @@ mod tests {
         };
         s.save(&home).unwrap();
         assert_eq!(Settings::load(&home), (s, None));
+        assert!(std::fs::read_to_string(home.join(FILE)).unwrap().contains("region = \"europe\""));
 
         std::fs::write(home.join(FILE), "volume = 0.5\nfrom_a_later_version = 1\n").unwrap();
         assert_eq!(Settings::load(&home).0.volume, 0.5);

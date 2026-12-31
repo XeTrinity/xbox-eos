@@ -14,6 +14,7 @@ use crate::after::After;
 use crate::kernel::{Kernel, Out, status};
 use crate::objects::Body;
 use crate::plugs::LISTENER;
+use crate::region::Region;
 
 const ON_CONTROLLER: u32 = 0x27;
 const ON_POWER_DOWN: u32 = 0x2BD;
@@ -62,7 +63,7 @@ pub(super) const TABLE: Table = &[
     (0x10, "ExGetXConfigSetting", |k, a| {
         // (category, setting, out, room, size)
         let id = (a[0] as u16, a[1] as u16);
-        let value = k.devices.settings.get(&id).cloned().unwrap_or_else(|| setting(id, a[3] as u16 as usize));
+        let value = k.devices.settings.get(&id).cloned().unwrap_or_else(|| setting(k.region, id, a[3] as u16 as usize));
         if a[2] != 0 && value.len() > a[3] as u16 as usize {
             return status::BUFFER_TOO_SMALL.into();
         }
@@ -82,7 +83,7 @@ pub(super) const TABLE: Table = &[
     (0x2BC, "ExReadModifyWriteXConfigSettingUlong", |k, a| {
         // (category, setting, bits to keep, bits to set)
         let id = (a[0] as u16, a[1] as u16);
-        let old = k.devices.settings.get(&id).cloned().unwrap_or_else(|| setting(id, 4));
+        let old = k.devices.settings.get(&id).cloned().unwrap_or_else(|| setting(k.region, id, 4));
         let Some(old) = old.first_chunk() else { return status::INVALID_PARAMETER.into() };
         let new = u32::from_be_bytes(*old) & a[2] | a[3];
         set(k, id, new.to_be_bytes().to_vec());
@@ -301,23 +302,15 @@ pub(super) fn listen(k: &mut Kernel, what: u32, who: u32) -> Out {
 /// A setting of the console as it is before anyone has set it up: 0, except
 /// for these. The numbers are listed by the Xenia project
 /// (`xboxkrnl_xconfig.cc`).
-fn setting(id: (u16, u16), size: usize) -> Vec<u8> {
+fn setting(region: Region, id: (u16, u16), size: usize) -> Vec<u8> {
     const FACTORY: u16 = 2;
     const TV_REGION: u16 = 2;
     const GAME_REGION: u16 = 3;
     const DVD_REGION: u16 = 4;
-    const LANGUAGE: u16 = 9;
-    const COUNTRY: u16 = 0xE;
-    /// As a console for North America has it (observed).
-    const NTSC_M: u32 = 0x100;
-    const ENGLISH: u32 = 1;
-    const UNITED_STATES: u8 = 103;
     match id {
-        (FACTORY, TV_REGION) => NTSC_M.to_be_bytes().to_vec(),
-        (FACTORY, GAME_REGION) => super::NORTH_AMERICA.to_be_bytes().to_vec(),
-        (FACTORY, DVD_REGION) => 1u32.to_be_bytes().to_vec(),
-        (USER, LANGUAGE) => ENGLISH.to_be_bytes().to_vec(),
-        (USER, COUNTRY) => vec![UNITED_STATES],
+        (FACTORY, TV_REGION) => region.television.to_be_bytes().to_vec(),
+        (FACTORY, GAME_REGION) => region.games.to_be_bytes().to_vec(),
+        (FACTORY, DVD_REGION) => region.dvd.to_be_bytes().to_vec(),
         (USER, HDMI_SIZE) => USUAL_SIZE.to_be_bytes().to_vec(),
         _ => vec![0; size],
     }

@@ -400,10 +400,9 @@ fn send_mode(k: &mut Kernel) {
 /// size, interlaced, wide, high definition, pictures a second, standard. The
 /// last words were observed.
 fn put_mode(k: &mut Kernel, at: u32, [width, height]: [u32; 2]) {
-    const NORTH_AMERICA: u32 = 1;
     let mode = wanted(k);
     let (wide, high) = (mode.wide() as u32, mode.high_definition() as u32);
-    k.words(at, &[width, height, 0, wide, high, mode.rate, NORTH_AMERICA, mode.number, 3, 0, 0, 0]);
+    k.words(at, &[width, height, 0, wide, high, mode.rate, k.region.standard(), mode.number, 3, 0, 0, 0]);
 }
 
 /// Tell a program's function about one of [`MODES`], and about the next ones

@@ -8,6 +8,7 @@ use xe_kernel::{kernel::Kernel, update::Update};
 use xe_machine::{Machine, Stop};
 
 use crate::flash::Kept;
+use crate::region::Region;
 
 pub enum Console {
     /// Starts from a NAND dump and runs the kernel in it.
@@ -63,8 +64,10 @@ pub struct Updated {
 }
 
 impl Updated {
-    pub(crate) fn new(update: Update, time: u64) -> Result<Updated, String> {
-        Ok(Updated { kernel: Kernel::new(update, time)?, settings: None, started: false })
+    pub(crate) fn new(update: Update, time: u64, region: Region) -> Result<Updated, String> {
+        let mut kernel = Kernel::new(update, time)?;
+        kernel.set_region(region.settings());
+        Ok(Updated { kernel, settings: None, started: false })
     }
 
     /// Start with the settings in a file, if there is one, and `keep` those

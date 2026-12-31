@@ -491,6 +491,7 @@ fn a_state_fits_only_what_it_was_made_with() {
     };
     refused(&|k| k.update.version += 0x100, "the system update 17559, and this one is 17560");
     refused(&|k| _ = k.update.files.insert("dash.xex".into(), b"XEX2".to_vec()), "other files of the system update 17559");
+    refused(&|k| k.set_region(EUROPE), "another region");
     refused(&|k| k.machine.soc.dvd.unit.disc = Some(files.disc("second.iso", 2)), "another disc");
     refused(&|k| k.machine.soc.hdd.unit.image = None, "a hard drive");
     files.drive("other.img");

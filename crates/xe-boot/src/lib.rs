@@ -11,6 +11,7 @@ pub mod controls;
 pub mod drives;
 mod flash;
 pub mod games;
+pub mod region;
 pub mod settings;
 pub mod setup;
 pub mod shelf;
@@ -38,6 +39,9 @@ pub struct BootConfig {
     /// the NAND dump, which can be of any console, only the fonts are used
     /// then. The fuses are not used, nor most of the keys.
     pub update: Option<PathBuf>,
+    /// Where a console that starts from an update was sold. One with a NAND dump
+    /// keeps its own region, which a stock image has signed with the CPU key.
+    pub region: region::Region,
     /// A file that keeps the console's settings. With a NAND dump it is one
     /// beside it, whose name also has an ID of the dump.
     pub settings: Option<PathBuf>,
@@ -78,6 +82,7 @@ impl Default for BootConfig {
             keys: PathBuf::from("user/keys.toml"),
             fuses: PathBuf::from("user/fuses.txt"),
             update: None,
+            region: Default::default(),
             settings: None,
             strict: true,
             stub_regs: Vec::new(),
@@ -106,7 +111,8 @@ impl BootConfig {
     /// The console the user has chosen to start: the one whose files are in
     /// `home`, or one from a system update.
     pub fn chosen(home: &Path, s: &settings::Settings) -> Self {
-        BootConfig { update: s.update(home), settings: Some(home.join("console-settings.bin")), ..Self::in_folder(home) }
+        let settings = Some(home.join("console-settings.bin"));
+        BootConfig { update: s.update(home), region: s.region, settings, ..Self::in_folder(home) }
     }
 
     /// The console whose files are in `dir`.
@@ -227,7 +233,7 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     let dump = flash_memory(&cfg.nand);
     let update = Update::open(update, dump.as_deref().ok())?;
     notes.push(about_fonts(&update, &cfg.nand, dump.as_deref()));
-    let mut machine = Updated::new(update, power_on(cfg))?;
+    let mut machine = Updated::new(update, power_on(cfg), cfg.region)?;
     if let Some(file) = &cfg.settings {
         machine.use_settings(file, !cfg.hdd_scratch)?;
     }

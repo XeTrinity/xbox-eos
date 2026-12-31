@@ -28,6 +28,14 @@ const mice = [
   { value: "stick", name: "Stick", what: "Click the picture, and the mouse is the left stick. Esc gives it back." },
 ] as const satisfies { value: native.Mouse; [more: string]: unknown }[];
 
+const regions: { value: native.Region; name: string }[] = [
+  { value: "north-america", name: "North America" },
+  { value: "europe", name: "Europe" },
+  { value: "australia", name: "Australia" },
+  { value: "japan", name: "Japan" },
+  { value: "korea", name: "Korea" },
+];
+
 export function SettingsPage({ prefs, running, change, tell, attempt }: PageProps) {
   const flip = (name: string, which: "mute" | "fullscreen" | "fast_drives") => (
     <Row name={name}>
@@ -53,6 +61,22 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
         </Group>
         <Group name="Loading">
           {flip("Faster drives", "fast_drives")}
+        </Group>
+        <Group name="Region">
+          <Row
+            name={
+              <>
+                Sold in
+                <p className="mt-0.5 font-normal text-pretty text-muted">
+                  {prefs.update === null
+                    ? "Only for Microsoft's update. Your own console keeps its region."
+                    : "Games made only for other regions say “Wrong Region” and do not start."}
+                </p>
+              </>
+            }
+          >
+            <Choice name="Where the console was sold" value={prefs.region} options={regions} onChange={(region) => change({ region })} />
+          </Row>
         </Group>
         <Group name="Controller">
           <Controller tell={tell} />

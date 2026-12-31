@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use xe_boot::controls::{self, BUTTONS, CONTROLS, Control};
+use xe_boot::region::Region;
 use xe_boot::settings::{Accent, Mouse, Settings, View};
 use xe_boot::{BootConfig, cache, drives, shelf};
 
@@ -49,6 +50,7 @@ pub struct Change {
     mute: Option<bool>,
     fullscreen: Option<bool>,
     fast_drives: Option<bool>,
+    region: Option<Region>,
     mouse: Option<Mouse>,
 }
 
@@ -82,6 +84,7 @@ pub fn change_settings(home: State<'_, Home>, change: Change) -> Result<(), Stri
         set(&mut s.mute, change.mute);
         set(&mut s.fullscreen, change.fullscreen);
         set(&mut s.fast_drives, change.fast_drives);
+        set(&mut s.region, change.region);
         set(&mut s.mouse, change.mouse);
     };
     Settings::change(&home.0, change).map(drop)

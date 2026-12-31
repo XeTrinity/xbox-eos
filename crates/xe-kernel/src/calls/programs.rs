@@ -162,6 +162,11 @@ fn load_title(k: &mut Kernel, a: &Args) -> Out {
     let path = k.string(a[0]);
     k.note(format!("load the title {path}"));
     match k.load_image(&path) {
+        Ok(handle) if !k.module(handle).is_some_and(|m| k.region.starts(m.xex.regions())) => {
+            k.unload(handle);
+            k.note(format!("{path} is not for this console's region"));
+            status::WRONG_REGION.into()
+        }
         Ok(handle) => {
             // Its name in quotes (observed).
             let name = path.rsplit('\\').next().unwrap_or(&path);

@@ -46,7 +46,7 @@ for the bar.
 | Key | |
 |---|---|
 | Esc, or move the mouse | Bar with pause, restart, disc, drives, volume and off |
-| F5, F9 | Quick save, quick load: one for each disc and each way to start |
+| F5, F9 | Quick save, quick load: one for each disc, each way to start and each region |
 | F8 | Pause |
 | F11 | Full screen |
 | F3 | How well the game runs, and what holds it up: a little, then all, then nothing |
@@ -60,6 +60,9 @@ drive back for it, pause first: a console that runs writes to a USB drive as soo
 ## Games
 
 - With the files of your own console, games also need its [security value](KEYS.md#security_value).
+- If one says "Wrong Region", it was made only for consoles sold elsewhere. With Microsoft's update you can
+  choose another region in the settings, from the next time the console starts. Your own console keeps
+  its region.
 - One marked "Download" was not made from a disc. A normal console refuses it, but it starts here.
 - If your dump has the disc's security sector, put it next to the image under the same name, with
   `.security` or `.ss`. Without one, the emulator makes one up and has it accepted.

@@ -73,10 +73,7 @@ pub(crate) fn all() -> HashMap<u32, (&'static str, Call)> {
     tables.into_iter().flatten().map(|&(ordinal, name, call)| (ordinal, (name, call))).collect()
 }
 
-/// The region of games that the console plays.
-pub const NORTH_AMERICA: u16 = 0xFF;
-
-const GAME_REGION: u32 = 0x0C;
+pub const GAME_REGION: u32 = 0x0C;
 const DEBUG_MONITOR: u32 = 0x59;
 pub const TIME_STAMPS: u32 = 0xAD;
 const HARDWARE_INFO: u32 = 0x156;
@@ -143,8 +140,6 @@ pub(crate) fn set_variables(k: &mut Kernel) {
         let at = k.variable(ordinal);
         k.words(at, words);
     };
-    // 16 bits, then nothing (observed).
-    set(k, GAME_REGION, &[(NORTH_AMERICA as u32) << 16]);
     // Flags with the kind of board in the second digit, six processors, and that
     // the update is in the first of two places: xam then loads files that end
     // in 1 (observed).

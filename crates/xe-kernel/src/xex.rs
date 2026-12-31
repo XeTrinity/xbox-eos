@@ -137,6 +137,15 @@ impl Xex {
         find(&self.header, id).ok().flatten()
     }
 
+    /// The regions it is made for, a bit for each. The Xenia project lists them
+    /// (`xex2_info.h`): North America has the lowest byte, Asia the next one with
+    /// Japan as 0x100, and PAL the one after that with Australia as 0x1_0000.
+    pub fn regions(&self) -> u32 {
+        const REGIONS: usize = 0x178;
+        let security = word(&self.header, 0x10).unwrap_or(0) as usize;
+        word(&self.header, security + REGIONS).unwrap_or(0)
+    }
+
     /// The address of the export with this number.
     pub fn export(&self, ordinal: u16) -> Option<u32> {
         let table = self.exports.checked_sub(self.base)? as usize;

@@ -28,6 +28,8 @@ use eframe::egui;
 use winit::error::EventLoopError;
 use winit::event_loop::EventLoop;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+use xe_boot::region::{NEEDS_UPDATE, Region};
+use xe_boot::settings::Settings;
 use xe_gpu::host;
 
 use crate::step::{InStep, Step};
@@ -50,6 +52,8 @@ It starts your console as the launcher has set it up. Options for this once:
   --update FILE.zip    with our own kernel from Microsoft's system update for USB
                        sticks. Of a NAND dump, if there is one, only the fonts
                        are used
+  --region NAME        with such a kernel, a console for north-america, europe,
+                       australia, japan or korea. It decides which games start
   --eject              turned on with the eject button, which starts XeLL on a
                        console with a glitch chip
   --paused             but do not let it run yet
@@ -86,6 +90,7 @@ struct Options {
     pub keys: Option<PathBuf>,
     pub fuses: Option<PathBuf>,
     pub update: Option<PathBuf>,
+    pub region: Option<Region>,
     pub hdd: Option<PathBuf>,
     pub usb: Vec<PathBuf>,
     pub hdd_scratch: bool,
@@ -121,6 +126,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--keys" => o.keys = Some(value()?.into()),
             "--fuses" => o.fuses = Some(value()?.into()),
             "--update" => o.update = Some(value()?.into()),
+            "--region" => o.region = Some(value()?.parse()?),
             "--hdd" => o.hdd = Some(value()?.into()),
             "--usb" => o.usb.push(value()?.into()),
             "--hdd-scratch" => o.hdd_scratch = true,
@@ -170,6 +176,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     o.bench = length.map(|l| bench::Bench::new(l, warm, out));
     if let Some(s) = &mut o.snap {
         s.1 = after;
+    }
+    let own_files = || o.nand.is_some() || Settings::load(&o.home).0.update.is_none();
+    if o.region.is_some() && o.update.is_none() && own_files() {
+        return Err(NEEDS_UPDATE.into());
     }
     Ok(o)
 }
@@ -342,7 +352,22 @@ mod tests {
         let o = options("--lax --hdd a.img --disc b.iso --after 3 --snap c.png --size 800x600").unwrap();
         assert_eq!((o.hdd, o.disc, o.snap), (Some("a.img".into()), Some("b.iso".into()), Some(("c.png".into(), 3.0))));
         assert_eq!(o.size, Some([800.0, 600.0]));
+        assert_eq!(options("--region europe --update a.zip").unwrap().region, Some(Region::Europe));
+        assert!(options("--region mars").is_err_and(|e| e.contains("north-america")));
         assert!(options("--disc").is_err());
         assert!(options("--bogus").is_err());
+    }
+
+    #[test]
+    fn a_region_is_refused_for_a_console_that_has_its_own() {
+        let home = std::env::temp_dir().join(format!("xe-view-regions-{}", std::process::id()));
+        let refused = |more: &str| options(&format!("--region japan --user {} {more}", home.display())).is_err();
+        assert!(refused("") && refused("--nand a.bin"));
+        assert!(!refused("--update a.zip") && !refused("--nand a.bin --update a.zip"));
+        // The update may be the launcher's choice.
+        Settings::change(&home, |s| s.update = Some(17559)).unwrap();
+        let (chosen, own) = (refused(""), refused("--nand a.bin"));
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(!chosen && own);
     }
 }

@@ -107,11 +107,13 @@ Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-
   repeats exactly, and prints what the kernel has to say at the end.
 - What a function does comes from public descriptions and from what the real kernel answers, never
   from its code. Try the same program with a NAND dump to compare.
-- A saved state has the kernel's part and the machine's, and fits only the same files of the same version
-  of the update: not the package alone if it was made with the whole update, nor the other way around.
-  One made with the fonts of a dump needs them again; one made without them goes on without them.
-  `state!` does not compile until each field is saved or named in `skip`. What happens after a program
-  has waited is therefore data (`After` in `src/after.rs`), not a closure.
+- The region is `region` in `settings.toml`, or `--region`. It decides which titles start, as
+  [on a console](BOOT_LOG.md#region-trinity).
+- A saved state has the kernel's part and the machine's, and fits only the same region and the same files
+  of the same version of the update: not the package alone if it was made with the whole update, nor the
+  other way around. One made with the fonts of a dump needs them again; one made without them goes on
+  without them. `state!` does not compile until each field is saved or named in `skip`. What happens after
+  a program has waited is therefore data (`After` in `src/after.rs`), not a closure.
 - The tests in `crates/xe-kernel/src/tests.rs` run small programs that call it, without any files.
 
 These 6 functions are missing although the dashboard, its programs or one of 40 games name them. Of
@@ -178,11 +180,12 @@ was. The start of the file has all options and tells how to describe a scene.
   that stays. Drives that the console formatted as a USB storage device, with its folder `Content` right
   on the FAT32 volume, cannot be looked into or filled outside of the console.
 - **Our own kernel:** [6 functions](#our-own-kernel) are missing. It checks no signature of Microsoft:
-  all count as good. The console is always one for North America; discs only for other regions were not
-  tried. The console always has an HDMI cable and a screen that takes any size without interlacing.
-  Upper and lower case follow today's Unicode, where the console leaves letters alone that were added
-  later. The dashboard starts with every system update from 16091 to 17559, betas included, and two or
-  three games were tried with each of the twelve Microsoft still offers (16547 to 17559). Older updates
+  all count as good. It cannot be a console for Hong Kong, the rest of Asia or China, as sources contradict
+  each other about their numbers. Discs only for Europe, Australia or Japan were not tried. The console
+  always has an HDMI cable and a screen that takes any size without interlacing. Upper and lower case
+  follow today's Unicode, where the console leaves letters alone that were added later. The dashboard
+  starts with every system update from 16091 to 17559, betas included, and two or three games were tried
+  with each of the twelve Microsoft still offers (16547 to 17559). Older updates
   [do not start](CONSOLES.md#microsofts-updates): a key or whole files are missing. Without
   [a NAND dump for its fonts](#our-own-kernel), Korean letters and many Chinese and Japanese ones are
   missing or have another shape, and so is most text if the update is only the package for the flash

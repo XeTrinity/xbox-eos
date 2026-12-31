@@ -11,6 +11,7 @@ use crate::kernel::{Kernel, status};
 use crate::memory;
 use crate::modules::Module;
 use crate::objects::{Body, types};
+use crate::region::Region;
 use crate::threads::{Start, State, THREAD_SIZE, Tls, kind};
 use crate::update::Update;
 use xe_machine::disc::{BLOCK, Disc};
@@ -67,6 +68,7 @@ mod call {
     pub const YIELD: u32 = 0x101;
     pub const ENTER: u32 = 0x125;
     pub const LEAVE: u32 = 0x130;
+    pub const LOAD_TITLE: u32 = 0x198;
     pub const UNLOAD_TITLE: u32 = 0x1A3;
     pub const READ_PAD: u32 = 0x1E6;
     pub const RAW_PAD: u32 = 0x1E9;
@@ -1270,19 +1272,73 @@ fn a_part_of_a_setting_can_be_changed() {
 /// dashboard offers to install a disc only if it is for the console's region,
 /// which it reads from the last of these places.
 #[test]
-fn programs_see_that_the_console_is_for_north_america() {
+fn programs_see_which_region_the_console_is_for() {
+    for (region, standard) in [(Region::NORTH_AMERICA, 1), (JAPAN, 2), (EUROPE, 3)] {
+        let mut c = Console::new();
+        if region != Region::NORTH_AMERICA {
+            c.k.set_region(region);
+        }
+        let (out, mode) = (c.room(12), c.room(48));
+        let calls: [(u32, &[Arg]); 4] = [
+            (call::GET_SETTING, &[Is(2), Is(2), Is(out), Is(4), Is(0)]),
+            (call::GET_SETTING, &[Is(2), Is(3), Is(out + 4), Is(2), Is(0)]),
+            (call::GET_SETTING, &[Is(2), Is(4), Is(out + 8), Is(4), Is(0)]),
+            (call::QUERY_MODE, &[Is(mode)]),
+        ];
+        assert_eq!(answers(&mut c, &calls)[..3], [status::SUCCESS; 3]);
+        let told = Region { television: c.k.r32(out), games: c.k.r16(out + 4), dvd: c.k.r32(out + 8) };
+        assert_eq!(told, region);
+        let variable = c.k.variable(call::GAME_REGION);
+        assert_eq!(c.k.r32(variable), (region.games as u32) << 16, "programs read 16 bits");
+        assert_eq!(c.k.r16(0x8E03_8602), region.games);
+        assert_eq!(c.k.r32(mode + 0x18), standard);
+    }
+}
+
+/// As a real kernel answers without the settings of a user. xam then goes by the
+/// region: the initial setup of a Japanese console is in Japanese.
+#[test]
+fn a_console_that_nobody_has_set_up_has_no_language_or_country() {
     let mut c = Console::new();
-    let out = c.room(12);
-    let calls: [(u32, &[Arg]); 3] = [
-        (call::GET_SETTING, &[Is(2), Is(2), Is(out), Is(4), Is(0)]),
-        (call::GET_SETTING, &[Is(2), Is(3), Is(out + 4), Is(2), Is(0)]),
-        (call::GET_SETTING, &[Is(2), Is(4), Is(out + 8), Is(4), Is(0)]),
+    let out = c.room(8);
+    c.k.fill(out, 8, 0xFF);
+    let calls: [(u32, &[Arg]); 2] =
+        [(call::GET_SETTING, &[Is(3), Is(9), Is(out), Is(4), Is(0)]), (call::GET_SETTING, &[Is(3), Is(0xE), Is(out + 4), Is(1), Is(0)])];
+    assert_eq!(answers(&mut c, &calls), [status::SUCCESS; 2]);
+    assert_eq!(c.k.bytes(out, 5), [0; 5]);
+}
+
+const EUROPE: Region = Region { games: 0x02FE, television: 0x300, dvd: 2 };
+const JAPAN: Region = Region { games: 0x0101, television: 0x200, dvd: 2 };
+
+/// What the real kernel answered for the same regions.
+#[test]
+fn a_title_for_other_regions_is_refused() {
+    const EVERY: u32 = 0xFFFF_FFFF;
+    const AMERICA: u32 = 0xFF;
+    const ASIA_WITHOUT_JAPAN: u32 = 0xFE00;
+    const AUSTRALIA: u32 = 0x1_0000;
+    const NOWHERE: u32 = 0;
+    let australia = Region { games: 0x0201, ..EUROPE };
+    let cases = [
+        (Region::NORTH_AMERICA, [EVERY, AMERICA].as_slice(), [ASIA_WITHOUT_JAPAN, AUSTRALIA, NOWHERE].as_slice()),
+        (EUROPE, &[EVERY, 0xFF_0000, 0xFE_0000], &[AMERICA, AUSTRALIA, NOWHERE]),
+        (australia, &[EVERY, 0xFF_0000, AUSTRALIA], &[AMERICA, 0xFE_0000]),
+        (JAPAN, &[EVERY, 0xFF00, 0x100], &[AMERICA, ASIA_WITHOUT_JAPAN, AUSTRALIA]),
     ];
-    assert_eq!(answers(&mut c, &calls), [status::SUCCESS; 3]);
-    assert_eq!([c.k.r32(out), c.k.r16(out + 4) as u32, c.k.r32(out + 8)], [0x100, 0xFF, 1]);
-    let region = c.k.variable(call::GAME_REGION);
-    assert_eq!(c.k.r16(region), 0xFF, "programs read 16 bits");
-    assert_eq!(c.k.r16(0x8E03_8602), 0xFF);
+    for (region, started, refused) in cases {
+        for (&allowed, starts) in started.iter().map(|a| (a, true)).chain(refused.iter().map(|a| (a, false))) {
+            let mut c = Console::new();
+            c.k.set_region(region);
+            c.k.update.flash.insert("game.xex".into(), crate::modules::tests::title(0x8800_0000, allowed));
+            let (path, handle) = (c.room(0x20), c.room(4));
+            c.k.write(path, b"\\SystemRoot\\game.xex");
+            let answer = answers(&mut c, &[(call::LOAD_TITLE, &[Is(path), Is(handle), Is(0), Is(0)])]);
+            let is_there = c.k.module_named("game.xex").is_some();
+            let expected = if starts { status::SUCCESS } else { 0xC005_0001 };
+            assert_eq!((answer[0], is_there), (expected, starts), "{region:x?} {allowed:#x}: {:?}", c.k.log.last());
+        }
+    }
 }
 
 #[test]

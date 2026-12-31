@@ -25,6 +25,7 @@ pub mod package;
 mod plugs;
 mod prologue;
 mod public_key;
+pub mod region;
 pub mod storage;
 #[cfg(test)]
 mod tests;

@@ -11,6 +11,7 @@ use eframe::egui::{self, Align2, Color32, Key, Rect, RichText, Sense, TextureHan
 use xe_boot::about::About;
 use xe_boot::controls::{CONTROLS, key_label};
 use xe_boot::drives::Refused;
+use xe_boot::region::Region;
 use xe_boot::settings::{self, Settings};
 use xe_boot::shelf::{self, Shelf};
 use xe_boot::{BootConfig, drives};
@@ -227,6 +228,12 @@ impl App {
         if o.update.is_some() || o.nand.is_some() { o.update.clone() } else { self.settings.update(&self.home) }
     }
 
+    /// The region of a console that starts from an update. While one is on, it
+    /// is the one it was started with.
+    fn region(&self) -> Region {
+        self.options.region.unwrap_or(self.settings.region)
+    }
+
     /// Where the files of the console are, unless the command line names
     /// others.
     fn boot(&self) -> BootConfig {
@@ -238,6 +245,7 @@ impl App {
             }
         }
         b.update = self.update();
+        b.region = self.region();
         b.strict = o.strict;
         b.cause = self.cause;
         b.trace_len = 0;
@@ -382,6 +390,12 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, resume: Option<PathBuf>) {
+        // The launcher may have another by now. A saved state fits only the old one.
+        if resume.is_none()
+            && let (now, None) = Settings::load(&self.home)
+        {
+            self.settings.region = now.region;
+        }
         self.plug_drives();
         if let Some(disc) = &self.tray {
             self.shelf.add(&self.home, &self.settings.folders, disc);
@@ -443,11 +457,13 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// One quick save for each disc and each system update, since a state only
-    /// fits those it was made with.
+    /// One quick save for each disc, each system update and each region, since a
+    /// state only fits those it was made with.
     fn quick(&self) -> PathBuf {
         let disc = self.tray.as_deref().and_then(|p| self.shelf.entry(p)).and_then(|e| e.disc);
-        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc, self.update().as_deref()))
+        let update = self.update();
+        let update = update.as_deref().map(|u| (u, self.region()));
+        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc, update))
     }
 
     fn disc_name(&self) -> Option<String> {
@@ -891,12 +907,15 @@ fn file_name(game: Option<&str>) -> String {
 
 /// What the quick save of a game is called. `disc` is which of its discs it is
 /// made with, and how many there are. `update` is what the console started from,
-/// if not from a NAND dump.
-fn state_name(game: Option<&str>, disc: Option<[u8; 2]>, update: Option<&Path>) -> String {
+/// if not from a NAND dump, and its region.
+fn state_name(game: Option<&str>, disc: Option<[u8; 2]>, update: Option<(&Path, Region)>) -> String {
     let name = file_name(game);
     let disc = disc.map_or(String::new(), |[n, _]| format!("-disc-{n}"));
-    let update = update.and_then(Path::file_stem).map_or(String::new(), |u| format!("-update-{}", file_name(u.to_str())));
-    format!("{name}{disc}{update}.state")
+    let update = update.and_then(|(u, region)| {
+        let region = if region == Region::default() { String::new() } else { format!("-{region:?}") };
+        Some(format!("-update-{}{region}", file_name(u.file_stem()?.to_str())))
+    });
+    format!("{name}{disc}{}.state", update.unwrap_or_default())
 }
 
 /// Why a quick save or a disc was turned down.
@@ -1205,12 +1224,32 @@ mod tests {
         app.act(&egui::Context::default(), &eframe::Frame::_new_kittest(), Act::Save);
         assert!(app.toast.is_none() && home.join("states").exists());
         let quick = app.quick();
+        app.settings.region = Region::Europe;
+        assert_eq!(app.boot().region, Region::Europe);
+        assert_ne!(app.quick(), quick);
+        app.options.region = Some(Region::NorthAmerica);
+        assert_eq!((app.boot().region, app.quick()), (Region::NorthAmerica, quick.clone()));
 
         app.options.nand = Some("other.bin".into());
         assert_ne!(app.quick(), quick, "one does not take the place of the other");
         assert_eq!((app.boot().update, app.boot().nand), (None, "other.bin".into()));
         app.plug_drives();
         assert_eq!(app.boot().usb, [home.join("stick.img")]);
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_region_chosen_while_the_console_is_on_counts_from_the_restart() {
+        let (mut app, home) = app("region");
+        app.settings.update = Some(17559);
+        let quick = app.quick();
+        // The launcher does this.
+        Settings::change(&home, |s| s.region = Region::Japan).unwrap();
+        assert_eq!(app.quick(), quick, "the console that is on is still for the old one");
+        app.restart(&egui::Context::default(), None);
+        assert_eq!(app.boot().region, Region::Japan);
+        assert_ne!(app.quick(), quick);
         eframe::App::on_exit(&mut app);
         std::fs::remove_dir_all(&home).unwrap();
     }
@@ -1357,6 +1396,8 @@ mod tests {
         assert_eq!(state_name(None, None, None), "console.state");
         assert_eq!(state_name(Some("Harbour: Lights"), None, None), "Harbour--Lights.state");
         assert_ne!(state_name(Some("Far"), Some([1, 2]), None), state_name(Some("Far"), Some([2, 2]), None));
-        assert_eq!(state_name(None, None, Some("updates/17559.zip".as_ref())), "console-update-17559.state");
+        let update = |region| state_name(None, None, Some(("updates/17559.zip".as_ref(), region)));
+        assert_eq!(update(Region::NorthAmerica), "console-update-17559.state");
+        assert_eq!(update(Region::Japan), "console-update-17559-Japan.state");
     }
 }
