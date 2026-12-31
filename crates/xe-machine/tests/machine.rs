@@ -97,6 +97,23 @@ fn breakpoints_do_not_lose_time() {
 }
 
 #[test]
+fn a_thread_that_comes_to_breakpoints_gets_as_far_as_the_others() {
+    let mut prog = vec![addi(3, 3, 1); 20];
+    prog.push(b(-80));
+    let mut m = machine(&prog);
+    m.cpus[1].running = true;
+    m.cpus[1].pc = CODE + 4;
+    m.bp_thread = Some(0);
+    while m.icount < 100_000 {
+        if let Stop::Breakpoint(_) = m.run(100_000 - m.icount, &[CODE + 40]) {
+            m.step_thread(0).unwrap();
+        }
+    }
+    let ran = [m.cpus[0].icount, m.cpus[1].icount];
+    assert!(ran[0].abs_diff(ran[1]) < 5_000, "{ran:?}");
+}
+
+#[test]
 fn single_steps_inside_a_reservation() {
     let mut m = machine(&[lwarx(4, 0, 3), addi(4, 4, 1), stwcx_(4, 0, 3), b(0)]);
     m.cpus[1].running = true;
@@ -136,6 +153,18 @@ fn a_decrementer_that_already_fired_wakes_a_sleeping_machine() {
     m.cpus[0].sprs[spr::DEC as usize] = 0xFFFF_FFF0;
     m.cpus[0].irq = irq::DECREMENTER;
     assert!(matches!(m.run(10, &[]), Stop::Limit));
+}
+
+#[test]
+fn time_passes_faster_for_the_only_thread_that_runs_while_it_spins() {
+    const HINT: u32 = 0x7FFF_FB78;
+    let ticks = |wait: u32| {
+        let mut m = machine(&[wait, b(-4)]);
+        m.cpus.iter_mut().skip(1).for_each(|c| c.running = false);
+        m.run(1000, &[]);
+        m.ticks
+    };
+    assert!(ticks(HINT) > 10 * ticks(li(3, 0)));
 }
 
 #[test]

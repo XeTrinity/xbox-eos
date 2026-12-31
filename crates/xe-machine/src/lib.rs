@@ -37,6 +37,7 @@ pub mod sata;
 pub mod sfcx;
 pub mod smc;
 pub mod soc;
+pub mod state_file;
 pub mod tray;
 pub mod usb;
 pub mod usb_disk;
@@ -51,9 +52,6 @@ use xe_cpu::{Bus, Event, Fast, Halt, Thread, ctrl, irq, msr, spr, tscr};
 use xe_gpu::host::{Claims, Held};
 use xe_jit::{Found, Jit, Key, Mode};
 
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
-
-use flate2::{CrcReader, CrcWriter};
 use pace::Pace;
 
 pub use parallel::Load;
@@ -62,7 +60,7 @@ pub use xe_state::State;
 
 /// Identifies save states. Change the last digits whenever what a state holds
 /// changes.
-const STATE_FORMAT: u64 = 0x7865_6F73_0000_003A;
+const STATE_FORMAT: u64 = 0x7865_6F73_0000_0040;
 
 /// Hardware threads: three cores, two threads each.
 pub const THREADS: usize = 6;
@@ -84,6 +82,9 @@ const SPIN_SLICE: u64 = 64;
 const STAGE_EVERY: u64 = 1 << 16;
 /// Most ticks to skip when every thread spins and the clock is off.
 const SPIN_SKIP: u64 = 10_000;
+/// Most ticks to skip for a spin-wait hint of the only thread that runs. It
+/// checks what it waits for between hints, so this is kept short.
+const LONE_SKIP: u64 = 64;
 /// The PCI bridge interrupt the clock uses.
 pub const CLOCK_IRQ: u64 = 0;
 /// Time-base ticks between retries of a GPU command processor parked
@@ -120,6 +121,11 @@ pub struct Machine {
     /// Thread starts, suspends and wakes: (instruction count, description).
     pub thread_log: Vec<(u64, String)>,
     next: usize,
+    /// A thread that a breakpoint stopped, and how much of its slice was
+    /// over. It goes on with the rest, or who stops often gets nothing done.
+    stopped: (usize, u64),
+    /// A thread that runs before any other does, and for how long.
+    ahead: (usize, u64),
     time_acc: u64,
     clock_acc: u64,
     gpu_acc: u64,
@@ -314,6 +320,8 @@ impl Machine {
             hle_log: Vec::new(),
             thread_log: Vec::new(),
             next: 0,
+            stopped: (0, 0),
+            ahead: (0, 0),
             time_acc: 0,
             clock_acc: 0,
             gpu_acc: 0,
@@ -360,10 +368,15 @@ impl Machine {
         self.cpus.iter().filter(|t| t.running).count()
     }
 
+    /// Have the current thread run `insns` instructions before any other goes on.
+    pub fn go_ahead(&mut self, insns: u64) {
+        self.ahead = (self.cur, insns);
+    }
+
     pub fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let stop = self.run_on(max, breakpoints);
         // In real time they go on beside the next round.
-        if !self.real_time || !matches!(stop, Stop::Limit) {
+        if !self.real_time || !matches!(stop, Stop::Limit | Stop::Breakpoint(_)) {
             self.finish_graphics();
         }
         stop
@@ -378,7 +391,7 @@ impl Machine {
 
     fn run_on(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let end = self.icount.saturating_add(max);
-        let parallel = self.parallel && self.fast() && breakpoints.is_empty();
+        let parallel = self.parallel && self.fast();
         if self.jit_stops != breakpoints {
             self.jit_stops = breakpoints.to_vec();
             if let Some(j) = &mut self.jit {
@@ -396,8 +409,19 @@ impl Machine {
                 }
                 continue;
             };
+            let (first, insns) = std::mem::take(&mut self.ahead);
+            if insns > 0 && self.cpus[first].running {
+                self.finish_graphics();
+                let start = self.icount;
+                let stop = self.run_slice(first, insns.min(end - start), breakpoints);
+                self.ahead = (first, insns.saturating_sub(self.icount - start));
+                if let Some(stop) = stop {
+                    return stop;
+                }
+                continue;
+            }
             if parallel && self.can_run_parallel() {
-                if let Some(stop) = self.round(end - self.icount) {
+                if let Some(stop) = self.round(end - self.icount, breakpoints) {
                     return stop;
                 }
                 continue;
@@ -440,10 +464,12 @@ impl Machine {
 
     fn run_slice(&mut self, t: usize, left: u64, breakpoints: &[u64]) -> Option<Stop> {
         self.cur = t;
+        let (stopped, over) = std::mem::take(&mut self.stopped);
+        let mut n = if stopped == t { over } else { 0 };
+        let left = n + left;
         let q = QUANTUM.min(left);
         let others = self.running() > 1;
         let start = self.icount;
-        let mut n = 0u64;
         let mut spun = false;
         // Finish an open lwarx/stwcx. sequence before switching away (a
         // few extra instructions), so the reservation can be dropped
@@ -545,6 +571,9 @@ impl Machine {
         } else if others {
             self.cpus[t].reservation = None;
         }
+        if let Some(Stop::Breakpoint(_)) = stop {
+            (self.next, self.stopped) = (t, (t, n));
+        }
         self.advance_time(self.icount - start);
         if stop.is_none() {
             self.note_spin(spun);
@@ -552,9 +581,16 @@ impl Machine {
         stop
     }
 
-    /// Whether thread `t` asked to let others go on.
+    /// Whether thread `t` asked to let others go on. Without any it only
+    /// waits for time to pass, so some does.
     fn end_of_spin(&mut self, t: usize, others: bool) -> bool {
-        std::mem::take(&mut self.cpus[t].yield_hint) && others
+        let hint = std::mem::take(&mut self.cpus[t].yield_hint);
+        if hint && !others {
+            let ticks = self.next_deadline().min(LONE_SKIP);
+            self.skipped_ticks += ticks;
+            self.elapse(ticks);
+        }
+        hint && others
     }
 
     /// Run host code for what is at thread `t`'s pc, at most `limit`
@@ -949,51 +985,32 @@ impl Machine {
         }
     }
 
-    /// Forgets the cached translations first, which changes nothing but
-    /// makes equal machines equal files.
     pub fn save_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.settle();
+        state_file::save(path, state_file::Kind::Nand, |w| self.save(w))
+    }
+
+    /// Get ready to be saved. Forgets the cached translations, which changes
+    /// nothing but makes equal machines equal files.
+    pub fn settle(&mut self) {
         self.finish_graphics();
         for c in &mut self.cpus {
             c.mmu_changed();
             c.insn = 0;
         }
         self.soc.sync();
-        let mut part = path.as_os_str().to_owned();
-        part.push(".part");
-        let file = std::fs::File::create(&part)?;
-        let saved = self.write_state(file).and_then(|()| std::fs::rename(&part, path));
-        if saved.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        saved
-    }
-
-    fn write_state(&self, file: std::fs::File) -> std::io::Result<()> {
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, CrcWriter::new(file));
-        STATE_FORMAT.save(&mut w)?;
-        self.save(&mut w)?;
-        w.flush()?;
-        let sum = w.get_ref().crc().sum();
-        sum.save(&mut w)?;
-        w.flush()
     }
 
     /// Resume from a saved state. On an error the machine is part old and
     /// part new, so it must not be run.
     pub fn load_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        state_file::load(path, state_file::Kind::Nand, |r| self.resume(r))
+    }
+
+    /// The same from what a file has of the machine.
+    pub fn resume(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
         self.finish_graphics();
-        let mut file = std::fs::File::open(path)?;
-        let mut format = 0;
-        format.load(&mut file)?;
-        if format != STATE_FORMAT {
-            return Err(xe_state::bad("made by another version"));
-        }
-        // What follows is trusted: lengths and indices in it are not checked again.
-        if !is_whole(&mut file)? {
-            return Err(xe_state::bad("the file is damaged"));
-        }
-        file.seek(SeekFrom::Start(size_of_val(&format) as u64))?;
-        self.load(&mut std::io::BufReader::with_capacity(1 << 20, file))?;
+        self.load(r)?;
         // Whether others wrote there since is not in the file.
         self.cpus.iter_mut().for_each(|c| c.reservation = None);
         Ok(())
@@ -1007,21 +1024,6 @@ impl Machine {
     pub fn trace_dump(&self) -> String {
         self.trace.iter().map(|&(t, pc, w)| format!("  t{t} {pc:016x}: {w:08x}  {}\n", xe_cpu::disasm::disasm(pc, w))).collect()
     }
-}
-
-/// Whether a saved state ends with the checksum of all that is before it.
-fn is_whole(file: &mut std::fs::File) -> std::io::Result<bool> {
-    let mut sum = 0u32;
-    let Some(len) = file.metadata()?.len().checked_sub(size_of_val(&sum) as u64) else { return Ok(false) };
-    file.rewind()?;
-    let mut r = CrcReader::new(std::io::BufReader::with_capacity(1 << 20, Read::by_ref(file).take(len)));
-    while let n @ 1.. = r.fill_buf()?.len() {
-        r.consume(n);
-    }
-    let found = r.crc().sum();
-    file.seek(SeekFrom::Start(len))?;
-    sum.load(file)?;
-    Ok(sum == found)
 }
 
 /// Stand in for the CPU boot ROM (1BL): put the decrypted first bootloader
@@ -1113,6 +1115,6 @@ pub fn post_name(code: u8) -> &'static str {
 // Stages are skipped on purpose: the first hypervisor entry after a load is
 // noted again, which puts its hooks back.
 xe_state::state!(Machine {
-    cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
+    cpus, cur, icount, soc, cba_relocated, hle_log, thread_log, next, stopped, ahead, time_acc, clock_acc, gpu_acc, clock_ticks, spin_slices,
     round_slices, skipped_ticks,
 } skip { trace, trace_len, stages, stage, hooks, trace_skip, calls, calls_len, watch_log, bp_thread, recompile, code_cache, parallel, in_parallel, real_time, pace, entered, jit, jit_for, jit_stops, stage_at, ticks, until, load });

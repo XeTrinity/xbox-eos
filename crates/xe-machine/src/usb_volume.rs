@@ -10,6 +10,9 @@
 //!
 //! The console makes them on an empty drive, so each is in one piece and the
 //! data follows on from file to file. Nothing else is supported here.
+//!
+//! A console that has its system on another drive makes the volume alone when
+//! it formats one, and has its folder `Content` right in there.
 
 use std::io::{Error, ErrorKind, Result};
 
@@ -134,7 +137,12 @@ impl Fat {
     }
 }
 
-/// None if the console has not formatted the drive.
+/// Whether anything has formatted the drive.
+pub fn formatted(disk: &mut DiskImage) -> Result<bool> {
+    Fat::open(disk).map(|fat| fat.is_some())
+}
+
+/// None if the console has not made its files on the drive.
 pub fn find(disk: &mut DiskImage) -> Result<Option<Place>> {
     let Some((fat, root)) = Fat::open(disk)? else { return Ok(None) };
     let root = fat.list(disk, root)?;

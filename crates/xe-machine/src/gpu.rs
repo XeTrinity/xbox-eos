@@ -247,6 +247,9 @@ pub struct Gpu {
     /// Records the state of every draw when set.
     pub capture: Option<Vec<DrawState>>,
     pub capture_images: bool,
+    /// The kernel does not test EDRAM, so that nothing has to be drawn as
+    /// exactly as the test wants it.
+    pub untested: bool,
     /// Interrupts to deliver: threads the command processor asked for, and
     /// the display's.
     pub cp_irq: u32,
@@ -291,6 +294,7 @@ impl Default for Gpu {
             blind: false,
             capture: None,
             capture_images: false,
+            untested: false,
             cp_irq: 0,
             display_irq: false,
             display: Display::default(),
@@ -458,7 +462,7 @@ impl Gpu {
     /// before and after it draws.
     fn testing(&self) -> bool {
         let n = self.reg_reads.get(&reg::LINK_SIG_IN).copied().unwrap_or(0);
-        n == 0 || n % 30 != 0
+        !self.untested && (n == 0 || n % 30 != 0)
     }
 
     /// Memory write by a packet; see [`wr_swapped`].
@@ -1031,7 +1035,7 @@ xe_state::state!(Frame { base, size, pos, ring });
 xe_state::state!(Gpu {
     regs, me_ram, pfp_ram, pfp_addr, stack, stalled, shaders, packet_counts, reg_reads, reg_writes, log, draws, renderer, link,
     cp_irq, display_irq, display, swaps, bin_mask, bin_select, ana,
-} skip { last_draws, blind, capture, capture_images, defer, kicked, behind, beside, announced, flips, menu });
+} skip { last_draws, blind, capture, capture_images, untested, defer, kicked, behind, beside, announced, flips, menu });
 
 #[cfg(test)]
 mod tests {

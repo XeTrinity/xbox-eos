@@ -197,6 +197,14 @@ fn scratch_writes_stay_out_of_the_file_and_in_the_state() {
     let mut out = [0; 2048];
     d.read(6, &mut out).unwrap();
     assert_eq!((out[511], out[512], out[1535], out[1536]), (0, 9, 9, 0));
+
+    d.write(7, &[5; 512]).unwrap();
+    let mut kept = Default::default();
+    d.swap_scratch(&mut kept);
+    d.load(&mut &state[..]).unwrap();
+    d.swap_scratch(&mut kept);
+    d.read(6, &mut out).unwrap();
+    assert_eq!((out[512], out[1024]), (5, 9), "as before the state was loaded");
     drop(d);
     assert!(DiskImage::open(&t.0, false).unwrap().load(&mut &state[..]).is_err(), "the file lacks those writes");
 }

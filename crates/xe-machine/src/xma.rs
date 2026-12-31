@@ -53,9 +53,9 @@ const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
 /// A bit field of a context: word, lowest bit, width.
 #[derive(Clone, Copy)]
-struct Field(usize, u32, u32);
+pub struct Field(pub usize, pub u32, pub u32);
 
-mod field {
+pub mod field {
     use super::Field;
     pub const PACKETS: [Field; 2] = [Field(0, 0, 12), Field(1, 0, 12)];
     pub const LOOPS: Field = Field(0, 12, 8);
@@ -64,6 +64,8 @@ mod field {
     pub const WRITE: Field = Field(0, 27, 5);
     pub const LOOP_LAST_PART: Field = Field(1, 12, 2);
     pub const LOOP_START_PART: Field = Field(1, 17, 3);
+    /// Parts of a frame to decode before the stream is looked at again.
+    pub const AT_A_TIME: Field = Field(1, 20, 4);
     pub const START_PART: Field = Field(1, 24, 3);
     pub const RATE: Field = Field(1, 27, 2);
     pub const STEREO: Field = Field(1, 29, 1);
@@ -71,6 +73,8 @@ mod field {
     pub const POSITION: Field = Field(2, 0, 26);
     pub const LOOP_START: Field = Field(3, 0, 26);
     pub const LOOP_END: Field = Field(4, 0, 26);
+    /// What a packet's header says for the program that made it.
+    pub const METADATA: Field = Field(4, 26, 5);
     pub const BUFFER: Field = Field(4, 31, 1);
     pub const INPUT: [Field; 2] = [Field(5, 0, 32), Field(6, 0, 32)];
     pub const OUTPUT: Field = Field(7, 0, 32);

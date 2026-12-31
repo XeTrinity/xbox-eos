@@ -3,7 +3,7 @@
 //! format has no versions: a state is only good for the build layout that
 //! wrote it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -46,6 +46,38 @@ macro_rules! state {
             fn load(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
                 let Self { $($f,)* $($($s: _,)*)? } = self;
                 $($crate::State::load($f, r)?;)*
+                Ok(())
+            }
+        }
+    };
+}
+
+/// Implement [`State`] for an enum, which has to name all of its variants and
+/// their fields. In the file a variant has its name.
+#[macro_export]
+macro_rules! state_enum {
+    ($t:ty { $($v:ident $(($($p:ident),+))? $({ $($n:ident),+ })?),+ $(,)? }) => {
+        impl $crate::State for $t {
+            fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+                match self {
+                    $(Self::$v $(($($p),+))? $({ $($n),+ })? => {
+                        $crate::State::save(&String::from(stringify!($v)), w)?;
+                        $($($crate::State::save($p, w)?;)+)?
+                        $($($crate::State::save($n, w)?;)+)?
+                    })+
+                }
+                Ok(())
+            }
+            fn load(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
+                let name: String = $crate::read(r)?;
+                *self = match name.as_str() {
+                    $(stringify!($v) => {
+                        $($(let $p = $crate::read(r)?;)+)?
+                        $($(let $n = $crate::read(r)?;)+)?
+                        Self::$v $(($($p),+))? $({ $($n),+ })?
+                    })+
+                    _ => return Err($crate::bad("not written by this build")),
+                };
                 Ok(())
             }
         }
@@ -134,7 +166,7 @@ impl State for usize {
     }
 }
 
-fn read<T: State + Default>(r: &mut dyn Read) -> Result<T> {
+pub fn read<T: State + Default>(r: &mut dyn Read) -> Result<T> {
     let mut v = T::default();
     v.load(r)?;
     Ok(v)
@@ -213,21 +245,39 @@ impl<T: State + Default> State for Option<T> {
     }
 }
 
-macro_rules! maps {
-    ($($m:ident $($bound:ident)+;)*) => {$(
-        impl<K: State + Default $(+ $bound)+, V: State + Default> State for $m<K, V> {
-            fn save(&self, w: &mut dyn Write) -> Result<()> {
-                self.len().save(w)?;
-                self.iter().try_for_each(|(k, v)| k.save(w).and_then(|_| v.save(w)))
-            }
-            fn load(&mut self, r: &mut dyn Read) -> Result<()> {
-                *self = (0..length(r)?).map(|_| Ok((read(r)?, read(r)?))).collect::<Result<_>>()?;
-                Ok(())
-            }
-        }
-    )*};
+impl<T: State + Default + Ord> State for BTreeSet<T> {
+    fn save(&self, w: &mut dyn Write) -> Result<()> {
+        self.len().save(w)?;
+        self.iter().try_for_each(|x| x.save(w))
+    }
+    fn load(&mut self, r: &mut dyn Read) -> Result<()> {
+        *self = (0..length(r)?).map(|_| read(r)).collect::<Result<_>>()?;
+        Ok(())
+    }
 }
-maps!(BTreeMap Ord; HashMap Eq Hash;);
+
+impl<K: State + Default + Ord, V: State + Default> State for BTreeMap<K, V> {
+    fn save(&self, w: &mut dyn Write) -> Result<()> {
+        self.len().save(w)?;
+        self.iter().try_for_each(|(k, v)| k.save(w).and_then(|_| v.save(w)))
+    }
+    fn load(&mut self, r: &mut dyn Read) -> Result<()> {
+        *self = (0..length(r)?).map(|_| Ok((read(r)?, read(r)?))).collect::<Result<_>>()?;
+        Ok(())
+    }
+}
+
+/// In order, so that equal ones are equal files.
+impl<K: State + Default + Ord + Hash, V: State + Default> State for HashMap<K, V> {
+    fn save(&self, w: &mut dyn Write) -> Result<()> {
+        self.len().save(w)?;
+        self.iter().collect::<BTreeMap<_, _>>().into_iter().try_for_each(|(k, v)| k.save(w).and_then(|_| v.save(w)))
+    }
+    fn load(&mut self, r: &mut dyn Read) -> Result<()> {
+        *self = (0..length(r)?).map(|_| Ok((read(r)?, read(r)?))).collect::<Result<_>>()?;
+        Ok(())
+    }
+}
 
 macro_rules! tuples {
     ($(($($n:tt $t:ident)+))*) => {$(
@@ -272,5 +322,42 @@ mod tests {
         t.load(&mut &file[..]).unwrap();
         assert_eq!(t, S { kept: 5, ..s });
         assert!(t.load(&mut &file[..file.len() - 1]).is_err());
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    enum E {
+        #[default]
+        Plain,
+        Tuple(u32, String),
+        Named {
+            a: u8,
+            b: Option<Box<E>>,
+        },
+    }
+    state_enum!(E { Plain, Tuple(a, b), Named { a, b } });
+
+    #[test]
+    fn an_enum_comes_back_with_what_is_in_it() {
+        let all = [E::Named { a: 3, b: Some(Box::new(E::Tuple(7, "x".into()))) }, E::Plain];
+        for e in all {
+            let mut file = Vec::new();
+            e.save(&mut file).unwrap();
+            assert_eq!(read::<E>(&mut &file[..]).unwrap(), e);
+        }
+        let mut file = Vec::new();
+        String::from("Other").save(&mut file).unwrap();
+        assert!(read::<E>(&mut &file[..]).is_err());
+    }
+
+    #[test]
+    fn equal_maps_are_equal_files() {
+        let saved = |keys: &mut dyn Iterator<Item = u32>| {
+            let map: HashMap<u32, u32> = keys.map(|k| (k, k + 1)).collect();
+            let mut file = Vec::new();
+            map.save(&mut file).unwrap();
+            assert_eq!(read::<HashMap<u32, u32>>(&mut &file[..]).unwrap(), map);
+            file
+        };
+        assert_eq!(saved(&mut (0..100)), saved(&mut (0..100).rev()));
     }
 }

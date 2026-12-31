@@ -167,6 +167,12 @@ impl DiskImage {
         })
     }
 
+    /// Which drive this is and what is on it: something else once it was open
+    /// elsewhere and written to there, or has lost what a scratch drive kept.
+    pub fn edition(&self) -> [u64; 3] {
+        [self.id, self.generation, self.scratch.as_ref().map_or(0, |kept| kept.len() as u64)]
+    }
+
     fn mark(&mut self) -> Result<()> {
         let mut t = vec![0u8; TRAILER as usize];
         t[..16].copy_from_slice(MAGIC);
@@ -227,6 +233,14 @@ impl DiskImage {
 
     pub fn flush(&mut self) -> Result<()> {
         if self.scratch.is_some() { Ok(()) } else { self.file.sync_data() }
+    }
+
+    /// Exchange what was written to a scratch drive with `kept`. Before a
+    /// state is loaded and after it failed, that keeps what was on the drive.
+    pub fn swap_scratch(&mut self, kept: &mut BTreeMap<u64, Vec<u8>>) {
+        if let Some(scratch) = &mut self.scratch {
+            std::mem::swap(scratch, kept);
+        }
     }
 }
 

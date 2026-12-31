@@ -129,6 +129,21 @@ impl Pad {
         (self.buttons, self.triggers, self.sticks) = (buttons, triggers, sticks);
     }
 
+    /// Buttons, triggers and sticks, as [`Pad::set`] takes them.
+    pub fn state(&self) -> (u16, [u8; 2], [i16; 4]) {
+        (self.buttons, self.triggers, self.sticks)
+    }
+
+    /// The same, as it goes over the cable.
+    pub fn report(&self) -> Vec<u8> {
+        let mut r = vec![0, 20];
+        r.extend(self.buttons.to_le_bytes());
+        r.extend(self.triggers);
+        r.extend(self.sticks.iter().flat_map(|s| s.to_le_bytes()));
+        r.resize(20, 0);
+        r
+    }
+
     fn string(n: u8) -> Option<Vec<u8>> {
         let text = match n {
             0 => return Some(vec![4, 3, 9, 4]),
@@ -225,12 +240,7 @@ impl Pad {
             }
             1 if self.changed && self.configuration != 0 => {
                 self.changed = false;
-                let mut r = vec![0, 20];
-                r.extend(self.buttons.to_le_bytes());
-                r.extend(self.triggers);
-                r.extend(self.sticks.iter().flat_map(|s| s.to_le_bytes()));
-                r.resize(20, 0);
-                Answer::Data(r)
+                Answer::Data(self.report())
             }
             _ => Answer::NotReady,
         }

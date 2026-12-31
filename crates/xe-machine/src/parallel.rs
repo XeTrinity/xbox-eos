@@ -23,6 +23,9 @@
 //! where something has to be done that needs all of them to stop, or when a
 //! device is due. Each thread needs a host thread of its own for that.
 //!
+//! A thread at a breakpoint ends its round. [`Machine::run`] returns before the
+//! next one, so all of them stand still while the caller looks at it.
+//!
 //! What the host happens to do decides who gets to memory first, so unlike
 //! the scheduler in `Machine::run_slice` this does not repeat exactly.
 //!
@@ -267,6 +270,9 @@ struct Round<'a> {
     code: Arc<[AtomicU32]>,
     jit: &'a Jit,
     hooks: &'a [Hook],
+    breakpoints: &'a [u64],
+    /// The only thread they are for, if there is one.
+    bp_thread: Option<usize>,
     /// Threads on host threads that have not started to spin.
     busy: AtomicUsize,
     /// Threads on host threads that are not done.
@@ -294,6 +300,10 @@ struct Port<'r, 'a> {
 }
 
 impl<'a> Round<'a> {
+    fn stops_at(&self, id: usize, pc: u64) -> bool {
+        self.breakpoints.contains(&pc) && self.bp_thread.is_none_or(|b| b == id)
+    }
+
     fn devices(&self) -> MutexGuard<'_, &'a mut Soc> {
         if let Ok(d) = self.devices.try_lock() {
             return d;
@@ -650,6 +660,9 @@ impl Slice<'_> {
                 }
                 Some(_) => return,
             }
+            if round.stops_at(self.id, self.t.pc) {
+                return;
+            }
             if std::mem::take(&mut port.attention) {
                 self.set_line(port.line);
                 if port.stale {
@@ -748,7 +761,7 @@ impl Slice<'_> {
                     return;
                 }
             }
-            if port.stale {
+            if port.stale || round.stops_at(self.id, self.t.pc) {
                 return;
             }
             if std::mem::take(&mut self.t.yield_hint) {
@@ -850,8 +863,14 @@ impl Machine {
         self.parallel && self.stages.iter().any(|s| s.1 == Stage::Hypervisor) && self.stages.iter().any(|s| s.1 == Stage::Kernel)
     }
 
-    /// Run every running thread for up to `limit` instructions.
-    pub(crate) fn round(&mut self, limit: u64) -> Option<Stop> {
+    /// Run every running thread for up to `limit` instructions, or until one
+    /// is at a breakpoint. The next call tells of that, before anyone goes on.
+    pub(crate) fn round(&mut self, limit: u64, breakpoints: &[u64]) -> Option<Stop> {
+        let at_breakpoint = |t: usize, c: &Thread| c.running && breakpoints.contains(&c.pc) && self.bp_thread.is_none_or(|b| b == t);
+        if let Some(t) = self.cpus.iter().enumerate().position(|(t, c)| at_breakpoint(t, c)) {
+            self.cur = t;
+            return Some(Stop::Breakpoint(self.cpus[t].pc));
+        }
         if self.jit.is_none() && !self.start_jit() || self.in_parallel.is_none() && !self.start_parallel() {
             self.parallel = false;
             return None;
@@ -893,6 +912,8 @@ impl Machine {
             tlbs: &state.tlbs,
             jit: self.jit.as_ref().unwrap(),
             hooks: &self.hooks,
+            breakpoints,
+            bp_thread: self.bp_thread,
             busy: AtomicUsize::new(0),
             left: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),

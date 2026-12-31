@@ -48,6 +48,33 @@ pub fn sha1(parts: &[&[u8]]) -> [u8; 20] {
     h.finalize().into()
 }
 
+/// One step of SHA-1, for a hash that is kept somewhere else in between.
+pub fn sha1_block(state: &mut [u32; 5], block: &[u8; 64]) {
+    sha1::compress(state, &[(*block).into()]);
+}
+
+/// One step of MD5 (RFC 1321).
+pub fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
+    const TURNS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    let [mut a, mut b, mut c, mut d] = *state;
+    for i in 0..64 {
+        let (mixed, word) = match i / 16 {
+            0 => (b & c | !b & d, i),
+            1 => (d & b | !d & c, 5 * i + 1),
+            2 => (b ^ c ^ d, 3 * i + 5),
+            _ => (c ^ (b | !d), 7 * i),
+        };
+        let word = u32::from_le_bytes(*block[4 * (word % 16)..].first_chunk().unwrap());
+        // Defined as the first 32 bits of the fraction of a sine.
+        let constant = (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
+        let sum = a.wrapping_add(mixed).wrapping_add(word).wrapping_add(constant);
+        (a, d, c, b) = (d, c, b, b.wrapping_add(sum.rotate_left(TURNS[i / 16][i % 4])));
+    }
+    for (s, v) in state.iter_mut().zip([a, b, c, d]) {
+        *s = s.wrapping_add(v);
+    }
+}
+
 /// HMAC-SHA1 over the concatenation of `parts`.
 pub fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
     let mut k = [0u8; 64];

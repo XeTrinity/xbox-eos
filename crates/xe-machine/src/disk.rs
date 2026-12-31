@@ -57,7 +57,8 @@ pub struct Disk {
 }
 
 impl Disk {
-    fn identify(d: &DiskImage) -> Vec<u8> {
+    /// What the drive says about itself.
+    pub fn identify(d: &DiskImage) -> Vec<u8> {
         let mut w = [0u16; 256];
         let mut text = |at: usize, s: &[u8]| {
             for (i, c) in s.chunks(2).enumerate() {

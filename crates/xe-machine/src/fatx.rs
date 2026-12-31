@@ -45,8 +45,12 @@ struct Layout {
 }
 
 impl Layout {
+    /// Of a volume that takes all of a hard drive from `base` on.
     fn new(disk: &DiskImage, base: u64, cluster: usize) -> Option<Layout> {
-        let size = (disk.sectors * SECTOR as u64).saturating_sub(base);
+        Layout::sized(base, (disk.sectors * SECTOR as u64).saturating_sub(base), cluster)
+    }
+
+    fn sized(base: u64, size: u64, cluster: usize) -> Option<Layout> {
         let count = size / cluster as u64;
         let table = ((count + 1) * 4).next_multiple_of(PAGE);
         let entries = 1 + (size.checked_sub(PAGE + table)? / cluster as u64) as usize;
@@ -186,6 +190,41 @@ pub fn grow(from: &mut DiskImage, to: &mut DiskImage, mut progress: impl FnMut(u
     to.flush()
 }
 
+/// Where the parts of a volume are on its drive, in bytes, and its table.
+#[derive(Default)]
+pub struct Place {
+    pub table: u64,
+    /// Cluster 1, which holds the root.
+    pub data: u64,
+    /// Bytes of a cluster.
+    pub cluster: usize,
+    /// For each cluster the one after it. Entry 0 stands for the header.
+    pub fat: Vec<u32>,
+}
+
+impl Place {
+    pub fn find(disk: &mut DiskImage) -> Result<Place> {
+        let (base, place) = find(disk)?.ok_or_else(|| invalid("the drive is not formatted".into()))?;
+        let whole = (disk.sectors * SECTOR as u64).saturating_sub(base);
+        Place::load(disk, base, |c| place.map_or_else(|| Layout::sized(base, whole, c), |p| Layout::usb(&p, c)))
+    }
+
+    fn load(disk: &mut DiskImage, base: u64, layout: impl FnOnce(usize) -> Option<Layout>) -> Result<Place> {
+        let mut h = [0; SECTOR];
+        disk.read(base / SECTOR as u64, &mut h)?;
+        let cluster = (be32(&h, 8) as usize).saturating_mul(SECTOR);
+        let good = &h[..4] == b"XTAF" && cluster.is_power_of_two() && cluster >= PAGE as usize && be32(&h, 12) == 1;
+        let Layout { base, table, data, entries } = good
+            .then_some(cluster)
+            .and_then(layout)
+            .ok_or_else(|| invalid("the drive's storage has a layout that is not supported".into()))?;
+        let mut raw = vec![0; table as usize];
+        disk.read((base + PAGE) / SECTOR as u64, &mut raw)?;
+        let fat = raw.as_chunks().0.iter().take(entries).map(|&e| u32::from_be_bytes(e)).collect();
+        Ok(Place { table: base + PAGE, data, cluster, fat })
+    }
+}
+
 pub struct Volume<'a> {
     disk: &'a mut DiskImage,
     base: u64,
@@ -212,19 +251,8 @@ fn entry_name(e: &[u8]) -> Option<&[u8]> {
 
 impl<'a> Volume<'a> {
     pub fn open(disk: &'a mut DiskImage) -> Result<Self> {
-        let (base, place) = find(disk)?.ok_or_else(|| invalid("the drive is not formatted".into()))?;
-        let mut h = [0; SECTOR];
-        disk.read(base / SECTOR as u64, &mut h)?;
-        let cluster = be32(&h, 8) as usize * SECTOR;
-        let good = cluster.is_power_of_two() && cluster >= PAGE as usize && be32(&h, 12) == 1;
-        let Layout { base, table, data, entries } = Some(cluster)
-            .filter(|_| good)
-            .and_then(|c| place.map_or_else(|| Layout::new(disk, base, c), |p| Layout::usb(&p, c)))
-            .ok_or_else(|| invalid("the drive's storage has a layout that is not supported".into()))?;
-        let mut raw = vec![0; table as usize];
-        disk.read((base + PAGE) / SECTOR as u64, &mut raw)?;
-        let fat = raw.chunks_exact(4).take(entries).map(|e| be32(e, 0)).collect();
-        Ok(Volume { disk, base, data, cluster, fat, search: 2, changed: BTreeMap::new() })
+        let Place { table, data, cluster, fat } = Place::find(disk)?;
+        Ok(Volume { disk, base: table - PAGE, data, cluster, fat, search: 2, changed: BTreeMap::new() })
     }
 
     pub fn free_bytes(&self) -> u64 {

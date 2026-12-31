@@ -122,6 +122,12 @@ impl UsbDisk {
         Some(out)
     }
 
+    /// What it says about itself: the descriptor of the device, and those of the
+    /// maker, the product and the serial number.
+    pub fn description(&self) -> Vec<u8> {
+        (1..=3).fold(DEVICE.to_vec(), |all, n| [all, self.string(n).unwrap_or_default()].concat())
+    }
+
     pub fn setup(&mut self, data: &[u8]) -> Answer {
         let Ok(r): std::result::Result<[u8; 8], _> = data.try_into() else { return Answer::Stall };
         self.device.request = r;

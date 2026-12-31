@@ -68,6 +68,37 @@ fn no_reserved_store_gets_lost() {
 }
 
 #[test]
+fn threads_stop_at_breakpoints_and_nobody_runs_meanwhile() {
+    const STOP: u64 = 0xC00;
+    let calls = 500;
+    // Nothing is at STOP: whoever gets there is served and sent back.
+    let prog = [li(6, calls), mtctr(6), ba(STOP as u32), bdnz(-4), li(31, 1), b(0)];
+    for real_time in [false, true] {
+        let mut m = machine(THREADS, &prog);
+        m.real_time = real_time;
+        let mut served = [0; THREADS];
+        while m.cpus.iter().any(|c| c.gpr[31] != 1) {
+            assert!(m.icount < 20_000_000_000, "stuck: {served:?}");
+            match m.run(1_000_000, &[0x500, STOP]) {
+                Stop::Limit => {}
+                Stop::Breakpoint(STOP) => {
+                    assert_eq!(m.cpu().pc, STOP);
+                    // Loses some if anyone else is at it.
+                    let count = m.soc.peek_u32(COUNT).unwrap();
+                    m.soc.write(COUNT, &(count + 1).to_be_bytes()).unwrap();
+                    served[m.cur] += 1;
+                    m.cpu_mut().pc = CODE + 12;
+                }
+                stop => panic!("{stop:?}"),
+            }
+        }
+        assert_eq!(served, [calls as u32; THREADS]);
+        assert_eq!(m.soc.peek_u32(COUNT), Some(THREADS as u32 * calls as u32));
+        assert!(m.load.busy.iter().all(|&b| b != 0), "they took turns");
+    }
+}
+
+#[test]
 fn a_spinlock_keeps_others_out() {
     let prog = [
         li(6, EACH),
