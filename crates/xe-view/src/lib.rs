@@ -47,7 +47,8 @@ It starts your console as the launcher has set it up. Options for this once:
   --nand FILE  --keys FILE  --fuses FILE
                        from these files instead of the ones in the user's folder
   --update FILE.zip    with our own kernel from Microsoft's system update for USB
-                       sticks, without a NAND dump
+                       sticks. Of a NAND dump, if there is one, only the fonts
+                       are used
   --eject              turned on with the eject button, which starts XeLL on a
                        console with a glitch chip
   --paused             but do not let it run yet

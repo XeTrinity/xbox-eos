@@ -404,6 +404,25 @@ fn a_device_stays_while_a_file_on_it_is_open() {
 }
 
 #[test]
+fn a_state_needs_the_fonts_it_was_made_with() {
+    let files = Files::new("fonts");
+    let path = files.0.join("state");
+    let load = |had: [bool; 2], has: [bool; 2]| {
+        let mut k = files.console();
+        k.update.own_fonts = had;
+        k.save_file(&path).unwrap();
+        let mut k = files.console();
+        k.update.own_fonts = has;
+        k.load_file(&path).map(|()| k.update.own_fonts).map_err(|e| e.to_string())
+    };
+    assert_eq!(load([true; 2], [true; 2]), Ok([true; 2]));
+    assert_eq!(load([false; 2], [true; 2]), Ok([false; 2]));
+    assert_eq!(load([true, false], [true; 2]), Ok([true, false]));
+    let why = load([true; 2], [false; 2]).unwrap_err();
+    assert!(why.contains("Put the dump back"), "{why}");
+}
+
+#[test]
 fn a_state_fits_only_what_it_was_made_with() {
     let files = Files::new("fits");
     let first = files.disc("first.iso", 1);

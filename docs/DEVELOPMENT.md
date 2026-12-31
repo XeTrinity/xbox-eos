@@ -87,9 +87,9 @@ target/release/xe-view --update SystemUpdate.zip --hdd user/hdd.img
 ```
 
 This starts the dashboard from Microsoft's
-[system update for USB sticks](https://www.xbox.com/system-update-usb) alone. There is no NAND dump,
-no boot chain and no hypervisor: `crates/xe-kernel` does what the console's kernel would, and the
-update's programs run unchanged on the emulated processor.
+[system update for USB sticks](https://www.xbox.com/system-update-usb) alone. No NAND dump is needed,
+and there is no boot chain and no hypervisor: `crates/xe-kernel` does what the console's kernel would,
+and the update's programs run unchanged on the emulated processor.
 
 The launcher downloads an update and keeps it in `updates` in the user's folder. The dashboard to start
 is `update` in `settings.toml`, which `xe-view` follows too, unless `--nand` or `--update` is given.
@@ -98,6 +98,9 @@ Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-
 - Programs on Microsoft's discs are encrypted with a key that is in no update. They only start with
   `game_key` in [keys.toml](KEYS.md#game_key). Others start without it, also those made only for
   downloads that are on a disc.
+- An update only has patches for two of the console's big fonts. They are whole in the NAND dump of any
+  console, so the one in the user's folder, or `--nand FILE` beside `--update`, lends them. That takes
+  no keys. Otherwise another font of the update stands in (`src/fonts.rs`). The notes tell which it was.
 - Every processor stands still while the kernel runs on the host. What games call many thousand times
   a second is code for the console's processors instead (`src/calls/short.rs`). To find out why a game
   is slow, count its calls first.
@@ -106,8 +109,9 @@ Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-
 - What a function does comes from public descriptions and from what the real kernel answers, never
   from its code. Try the same program with a NAND dump to compare.
 - A saved state has the kernel's part and the machine's, and fits only the same version of the update.
-  `state!` does not compile until each field is saved or named in `skip`. What happens after a program has
-  waited is therefore data (`After` in `src/after.rs`), not a closure.
+  One made with the fonts of a dump needs them again; one made without them goes on without them.
+  `state!` does not compile until each field is saved or named in `skip`. What happens after a program
+  has waited is therefore data (`After` in `src/after.rs`), not a closure.
 - The tests in `crates/xe-kernel/src/tests.rs` run small programs that call it, without any files.
 
 These 6 functions are missing although the dashboard, its programs or one of 40 games name them. Of
@@ -175,9 +179,9 @@ was. The start of the file has all options and tells how to describe a scene.
   tried. The console always has an HDMI cable and a screen that takes any size without interlacing.
   Upper and lower case follow today's Unicode, where the console leaves letters alone that were added
   later. The dashboard starts with the twelve system updates Microsoft still offers (16547 to 17559), and so do the
-  two or three games tried with each; older ones were not tried. The update has only one of the
-  console's big fonts whole, so Korean letters and many Chinese and Japanese ones are missing or have
-  another shape. Profiles made here have no signature of a real console.
+  two or three games tried with each; older ones were not tried. Without
+  [a NAND dump for its fonts](#our-own-kernel), Korean letters and many Chinese and Japanese ones are
+  missing or have another shape. Profiles made here have no signature of a real console.
 - **`xeos nand`:** does not decrypt CG.
 - **Consoles:** the emulator has the devices of a slim Xbox 360 and supports 16 MB of flash or
   the Corona's 4 GB. See [which consoles and dashboards we tried](CONSOLES.md#what-we-tried).

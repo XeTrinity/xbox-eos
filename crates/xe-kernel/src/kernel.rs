@@ -21,6 +21,7 @@ use xe_state::{State, bad};
 use crate::calls;
 use crate::drive::Drive;
 use crate::files::{Disc, Mounted, MountedDisc, PARTS};
+use crate::fonts;
 use crate::guest::latin;
 use crate::memory::{self, Memory, PAGE};
 use crate::modules::{Module, RECORD};
@@ -426,6 +427,7 @@ impl Kernel {
         self.settle_files().map_err(|e| io::Error::other(format!("the hard drive cannot be written to ({e:#x})")))?;
         self.machine.settle();
         self.update.version.save(w)?;
+        self.update.own_fonts.save(w)?;
         self.layout()?.save(w)?;
         self.ticks().save(w)?;
         self.disc_date().save(w)?;
@@ -439,6 +441,10 @@ impl Kernel {
             let number = |v: u32| v >> 8 & 0xFFFF;
             let (its, ours) = (number(version), number(self.update.version));
             return Err(bad(&format!("made with the system update {its}, and this one is {ours}")));
+        }
+        // Programs keep a font open and read letters when they need them.
+        if !fonts::go_back(&mut self.update, xe_state::read(r)?) {
+            return Err(bad("made with the letters of a NAND dump. Put the dump back to load it"));
         }
         if xe_state::read::<Vec<u8>>(r)? != self.layout()? {
             return Err(bad("made by another version"));

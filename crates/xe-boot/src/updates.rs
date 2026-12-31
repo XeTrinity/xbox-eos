@@ -87,7 +87,7 @@ pub fn add(home: &Path, from: &Path) -> Result<u16, String> {
     if from.is_dir() {
         return Err(named(&"this is a folder. Add the ZIP file as it comes from Microsoft."));
     }
-    let update = Update::open(from).map_err(|e| named(&e))?;
+    let update = Update::open(from, None).map_err(|e| named(&e))?;
     let dashboard = (update.version >> 8) as u16;
     write(home, dashboard, |to| std::io::copy(&mut File::open(from)?, to).map(|_| true)).map_err(|e| named(&e))?;
     Ok(dashboard)

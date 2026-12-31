@@ -12,6 +12,7 @@ mod after;
 mod calls;
 mod drive;
 pub mod files;
+mod fonts;
 mod guest;
 mod installed;
 pub mod kernel;

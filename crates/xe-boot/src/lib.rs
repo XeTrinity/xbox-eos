@@ -16,11 +16,14 @@ pub mod setup;
 pub mod shelf;
 pub mod updates;
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use xe_kernel::update::Update;
 use xe_machine::disk_image::{DiskImage, Kind};
 use xe_machine::{Machine, Soc, disc::Disc, fuses, usb::DISKS};
-use xe_nand::{Keys, Nand};
+use xe_nand::{Keys, Nand, NandImage};
 
 use console::{Console, Dumped, Updated};
 
@@ -31,8 +34,9 @@ pub struct BootConfig {
     pub nand: PathBuf,
     pub keys: PathBuf,
     pub fuses: PathBuf,
-    /// Microsoft's system update, to start with our own kernel from that. The
-    /// NAND dump and the fuses are not used then, nor most of the keys.
+    /// Microsoft's system update, to start with our own kernel from that. Of
+    /// the NAND dump, which can be of any console, only the fonts are used
+    /// then. The fuses are not used, nor most of the keys.
     pub update: Option<PathBuf>,
     /// A file that keeps the console's settings. With a NAND dump it is one
     /// beside it, whose name also has an ID of the dump.
@@ -193,12 +197,31 @@ fn power_on(cfg: &BootConfig) -> u64 {
     cfg.rtc.unwrap_or(now)
 }
 
+const FEWER_LETTERS: &str = "some Chinese, Japanese and Korean letters are missing or have another shape";
+
+/// What is in a NAND dump, without spare data and with its blocks in order.
+fn flash_memory(dump: &Path) -> Result<Vec<u8>, String> {
+    /// The largest flash memory of a console, with spare data.
+    const LARGEST: u64 = 528 << 20;
+    let mut raw = Vec::new();
+    File::open(dump).and_then(|f| f.take(LARGEST).read_to_end(&mut raw)).map_err(|e| e.to_string())?;
+    Ok(NandImage::from_bytes(raw)?.in_order())
+}
+
 fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     let mut notes = Vec::new();
     let game_key = if cfg.keys.exists() { load_keys(&cfg.keys)?.game } else { None };
     if game_key.is_none() {
         notes.push("no game_key in keys.toml: only games that are not encrypted can be started (see docs/KEYS.md)".into());
     }
+    let dump = flash_memory(&cfg.nand);
+    let update = Update::open(update, dump.as_deref().ok())?;
+    let nand = cfg.nand.display();
+    notes.push(match dump {
+        Ok(_) if update.own_fonts == [true; 2] => format!("fonts: from {nand}"),
+        Ok(_) => format!("{nand} does not have both of the console's fonts whole: {FEWER_LETTERS}"),
+        Err(why) => format!("no NAND dump to take the console's fonts from ({nand}: {why}): {FEWER_LETTERS}"),
+    });
     let mut machine = Updated::new(update, power_on(cfg), game_key)?;
     if let Some(file) = &cfg.settings {
         machine.use_settings(file, !cfg.hdd_scratch)?;

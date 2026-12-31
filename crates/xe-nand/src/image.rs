@@ -183,6 +183,23 @@ impl NandImage {
         (0..spare.len() / ppb).filter(|&b| layout.bad_block_byte(&spare[b * ppb]) != 0xFF).collect()
     }
 
+    /// The logical contents with each block in its own place. If one goes bad,
+    /// its copy is near the end, with the block's number in its spare data.
+    /// Kernel 17559 looks for it there itself (observed), so a machine gets the
+    /// contents as they are.
+    pub fn in_order(mut self) -> Vec<u8> {
+        if let (Some(spare), Some(layout)) = (&self.spare, self.layout) {
+            let size = layout.block_size();
+            for (from, spare) in spare.iter().step_by(size / PAGE).enumerate() {
+                let to = layout.block_id(spare) as usize;
+                if to < from && layout.bad_block_byte(spare) == 0xFF && (from + 1) * size <= self.data.len() {
+                    self.data.copy_within(from * size..(from + 1) * size, to * size);
+                }
+            }
+        }
+        self.data
+    }
+
     pub fn slice(&self, off: usize, len: usize) -> Result<&[u8], String> {
         self.data
             .get(off..off.checked_add(len).ok_or("overflow")?)
@@ -244,6 +261,35 @@ mod tests {
         assert!(image(48 << 20).is_emmc());
         assert!(!image(16 << 20).is_emmc());
         assert!(!image(64 << 20).is_emmc());
+    }
+
+    #[test]
+    fn a_block_that_went_bad_is_put_back_in_order() {
+        const BLOCKS: usize = 0x20;
+        for (layout, low, high, bad) in
+            [(SpareLayout::SmallBlock, 0, 1, 5), (SpareLayout::BigOnSmall, 1, 2, 5), (SpareLayout::BigBlock, 1, 2, 0)]
+        {
+            let pages = layout.block_size() / PAGE;
+            let page = |id: usize| {
+                let mut s = [0; SPARE];
+                (s[low], s[high], s[bad]) = (id as u8, (id >> 8) as u8, 0xFF);
+                s
+            };
+            let data: Vec<u8> = (0..BLOCKS).flat_map(|b| vec![b as u8; pages * PAGE]).collect();
+            let mut spare: Vec<_> = (0..BLOCKS).flat_map(|b| vec![page(b); pages]).collect();
+            // The first copy of block 7 went bad as well. The last block is not used.
+            for (at, id, marker) in [(7, 7, 0), (29, 7, 0), (30, 7, 0xFF), (31, 0xFFF, 0xFF)] {
+                let mut s = page(id);
+                s[bad] = marker;
+                spare[at * pages..(at + 1) * pages].fill(s);
+            }
+            let image = |spare, layout| NandImage { data: data.clone(), spare, layout, raw_len: 0 };
+            let mut order: Vec<u8> =
+                image(Some(spare), Some(layout)).in_order().chunks(pages * PAGE).map(|b| b[pages * PAGE - 1]).collect();
+            assert_eq!(std::mem::replace(&mut order[7], 7), 30, "{layout:?}");
+            assert_eq!(order, (0..BLOCKS as u8).collect::<Vec<_>>(), "{layout:?}");
+            assert!(image(None, None).in_order() == data);
+        }
     }
 
     #[test]

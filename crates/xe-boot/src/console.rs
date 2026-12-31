@@ -63,10 +63,8 @@ pub struct Updated {
 }
 
 impl Updated {
-    /// `settings` is where the console's settings are kept, if they are to
-    /// last.
-    pub(crate) fn new(update: &Path, time: u64, game_key: Option<[u8; 16]>) -> Result<Updated, String> {
-        let mut kernel = Kernel::new(Update::open(update)?, time)?;
+    pub(crate) fn new(update: Update, time: u64, game_key: Option<[u8; 16]>) -> Result<Updated, String> {
+        let mut kernel = Kernel::new(update, time)?;
         kernel.game_key = game_key;
         Ok(Updated { kernel, settings: None, started: false })
     }

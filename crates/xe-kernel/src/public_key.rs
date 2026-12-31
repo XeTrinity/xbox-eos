@@ -7,7 +7,8 @@
 //! number that all such differences can be divided by.
 
 use crate::calls::rot_sum_sha;
-use crate::update::{INSTALLED_PATCH, Update};
+use crate::fonts::INSTALLED_PATCH;
+use crate::update::Update;
 use crate::xex::word;
 
 /// Little-endian words, without zeros at the end.
@@ -22,7 +23,13 @@ const SIGNED: usize = 4 + SIZE;
 pub fn find(update: &Update) -> Option<Vec<u8>> {
     // The patches of fonts can be changed, and no longer be as they were signed.
     let fonts = update.files.iter().chain(&update.flash).filter(|(name, _)| !name.ends_with(INSTALLED_PATCH));
-    let mut key = fonts.filter_map(|(_, font)| multiple(font)).reduce(common_divisor)?;
+    common(fonts.map(|(_, font)| font))
+}
+
+/// The key that all of the fonts were signed with, of which there have to be
+/// two. Files that are no fonts are left out.
+pub(crate) fn common<'a>(fonts: impl Iterator<Item = &'a Vec<u8>>) -> Option<Vec<u8>> {
+    let mut key = fonts.filter_map(|font| multiple(font)).reduce(common_divisor)?;
     // What they have in common by chance is small.
     for n in (3..0x1_0000).step_by(2) {
         while key.len() > WORDS && divide(&key, n).1 == 0 {
@@ -128,7 +135,7 @@ fn odd(mut n: Number) -> Number {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 2^2048 less this is a prime number, which will do for a key here: it is
@@ -153,7 +160,7 @@ mod tests {
     }
 
     /// The font with a signature that fits.
-    fn sign(font: &mut [u8]) {
+    pub(crate) fn sign(font: &mut [u8]) {
         // What is signed, by way of a signature of 0.
         font[4..SIGNED].fill(0);
         let message = rest(multiple(font).unwrap());

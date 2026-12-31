@@ -7,9 +7,10 @@ your drives.
 
 - **Microsoft's update** is the dashboard alone, downloaded from Microsoft's own server. Under "Other
   versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
-  sticks that you downloaded yourself, as a ZIP file. Games from discs do not work this way yet. Some
-  Chinese, Japanese and Korean letters are missing or have another shape. The console's serial number,
-  which it wants before it formats a hard drive, is twelve zeros.
+  sticks that you downloaded yourself, as a ZIP file. Games from discs do not work this way yet. Korean
+  letters and some Chinese and Japanese ones are missing or have another shape, unless you have set up
+  your own console too: its NAND backup has them, and they are used by themselves. The console's serial
+  number, which it wants before it formats a hard drive, is twelve zeros.
 - **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here.
 
 ## Controls

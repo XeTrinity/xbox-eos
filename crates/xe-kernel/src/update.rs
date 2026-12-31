@@ -11,7 +11,6 @@ use std::path::Path;
 use crate::kernel::status;
 use crate::package::{BLOCK, Package};
 use crate::storage::{Res, Storage};
-use crate::xex::word;
 
 type R<T> = Result<T, String>;
 
@@ -23,14 +22,6 @@ const FLASH: &str = "$flash_";
 const INSTALLER: [&str; 2] = ["systemupdate.xex", "systemupdate2pre.xex"];
 /// The program that all others need besides the kernel.
 const SYSTEM: &str = "xam.xex";
-/// Fonts of which the update only has what changed since the console was made,
-/// and the one it has whole: Latin letters, too, but Chinese ones where the
-/// others have Japanese and Korean ones.
-const PATCHED_FONTS: [&str; 2] = ["xenonclatin.xtt", "xenonjklatin.xtt"];
-const WHOLE_FONT: &str = "xenonsclatin.xtt";
-/// What the name of a font has behind it for its patch on a console.
-pub(crate) const INSTALLED_PATCH: &str = "p1";
-const FONT_SIGNATURE: std::ops::Range<usize> = 4..0x104;
 
 #[derive(Default)]
 pub struct Update {
@@ -39,10 +30,14 @@ pub struct Update {
     /// By lower-case name. Those for the flash memory are in `flash`.
     pub files: BTreeMap<String, Vec<u8>>,
     pub flash: BTreeMap<String, Vec<u8>>,
+    /// Which of the console's two big fonts are here, and not one in their place.
+    pub own_fonts: [bool; 2],
 }
 
 impl Update {
-    pub fn open(path: &Path) -> R<Self> {
+    /// `dump` is the flash memory of any console, without spare data. Only the
+    /// fonts are taken from it.
+    pub fn open(path: &Path, dump: Option<&[u8]>) -> R<Self> {
         let named = |e: std::io::Error| format!("{}: {e}", path.display());
         let mut files = BTreeMap::new();
         if path.is_dir() {
@@ -61,9 +56,9 @@ impl Update {
         let package = package.ok_or("this is not a system update: the package for the flash memory is missing")?;
         let flash = unpack(package.1)?.into_iter().filter_map(|(n, d)| Some((n.strip_prefix(FLASH)?.to_owned(), d)));
         let mut flash: BTreeMap<_, Vec<u8>> = flash.filter(|(n, _)| !INSTALLER.contains(&n.as_str())).collect();
-        stand_in_fonts(&files, &mut flash);
+        let own_fonts = crate::fonts::complete(&files, &mut flash, dump);
         let version = crate::xex::version(flash.get(SYSTEM).ok_or("this update has no xam.xex")?)?;
-        Ok(Update { version, files, flash })
+        Ok(Update { version, files, flash, own_fonts })
     }
 
     /// A program by name, wherever it is. Files outside the package are the
@@ -72,53 +67,6 @@ impl Update {
         let name = name.to_lowercase();
         self.files.get(&name).or_else(|| self.flash.get(&name))
     }
-}
-
-/// Give the console a font in place of those that only its own flash memory
-/// has whole. Their patches have all Latin letters, but only go with the font
-/// whose signature they name, so they get to name that of the one in its place.
-///
-/// The system asks the kernel to check signatures, which does not. A program
-/// that checks them itself takes the font, which is as Microsoft signed it, but
-/// not the patch, and then has letters of another shape.
-fn stand_in_fonts(files: &BTreeMap<String, Vec<u8>>, flash: &mut BTreeMap<String, Vec<u8>>) {
-    for name in PATCHED_FONTS {
-        let mut patch = flash.remove(&format!("{name}p"));
-        if let Some(font) = files.get(WHOLE_FONT)
-            && !flash.contains_key(name)
-        {
-            patch = patch.map(|p| patch_for(font, &p).unwrap_or(p));
-            flash.insert(name.to_owned(), font.clone());
-        }
-        if let Some(patch) = patch {
-            // The name it gets when the update is installed.
-            flash.insert(format!("{name}{INSTALLED_PATCH}"), patch);
-        }
-    }
-}
-
-/// A patch, but for another font. Behind its own signature it has the size of
-/// the packed tables with what fills them up, of the unpacked ones, and then
-/// the tables as in a TrueType font. One of them, `xttf`, has the signature of
-/// the font after two words, all as observed.
-fn patch_for(font: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
-    const TABLES: usize = 0x118;
-    let mut out = patch.to_vec();
-    let packed = out.get_mut(TABLES..)?.get_mut(..word(patch, 0x10C).ok()? as usize)?;
-    let size = word(patch, 0x110).ok()?;
-    let mut tables = Vec::new();
-    flate2::read::ZlibDecoder::new(&*packed).take(size as u64).read_to_end(&mut tables).ok()?;
-    let count = word(&tables, 4).ok()? >> 16;
-    let mut entries = (0..count as usize).map(|i| 12 + 16 * i);
-    let entry = entries.find(|&at| tables.get(at..at + 4) == Some(b"xttf"))?;
-    let at = word(&tables, entry + 8).ok()? as usize;
-    let named = tables.get_mut(at..)?.get_mut(8..)?.get_mut(..FONT_SIGNATURE.len())?;
-    named.copy_from_slice(font.get(FONT_SIGNATURE)?);
-    let mut again = Vec::new();
-    flate2::read::ZlibEncoder::new(&tables[..], flate2::Compression::best()).read_to_end(&mut again).ok()?;
-    packed.fill(0);
-    packed.get_mut(..again.len())?.copy_from_slice(&again);
-    Some(out)
 }
 
 fn le(data: &[u8], at: usize, bytes: usize) -> R<usize> {
@@ -211,35 +159,6 @@ mod tests {
     fn files_are_found_by_name_without_their_folder() {
         let files = unzip(&zip("$SystemUpdate/Dash.xex", b"XEX2")).unwrap();
         assert_eq!(files["dash.xex"], b"XEX2");
-    }
-
-    #[test]
-    fn a_patch_goes_with_the_font_that_stands_in() {
-        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
-        let mut tables = words(&[0x1_0000, 1 << 16, 0, u32::from_be_bytes(*b"xttf"), 0, 0x1C, 0x108, 0, 0]);
-        tables.extend([7; 0x100]);
-        let mut packed = Vec::new();
-        flate2::read::ZlibEncoder::new(&tables[..], flate2::Compression::fast()).read_to_end(&mut packed).unwrap();
-        packed.resize(packed.len() + 0x10, 0);
-        let head = words(&[0, 0, packed.len() as u32, tables.len() as u32, 0]);
-        let patch = [b"xttf".to_vec(), vec![1; 0x100], head, packed, b"letters".to_vec()].concat();
-        let whole = [b"xttf".to_vec(), vec![2; 0x100], vec![3; 0x20]].concat();
-        let [name, _] = PATCHED_FONTS;
-        let files = BTreeMap::from([(WHOLE_FONT.to_owned(), whole.clone())]);
-
-        let mut flash = BTreeMap::from([(format!("{name}p"), patch.clone())]);
-        stand_in_fonts(&files, &mut flash);
-        assert_eq!(flash[name], whole);
-        let new = &flash[&format!("{name}p1")];
-        assert_eq!((new.len(), &new[..0x118], new.ends_with(b"letters")), (patch.len(), &patch[..0x118], true));
-        let mut unpacked = Vec::new();
-        flate2::read::ZlibDecoder::new(&new[0x118..]).read_to_end(&mut unpacked).unwrap();
-        assert_eq!(unpacked, [&tables[..0x24], &[2; 0x100]].concat());
-
-        for end in 0..patch.len() - b"letters".len() {
-            assert!(patch_for(&whole, &patch[..end]).is_none());
-        }
-        assert!(patch_for(&whole[..0x20], &patch).is_none());
     }
 
     #[test]
