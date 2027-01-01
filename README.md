@@ -49,8 +49,8 @@ and open it. Windows may warn about it, because the program is not signed. You c
    are done. Or choose "Custom NAND" and drop the files of your console there. You need a
    NAND backup, the CPU key and the 1BL key, and for games the security value:
    [where to get them](docs/KEYS.md). The page says if something is missing.
-2. **Press Turn on**, at the bottom left, to start the console. The first time you are asked for a hard drive
-   to save on: choose its size and where its file goes. Plug in a gamepad, or use the keyboard:
+2. **Press Turn on**, at the bottom left, to start the console. If it has no drive to save on, you are
+   asked for a hard drive: choose its size and where its file goes. Plug in a gamepad, or use the keyboard:
    arrow keys to move, Enter for A, Backspace for B.
 3. **Add games.** Choose the folder with dumps of your discs and press Play on one.
 

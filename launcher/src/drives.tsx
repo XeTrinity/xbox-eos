@@ -32,7 +32,7 @@ type Props = PageProps & { drives: Drives };
 const release = (d: Drive) => (d.usb ? "Disconnect it first" : "Turn the console off first");
 const isImage = (path: string) => path.toLowerCase().endsWith(".img");
 
-export function DrivesPage({ prefs, running, tell, drives }: Props) {
+export function DrivesPage({ prefs, running, attempt, drives }: Props) {
   const { list, look, work, start, note, setNote } = drives;
   const [chosen, setChosen] = useState<string | null>();
   const [making, setMaking] = useState(false);
@@ -48,12 +48,12 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
   }, [look, running]);
 
   const open = chosen === undefined ? list?.find((d) => d.attached)?.path : chosen;
-  const attempt = (title: string, work: Promise<unknown>) => work.then(look, (e) => tell(title, String(e)));
-  const add = (files: string[] | null) => attempt("The drive was not added", native.addDrives(files));
+  const change = (title: string, work: Promise<unknown>) => attempt(title, work.then(look));
+  const add = (files: string[] | null) => change("The drive was not added", native.addDrives(files));
   const connect = async (d: Drive) => {
     // A console that is on takes a moment.
     setChanging(true);
-    await attempt("The drives were not changed", d.attached ? native.disconnectDrive(d.path) : native.connectDrive(d.path));
+    await change("The drives were not changed", d.attached ? native.disconnectDrive(d.path) : native.connectDrive(d.path));
     setChanging(false);
   };
   const install = (d: native.Drive, files: string[] | null) =>
@@ -114,7 +114,7 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
               busy={work !== null || changing}
               onConnect={() => connect(d)}
               onExpand={() => setGrowing(d)}
-              onRemove={() => attempt("The drive was not removed", native.unlinkDrive(d.path))}
+              onRemove={() => change("The drive was not removed", native.unlinkDrive(d.path))}
               onFormat={() =>
                 start(`Formatting ${d.name}`, (progress) => native.formatDrive(d.path, progress).then(() => `${d.name} is ready.`))
               }
@@ -129,7 +129,13 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
           ))}
         </div>
       </Column>
-      {making && <NewDrive usual={prefs.drives_folder} onClose={() => setMaking(false)} onMade={look} />}
+      {making && (
+        <NewDrive
+          usual={prefs.drives_folder}
+          onClose={() => setMaking(false)}
+          onMade={() => attempt("The drives could not be read", look())}
+        />
+      )}
       {growing && (
         <Expand
           drive={growing}
@@ -545,12 +551,12 @@ export function NewDrive({ usual, onClose, onMade, first }: NewDriveProps) {
     </>
   );
   return (
-    <Dialog open onClose={onClose} title={first ? "Your Xbox needs a hard drive" : "New drive"} close="Cancel" actions={actions}>
+    <Dialog open onClose={() => making || onClose()} title={first ? "Your Xbox needs a hard drive" : "New drive"} close="Cancel" actions={actions}>
       <form id="new-drive" onSubmit={make} className="space-y-4 pt-1 text-[13px]">
         {first ? (
           <p className="text-pretty text-muted">
             Games and profiles are saved on it. Choose how big it is and where its file goes. The file starts small and grows as you use it.{" "}
-            <button type="button" className="text-ink underline underline-offset-2" onClick={leave(first.onHave)}>
+            <button type="button" disabled={making} className="text-ink underline underline-offset-2" onClick={leave(first.onHave)}>
               I already have one
             </button>
           </p>
