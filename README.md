@@ -50,11 +50,14 @@ Expect other games to have problems. There is no network and no Kinect.
 
 ## Get started
 
-You need 64-bit Windows 10 or 11, a processor from about 2015 or later, and a graphics
+You need 64-bit Windows 10 or 11 or x86-64 Linux, a processor from about 2015 or later, and a graphics
 card with a current driver for Vulkan or Direct3D 12.
 
-Download `xbox-eos.exe` from [Releases](https://github.com/XeTrinity/xbox-eos/releases)
-and open it. Windows may warn about it, because the program is not signed. You can also [build it yourself](docs/DEVELOPMENT.md#build).
+Get your download from [Releases](https://github.com/XeTrinity/xbox-eos/releases) or [build it yourself](docs/DEVELOPMENT.md#build).
+
+- **Windows** — Open `xbox-eos.exe`. Windows may warn you because the program is unsigned.
+- **Linux** — In the download folder, run `chmod +x xbox-eos.AppImage` and then `./xbox-eos.AppImage`.
+  If FUSE is unavailable, run `./xbox-eos.AppImage --appimage-extract-and-run` instead.
 
 1. **Set up your console** on the console setup page. Either press "Download from Microsoft", and you
    are done. Or choose "Custom NAND" and drop the files of your console there. You need a

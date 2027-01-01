@@ -1,7 +1,6 @@
 name: Release
 
-# A tag such as v0.1.0 makes a draft release with the download. A person looks at it
-# and publishes it. Started by hand, it only makes the download.
+# A tag makes a draft for a person to publish. A manual branch run builds both downloads.
 on:
   push:
     tags: ["v*"]
@@ -11,7 +10,7 @@ permissions:
   contents: read
 
 # Start this by hand for the commit that will get the tag: the tag then releases that
-# same download instead of building it again.
+# same pair of downloads instead of building them again.
 jobs:
   earlier:
     if: github.ref_type == 'tag'
@@ -39,7 +38,7 @@ jobs:
           runs=$(gh api "$actions/workflows/release.yml/runs?head_sha=$(git rev-parse HEAD)&event=workflow_dispatch&status=success" --jq '.workflow_runs[].id')
           for run in $runs; do
             files=$(gh api "$actions/runs/$run/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')
-            if grep -qx xbox-eos.exe <<< "$files"; then
+            if grep -Fxq xbox-eos.exe <<< "$files" && grep -Fxq xbox-eos.AppImage <<< "$files"; then
               echo "run=$run" >> "$GITHUB_OUTPUT"
               break
             fi
@@ -72,9 +71,14 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  linux:
+    needs: earlier
+    if: ${{ !failure() && !cancelled() && !needs.earlier.outputs.run }}
+    uses: ./.github/workflows/appimage.yml
+
   draft:
     if: ${{ github.ref_type == 'tag' && !failure() && !cancelled() }}
-    needs: [earlier, windows]
+    needs: [earlier, windows, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -86,6 +90,11 @@ jobs:
           name: xbox-eos.exe
           run-id: ${{ needs.earlier.outputs.run || github.run_id }}
           github-token: ${{ github.token }}
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "xbox-eos $GITHUB_REF_NAME" xbox-eos.exe
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xbox-eos.AppImage
+          run-id: ${{ needs.earlier.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "xbox-eos $GITHUB_REF_NAME" xbox-eos.exe xbox-eos.AppImage
         env:
           GH_TOKEN: ${{ github.token }}
