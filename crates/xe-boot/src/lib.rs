@@ -76,6 +76,8 @@ pub struct BootConfig {
     pub hdd_scratch: bool,
     /// The disc in the drive: a file of 2048 byte blocks, only ever read.
     pub disc: Option<PathBuf>,
+    /// Start the disc this once, if there is one, whatever the console's own setting says.
+    pub play: bool,
     /// Have the disc and the hard drive answer sooner than real ones do.
     pub fast_drives: bool,
     /// A folder where recompiled code and shaders are kept for the next run.
@@ -108,6 +110,7 @@ impl Default for BootConfig {
             usb: Vec::new(),
             hdd_scratch: false,
             disc: None,
+            play: false,
             fast_drives: false,
             cache: None,
             rtc: None,
@@ -117,6 +120,10 @@ impl Default for BootConfig {
 }
 
 impl BootConfig {
+    fn starts_disc(&self) -> bool {
+        self.play && self.disc.is_some()
+    }
+
     /// Whether all that a console cannot start without is there.
     pub fn complete(&self) -> bool {
         if let Some(update) = &self.update {
@@ -323,18 +330,17 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
     notes.push(about_fonts(&update, &cfg.nand, dump.as_deref()));
     let used = Used { dashboard: Some(update.dashboard()), backup: false };
     let mut machine = Updated::new(update, power_on(cfg), cfg.region)?;
-    if let Some(file) = &cfg.settings {
-        let (settings, damaged) = options::of_update(cfg, file)?;
-        notes.extend(damaged.map(|d| format!("{d}: starting with what can be read of it")));
-        machine.use_settings(settings, (!cfg.hdd_scratch).then_some(file));
-    }
+    let (settings, damaged) = cfg.settings.as_ref().map_or_else(|| Ok(Default::default()), |file| options::of_update(cfg, file))?;
+    notes.extend(damaged.map(|d| format!("{d}: starting with what can be read of it")));
+    machine.use_settings(settings, cfg.starts_disc(), cfg.settings.as_deref().filter(|_| !cfg.hdd_scratch));
     let machine = Console::Update(Box::new(machine));
     Ok(Prepared { machine, notes, warnings: Vec::new(), used, chain: "system update".into() })
 }
 
 /// A machine positioned at the first instruction of CB.
 fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
-    let flash::Opened { nand: n, keys, mut kept, damaged } = flash::open(cfg)?;
+    let flash::Opened { nand: mut n, keys, mut kept, damaged } = flash::open(cfg)?;
+    let start = cfg.starts_disc().then(|| options::StartDisc::in_flash(&mut n.image)).flatten();
     let cpu = keys.cpu.ok_or("need cpu_key in keys.toml")?;
     let mut notes = Vec::new();
     if cfg.hdd_scratch {
@@ -351,6 +357,7 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
     let emmc = n.image.is_emmc();
     let mut soc = Soc::new(n.image.data, rows);
     soc.nand_spare = n.image.spare.unwrap_or_default();
+    soc.chosen_start = start.map(|s| s.chosen);
     soc.strict = cfg.strict;
     if emmc {
         soc.fit_emmc();

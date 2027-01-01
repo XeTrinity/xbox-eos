@@ -52,7 +52,6 @@ and open it. Windows may warn about it, because the program is not signed. You c
 2. **Press Turn on**, at the bottom left, to start the console. Plug in a gamepad, or use the keyboard:
    arrow keys to move, Enter for A, Backspace for B.
 3. **Add games.** Choose the folder with dumps of your discs and press Play on one.
-   When the dashboard is there, press A.
 
 The [guide](docs/GUIDE.md) has the controls, and what to know about games, drives and homebrew.
 

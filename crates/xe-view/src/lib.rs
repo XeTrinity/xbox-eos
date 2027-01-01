@@ -39,6 +39,8 @@ xe-view: the console in a window
 
 It starts your console as the launcher has set it up. Options for this once:
   FILE.iso             with this disc in the drive (or: --disc FILE.iso)
+  --play               and start that disc at once, also after a restart, whatever the
+                       console's own setting says
   --hdd FILE           with this hard drive
   --usb FILE           with this USB drive, twice for two. With either of these
                        the USB drives in the settings are left out
@@ -97,6 +99,7 @@ struct Options {
     pub hdd_scratch: bool,
     pub fast_drives: bool,
     pub disc: Option<PathBuf>,
+    pub play: bool,
     pub resume: Option<PathBuf>,
     pub paused: bool,
     pub remote: bool,
@@ -133,6 +136,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--hdd-scratch" => o.hdd_scratch = true,
             "--fast-drives" => o.fast_drives = true,
             "--disc" => o.disc = Some(value()?.into()),
+            "--play" => o.play = true,
             "--load" => o.resume = Some(value()?.into()),
             "--paused" => o.paused = true,
             "--remote" => o.remote = true,

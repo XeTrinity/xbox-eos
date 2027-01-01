@@ -98,7 +98,8 @@ changed in the other. While the console is on, change them in its dashboard.
 - An older dashboard may not have every language, and is in English then. 16091 has no Dutch, no Turkish and
   no simplified Chinese.
 - "Normal" or "Widescreen" is only there for the resolutions that can be both, as on the console.
-- With "Disc" under "Start with", a game starts by itself instead of waiting in the dashboard.
+- "Start with" is for a disc that is in the drive when you start or restart the console without Play. Play
+  in the library always goes straight to the game.
 - A quick save brings back the settings it was made with.
 
 ## Games

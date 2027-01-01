@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use xe_kernel::settings::{self, Settings, USER};
+use xe_nand::NandImage;
 
 use crate::region::Region;
 use crate::{BootConfig, flash, swap_in, zone};
@@ -56,6 +57,55 @@ mod flag {
     pub const ANSWERED: u32 = 0x8000;
     pub const START_DISC: u32 = 0x2000;
     pub const START_MEDIA_CENTER: u32 = 0x2_0000;
+}
+
+/// For a console that starts the disc this once, whatever its user has chosen. That is
+/// not to be lost when the console saves its settings.
+pub(crate) struct StartDisc {
+    pub chosen: u32,
+}
+
+impl StartDisc {
+    const BITS: u32 = flag::START_DISC | flag::START_MEDIA_CENTER;
+
+    fn flags(flags: u32) -> (u32, StartDisc) {
+        (flags & !Self::BITS | flag::START_DISC, StartDisc { chosen: flags & Self::BITS })
+    }
+
+    /// The flags to save. What the user has chosen since then stays.
+    fn kept(&self, flags: u32) -> u32 {
+        if flags & Self::BITS == flag::START_DISC { flags & !Self::BITS | self.chosen } else { flags }
+    }
+
+    pub fn in_update(settings: &mut Settings) -> Option<StartDisc> {
+        let (new, start) = Self::flags(settings.get(&(USER, FLAGS.number)).map_or(Some(0), |v| be(v))?);
+        settings.insert((USER, FLAGS.number), new.to_be_bytes().into());
+        Some(start)
+    }
+
+    /// The settings to save, of those that the console wants to.
+    pub fn of_update(&self, file: Vec<u8>) -> Vec<u8> {
+        let (mut settings, _) = settings::read(&file);
+        let Some(flags) = settings.get(&(USER, FLAGS.number)).and_then(|v| be(v)) else { return file };
+        settings.insert((USER, FLAGS.number), self.kept(flags).to_be_bytes().into());
+        settings::write(&settings)
+    }
+
+    pub fn in_flash(flash: &mut NandImage) -> Option<StartDisc> {
+        let (new, start) = Self::flags(flash::setting(flash, FLAGS.at)?);
+        flash::set(flash, FLAGS.at, new);
+        Some(start)
+    }
+
+    pub fn of_flash(&self, flash: &mut NandImage) {
+        if let Some(flags) = flash::setting(flash, FLAGS.at) {
+            flash::set(flash, FLAGS.at, self.kept(flags));
+        }
+    }
+}
+
+fn be(value: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(value.try_into().ok()?))
 }
 
 const LANGUAGES: [(u8, &str); 16] = [
@@ -432,6 +482,21 @@ mod tests {
         assert_eq!((now.first_setup, now.wide, now.language), (true, Some(true), Some(3)));
         assert_eq!(kept(&file)[&(3, 0xC)], [0, 0, 0x21, 0x0A], "the whole setup, not its last page alone");
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn starting_the_disc_once_does_not_change_what_was_chosen() {
+        let with = |flags: u32| -> Settings { [((3, 0xC), flags.to_be_bytes().into()), ((3, 9), vec![0, 0, 0, 3])].into() };
+        for (chosen, given) in [(0x40, 0x2040), (0x2040, 0x2040), (0x2_0040, 0x2040)] {
+            let mut settings = with(chosen);
+            let start = StartDisc::in_update(&mut settings).unwrap();
+            assert_eq!(settings, with(given));
+            let saved = |flags| settings::read(&start.of_update(settings::write(&with(flags)))).0;
+            assert_eq!(saved(given | 8), with(chosen | 8), "with what else has changed");
+            assert_eq!([saved(0x40), saved(0x2_0040)], [with(0x40), with(0x2_0040)], "chosen in the dashboard meanwhile");
+        }
+        assert!(StartDisc::in_update(&mut Settings::new()).is_some());
+        assert!(StartDisc::in_update(&mut [((3, 0xC), vec![1])].into()).is_none());
     }
 
     #[test]

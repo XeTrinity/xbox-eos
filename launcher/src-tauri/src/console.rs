@@ -125,7 +125,7 @@ impl Console {
         c.arg(ARGUMENT).arg("--remote").arg("--user").arg(home);
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(d) = &disc {
-            c.arg("--disc").arg(d);
+            c.arg("--play").arg("--disc").arg(d);
         }
         let mut child = c.spawn().map_err(|e| format!("The console could not be started: {e}"))?;
         let orders = child.stdin.take().expect("it is piped");

@@ -8,6 +8,7 @@ use xe_kernel::{kernel::Kernel, settings::Settings, update::Update};
 use xe_machine::{Machine, Stop, fuses};
 
 use crate::flash::Kept;
+use crate::options::StartDisc;
 use crate::region::Region;
 use crate::swap_in;
 
@@ -101,9 +102,11 @@ impl Updated {
         Ok(Updated { kernel, settings: None, started: false })
     }
 
-    /// Start with these settings. What changes is kept in the file, if there is
-    /// one.
-    pub(crate) fn use_settings(&mut self, settings: Settings, file: Option<&Path>) {
+    /// Start with these settings, and with the disc if `start_disc`. What changes is kept
+    /// in the file, if there is one.
+    pub(crate) fn use_settings(&mut self, mut settings: Settings, start_disc: bool, file: Option<&Path>) {
+        let start = start_disc.then(|| StartDisc::in_update(&mut settings)).flatten();
+        self.kernel.machine.soc.chosen_start = start.map(|s| s.chosen);
         self.kernel.use_settings(settings);
         self.settings = file.map(Into::into);
     }
@@ -118,9 +121,14 @@ impl Updated {
         let stop = self.kernel.run(max, breakpoints);
         if let Some(file) = &self.settings
             && let Some(new) = self.kernel.new_settings()
-            && let Err(e) = swap_in(file, &new)
         {
-            self.kernel.note(e);
+            let new = match self.kernel.machine.soc.chosen_start {
+                Some(chosen) => StartDisc { chosen }.of_update(new),
+                None => new,
+            };
+            if let Err(e) = swap_in(file, &new) {
+                self.kernel.note(e);
+            }
         }
         stop
     }

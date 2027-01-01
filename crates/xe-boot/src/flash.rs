@@ -12,6 +12,7 @@ use xe_nand::files::{BLOCK, Files};
 use xe_nand::image::{PAGE, SPARE, edc_ok};
 use xe_nand::{Keys, Nand, NandHeader, NandImage};
 
+use crate::options::StartDisc;
 use crate::setup::{opens_keyvault, put_aside};
 use crate::{BootConfig, consoles, swap_in};
 
@@ -124,7 +125,11 @@ impl Kept {
     }
 
     pub fn save(&self, soc: &Soc) -> Result<(), String> {
-        self.keep(&soc.nand, &soc.nand_spare)
+        let Some(chosen) = soc.chosen_start else { return self.keep(&soc.nand, &soc.nand_spare) };
+        let spare = Some(soc.nand_spare.clone()).filter(|s| !s.is_empty());
+        let mut flash = NandImage { data: soc.nand.clone(), spare, layout: self.dump.layout, raw_len: self.dump.raw_len };
+        StartDisc { chosen }.of_flash(&mut flash);
+        self.keep(&flash.data, flash.spare.as_deref().unwrap_or_default())
     }
 
     /// Have the console start with this flash from now on.
@@ -252,9 +257,20 @@ const HD: u32 = 1280 << 16 | 720;
 /// there, unless its user has chosen another size. A damaged page stays one that
 /// can be told.
 fn choose_hd(flash: &mut NandImage) {
-    let Some(at) = flash.newest(SETTINGS_KIND).map(|s| s + VGA_SIZE) else { return };
-    if whole(flash, at / PAGE) && NEVER_CHOSEN.contains(&flash.u32_at(at)) {
-        put(flash, at, &HD.to_be_bytes());
+    if setting(flash, VGA_SIZE).is_some_and(|size| NEVER_CHOSEN.contains(&size)) {
+        set(flash, VGA_SIZE, HD);
+    }
+}
+
+/// One of the settings by where it is among them. None if it is damaged or there are none.
+pub(crate) fn setting(flash: &NandImage, at: usize) -> Option<u32> {
+    let at = flash.newest(SETTINGS_KIND)? + at;
+    whole(flash, at / PAGE).then(|| flash.u32_at(at))
+}
+
+pub(crate) fn set(flash: &mut NandImage, at: usize, value: u32) {
+    if let Some(settings) = flash.newest(SETTINGS_KIND) {
+        put(flash, settings + at, &value.to_be_bytes());
     }
 }
 
@@ -397,6 +413,27 @@ mod tests {
             let mut torn = raw();
             torn.data[page * PAGE] = 1;
             assert!(open(torn).is_err_and(|e| e.contains("damaged")));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_console_that_starts_the_disc_once_keeps_what_was_chosen() {
+        const FLAGS: usize = 0x38;
+        let dir = folder("once");
+        for (dump, settings) in [(raw(), (SETTINGS + 4) * PAGE), (emmc(), 0x311 * 0x4000)] {
+            let kept = Kept::of(dump.clone(), Some(&dir.join("settings.bin")));
+            let mut flash = kept.first();
+            let chosen = StartDisc::in_flash(&mut flash).map(|s| s.chosen);
+            let mut soc = Soc::new(flash.data, [0; 12]);
+            soc.chosen_start = chosen;
+            soc.nand_spare = flash.spare.unwrap_or_default();
+            assert_eq!(soc.nand[settings + FLAGS..][..4], [0, 0, 0x20, 0]);
+            assert!(soc.nand_spare.get(settings / PAGE).is_none_or(|s| edc_ok(&soc.nand[settings..][..PAGE], s)));
+            kept.save(&soc).unwrap();
+            let (_, next) = start(dump.clone(), &dir);
+            let first = Kept::of(dump, None).first();
+            assert!(next.nand == first.data && next.nand_spare == first.spare.unwrap_or_default());
         }
         fs::remove_dir_all(dir).unwrap();
     }

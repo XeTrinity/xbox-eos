@@ -165,6 +165,9 @@ pub struct Soc {
     /// The pages of its flash that the console has written or erased since this was
     /// last cleared.
     pub nand_changed: BTreeSet<u32>,
+    /// What the console's settings say about its start, if it was given others to start
+    /// the disc this once. For whoever keeps its settings, also those of a saved state.
+    pub chosen_start: Option<u32>,
     pub code: crate::code::CodeMap,
 }
 
@@ -208,6 +211,7 @@ impl Soc {
             dvd: crate::ata::Port::new(Default::default()),
             nand_spare: Vec::new(),
             nand_changed: BTreeSet::new(),
+            chosen_start: None,
             code: Default::default(),
         };
         s.init_status();
@@ -894,5 +898,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, emmc, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, nand_changed, code,
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, emmc, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, nand_changed, chosen_start, code,
 } skip { strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

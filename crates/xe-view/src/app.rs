@@ -266,6 +266,7 @@ impl App {
         b.cause = self.cause;
         b.trace_len = 0;
         b.disc = self.tray.clone();
+        b.play = o.play;
         b.hdd = self.drive();
         b.usb = self.usb.clone();
         b.hdd_scratch = o.hdd_scratch;
@@ -771,8 +772,8 @@ impl App {
             let at = Rect::from_min_size(pos2(x - TRACK * 0.5 + i as f32 * step, y + 84.0), vec2(step - 3.0, 3.0));
             p.rect_filled(at, 0.0, LINE.lerp_to_gamma(theme::accent(), lit));
         }
-        // The console does not start a disc by itself.
-        if game.is_some() {
+        // Without `play` the console does not start a disc by itself.
+        if game.is_some() && !self.options.play {
             let keys = CONTROLS[0].keys(&self.settings).into_iter().map(key_label).collect::<Vec<_>>().join(" or ");
             let keys = if keys.is_empty() { String::new() } else { format!(" ({keys})") };
             centred(y + 112.0, &format!("When the dashboard is there, press A{keys} to play"), egui::FontId::proportional(13.0), INK);

@@ -29,7 +29,7 @@ USAGE:
                       [--save FILE.state] [--load FILE.state]
                       [--watch PHYS[:LEN]] [--watch-bytes HEX] [--watch-len N]
                       [--hdd FILE] [--usb FILE]... [--hdd-scratch]
-                      [--disc FILE.iso] [--fast-drives]
+                      [--disc FILE.iso [--play]] [--fast-drives]
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       [--frames DIR [--every N]] [--settings FILE]
                       run the NAND boot chain from CB until it stops
@@ -62,6 +62,7 @@ time. Runs from power-on only repeat exactly with the same --rtc.
 --hdd-scratch leaves the files of the drives and of --settings as they are: what
 the console writes lasts until the end of the run (and goes into --save states).
 What it wrote to a USB drive is gone once that is disconnected.
+--play starts the disc at once, whatever the console's own setting says.
 --fast-drives makes the disc and the drives quicker than real ones.
 --settings keeps the console's settings, such as its language, for the next run.
 With a NAND dump they go into a file beside FILE that is for that dump alone, and
@@ -109,7 +110,10 @@ impl Opts {
         let mut flags = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--fast-drives" | "--stray" | "--eject") {
+            if matches!(
+                a.as_str(),
+                "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--fast-drives" | "--play" | "--stray" | "--eject"
+            ) {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -440,6 +444,7 @@ fn boot(o: &Opts) -> Result<(), String> {
         trace_len: o.num("trace", 0)? as usize,
         hdd: o.get("hdd").map(Into::into),
         disc: o.get("disc").map(Into::into),
+        play: o.get("play").is_some(),
         cache: o.get("cache").map(Into::into),
         hdd_scratch: o.get("hdd-scratch").is_some(),
         fast_drives: o.get("fast-drives").is_some(),
