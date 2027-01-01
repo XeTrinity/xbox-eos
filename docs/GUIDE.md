@@ -113,8 +113,8 @@ changed in the other. While the console is on, change them in its dashboard.
 - A game can stutter or miss an object for a few frames the first time it does something.
 - "Faster drives" in the settings makes loading a little shorter, from the next time the console
   starts. No real console has such drives, so turn it off if a game misbehaves.
-- Many games show their name and picture only after they have run once. To choose a cover yourself,
-  right-click the game.
+- The names and pictures are the ones in the games themselves. New games get theirs after a moment, while
+  the console is off. To choose a cover yourself, right-click the game.
 
 ## Drives
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { DrivesPage } from "./drives";
 import { LibraryPage } from "./library";
 import * as native from "./native";
@@ -46,14 +46,26 @@ export function App() {
     if (p.trouble) tell("The settings start afresh", p.trouble);
   }, [tell]);
 
+  // One after the other, so that an older answer never comes last.
+  const lastGames = useRef<Promise<unknown>>(Promise.resolve());
+  const lookAtGames = useCallback(() => {
+    const games = lastGames.current.then(native.library).then(setGames);
+    lastGames.current = games.catch(() => {});
+    return games;
+  }, []);
+
   const look = useCallback(async () => {
     await Promise.all([
       lookAtPrefs(),
       native.running().then(setRunning),
       native.aboutConsole().then(setAbout),
-      native.library().then(setGames),
+      lookAtGames(),
     ]);
-  }, [lookAtPrefs]);
+    const lookInside = async () => {
+      while (await native.lookInside()) await lookAtGames();
+    };
+    lookInside().catch((e) => console.error(e));
+  }, [lookAtPrefs, lookAtGames]);
 
   const attempt = useCallback(
     async (title: string, work: Promise<unknown>) => {

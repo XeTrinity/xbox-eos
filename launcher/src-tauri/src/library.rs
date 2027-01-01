@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -14,6 +15,7 @@ use xe_boot::games::Kind;
 use xe_boot::settings::Settings;
 use xe_boot::shelf::{self, Shelf};
 
+use crate::console::Console;
 use crate::{Home, lock};
 
 /// The games' pictures by a number that stands for what is in them, for the
@@ -67,6 +69,17 @@ pub fn library(home: State<'_, Home>, pictures: State<'_, Pictures>) -> Vec<Game
     let games = games.collect();
     *lock(&pictures.0) = shown;
     games
+}
+
+/// Look into games that nobody has looked into yet, for their names and pictures. Returns
+/// after a while whether there are new ones, and then there may be more. Not while the
+/// console is on, which reads from the same discs.
+#[tauri::command(async)]
+pub fn look_inside(home: State<'_, Home>, console: State<'_, Console>) -> Result<bool, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = lock(&ONE_AT_A_TIME);
+    let mut shelf = Shelf::look(&home.0, &Settings::load(&home.0).0.folders);
+    shelf.look_inside(&home.0, Duration::from_secs(2), || !console.on())
 }
 
 /// `png` is in base64. Without one the game gets its own picture back.

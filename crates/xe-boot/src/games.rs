@@ -4,6 +4,7 @@
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
+use xe_kernel::xex::{Xex, header};
 use xe_machine::disc::Disc;
 use xe_machine::disc_volume::Volume;
 
@@ -79,7 +80,7 @@ fn package_header(p: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
 }
 
 /// The name and picture of a running game, from the resource it has in the
-/// console's memory. On the disc that is encrypted.
+/// console's memory.
 pub fn find_resource(ram: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
     ram.as_chunks::<0x1000>()
         .0
@@ -87,6 +88,23 @@ pub fn find_resource(ram: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
         .enumerate()
         .filter(|(_, page)| page.starts_with(b"XDBF"))
         .find_map(|(n, _)| resource(&ram[n * 0x1000..], title_id))
+}
+
+/// The name and picture a game has for itself, from its program on the disc. Of a large
+/// one that takes a good part of a second. None if it has none. A program that cannot be
+/// read is an error: the image may not be copied to its end yet.
+pub fn look_inside(path: &Path) -> Result<Option<(String, Vec<u8>)>> {
+    const LARGEST: usize = 256 << 20;
+    let Some(mut v) = Volume::open(path)? else { return Ok(None) };
+    let Some(at) = v.find("default.xex")? else { return Ok(None) };
+    let program = Xex::parse(&v.read(at, LARGEST)?).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    Ok(of_program(&program))
+}
+
+fn of_program(x: &Xex) -> Option<(String, Vec<u8>)> {
+    let id = be(&x.header, (x.find(header::EXECUTION)? as usize).checked_add(12)?)?;
+    let (at, _) = x.resource(&format!("{id:08X}"))?;
+    resource(x.image.get(at.checked_sub(x.base)? as usize..)?, id)
 }
 
 fn resource(r: &[u8], title_id: u32) -> Option<(String, Vec<u8>)> {
@@ -344,8 +362,8 @@ mod tests {
         assert_eq!(name("Games/Other Game.iso"), "Other Game");
     }
 
-    #[test]
-    fn a_running_game_is_recognised_by_its_number() {
+    /// What game 0x1234_5678 has about itself in its program.
+    fn about_itself() -> Vec<u8> {
         let text = |t: &str| [&b"XSTR\0\0\0\x01\0\0\0\0\0\x02"[..], &[0, 5, 0, 1, b'x', 0x80, 0, 0, t.len() as u8], t.as_bytes()].concat();
         let head = [&b"XTHD\0\0\0\x01\0\0\0\0"[..], &0x1234_5678u32.to_be_bytes()].concat();
         let parts =
@@ -361,6 +379,49 @@ mod tests {
         }
         r.resize(24 + 8 * 18 + 8, 0);
         r.extend(data);
+        r
+    }
+
+    #[test]
+    fn a_game_has_its_name_and_picture_in_its_program() {
+        let mut x = Xex::default();
+        x.base = 0x8200_0000;
+        x.image = [vec![0; 0x123], about_itself()].concat();
+        x.header = vec![0; 0x80];
+        let words = [
+            (0x14, 2),
+            (0x18, 0x2FF),
+            (0x1C, 0x30),
+            (0x20, header::EXECUTION),
+            (0x24, 0x50),
+            (0x30, 20),
+            (0x3C, 0x8200_0123),
+            (0x40, 0x100),
+            (0x5C, 0x1234_5678),
+        ];
+        for (at, word) in words {
+            x.header[at..at + 4].copy_from_slice(&u32::to_be_bytes(word));
+        }
+        x.header[0x34..0x3C].copy_from_slice(b"12345678");
+        assert_eq!(of_program(&x), Some(("A Game".into(), b"\x89PNG".to_vec())));
+        x.header[0x3C..0x40].fill(0xFF);
+        assert_eq!(of_program(&x), None, "outside of the program");
+        x.header[0x3C..0x40].fill(0);
+        assert_eq!(of_program(&x), None, "in front of it");
+    }
+
+    #[test]
+    fn a_game_that_is_not_copied_to_its_end_is_not_one_without_a_picture() {
+        let path = std::env::temp_dir().join(format!("xe-boot-{}-half.iso", std::process::id()));
+        std::fs::write(&path, image(0, false)).unwrap();
+        let found = look_inside(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(found.is_err());
+    }
+
+    #[test]
+    fn a_running_game_is_recognised_by_its_number() {
+        let r = about_itself();
         let mut ram = vec![0; 0x4000];
         ram[0x1000..0x1004].copy_from_slice(b"XDBF");
         ram[0x2000..0x2000 + r.len()].copy_from_slice(&r);

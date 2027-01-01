@@ -20,6 +20,9 @@ export async function library() {
   for (const g of games) g.picture &&= convertFileSrc(g.picture, "picture");
   return games;
 }
+/** Look for the names and pictures of games that are new here. True if there are some to show, and then
+ * there may be more. */
+export const lookInside = () => invoke<boolean>("look_inside");
 /** Without a picture the game gets its own back. */
 export const setCover = (path: string, png: string | null) => invoke<void>("set_cover", { path, png });
 export const reveal = (path: string) => invoke<void>("reveal", { path });

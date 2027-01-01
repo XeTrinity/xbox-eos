@@ -60,6 +60,7 @@ fn main() {
             drives::pick_drive_folder,
             drives::unlink_drive,
             library::library,
+            library::look_inside,
             library::reveal,
             library::set_cover,
             settings::add_folder,
