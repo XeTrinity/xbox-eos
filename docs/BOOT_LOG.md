@@ -204,6 +204,10 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   `--blind` from the start leaves the test images out, which gives E74 too.
 - **Gamma table.** The kernel polls bit 1 of 0x64A0 after starting a table
   fill.
+- **Line on screen.** 0x6530 counts from the first line shown, on through the
+  dark ones. Direct3D's raster status, which is part of each game, reads it,
+  and games wait for the next picture with that. Inferred from its code, which
+  takes lines from the height in 0x6584 on as dark.
 - **Tiled rendering.** The animation renders 1280x720 with 4 samples in
   three bands. EVENT_WRITE_EXT is packet 0x5A; the CPU reads the screen
   extents it stores to decide which draws each band needs, so without it

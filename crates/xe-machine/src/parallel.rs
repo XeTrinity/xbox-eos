@@ -405,7 +405,9 @@ impl Bus for Port<'_, '_> {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
         let Some(at) = self.ram(addr, buf.len()) else {
             let mut d = self.devices();
+            d.gpu.display.ahead = self.round.free.as_ref().map_or(0, Free::now);
             let r = d.read(addr, buf);
+            d.gpu.display.ahead = 0;
             self.round.free.iter().for_each(|f| f.used(&d));
             let (line, stale) = (d.iic.line(self.id), !d.code.stale.is_empty());
             drop(d);
@@ -1017,7 +1019,10 @@ impl Machine {
         // they wait for may be this.
         let beside = room && !idle && self.soc.gpu.can_go_beside();
         let commands = Instant::now();
+        // The display only gets to know of this round's time further down.
+        self.soc.gpu.display.ahead = ticks.unwrap_or(0);
         self.soc.gpu_catch_up(beside);
+        self.soc.gpu.display.ahead = 0;
         self.load.commands += nanos(note(Track::Commands, "Runs commands", commands));
         let mut stop = None;
         for o in outcomes {

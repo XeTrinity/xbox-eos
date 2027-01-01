@@ -402,6 +402,7 @@ impl Gpu {
                 self.regs[r as usize] | if crtc & 0x0100_0000 != 0 { 2 } else { 0 }
             }
             display::INT_STATUS => self.display.status(),
+            display::V_COUNTER => self.display.shown(&self.regs),
             // The gamma table fills itself at once: bit 1 is "done".
             reg::LUT_AUTOFILL => (self.regs[r as usize] & 1) * 3,
             reg::EDRAM_DATA => match self.regs[reg::EDRAM_READ as usize] {
@@ -774,6 +775,13 @@ impl Gpu {
         }
     }
 
+    fn register(&self, r: u32) -> u32 {
+        match r & 0x7FFF {
+            display::V_COUNTER => self.display.shown(&self.regs),
+            r => self.regs[r as usize],
+        }
+    }
+
     /// Compare for the wait/conditional packets. Low three bits of `info`
     /// pick the function; bit 4 selects memory (else a register).
     fn poll(&mut self, info: u32, addr: u32, reference: u32, mask: u32, ram: &mut [u8]) -> bool {
@@ -781,7 +789,7 @@ impl Gpu {
             self.before_read(addr, 1, ram);
             rd_swapped(ram, addr)
         } else {
-            self.regs.get((addr & 0x7FFF) as usize).copied().unwrap_or(0)
+            self.register(addr)
         } & mask;
         match info & 7 {
             0 => true,
@@ -890,7 +898,7 @@ impl Gpu {
                 return self.poll(at(0), at(1), at(2), at(3), ram);
             }
             op::WAIT_REG_EQ | op::WAIT_REG_GTE => {
-                let v = self.regs.get((at(0) & 0x7FFF) as usize).copied().unwrap_or(0) & at(2);
+                let v = self.register(at(0)) & at(2);
                 return if opc == op::WAIT_REG_EQ { v == at(1) } else { v >= at(1) };
             }
             op::REG_RMW => {
@@ -918,8 +926,7 @@ impl Gpu {
                 }
             }
             op::REG_TO_MEM => {
-                let v = self.regs.get((at(0) & 0x7FFF) as usize).copied().unwrap_or(0);
-                self.store(at(1), v, ram);
+                self.store(at(1), self.register(at(0)), ram);
             }
             op::EVENT_WRITE => {}
             op::EVENT_WRITE_SHD => {
@@ -1264,5 +1271,23 @@ mod tests {
         g.run(&mut ram);
         assert!(!g.stalled);
         assert_eq!(g.regs[reg::CP_RB_RPTR as usize], 6);
+    }
+
+    #[test]
+    fn packets_see_the_line_on_screen() {
+        let mut ram = vec![0u8; 0x10000];
+        let mut g = ring(&mut ram, 6);
+        g.write(BASE + 4 * display::V_TOTAL as u64, 749, &mut ram);
+        g.write(BASE + 4 * display::V_BLANK as u64, 25 << 16 | 745, &mut ram);
+        let wait = [0xC000_0000 | 4 << 16 | (op::WAIT_REG_MEM as u32) << 8, 5, display::V_COUNTER, 720, u32::MAX, 10];
+        let store = [0xC000_0000 | 1 << 16 | (op::REG_TO_MEM as u32) << 8, display::V_COUNTER, 0x5002];
+        // Scan-out begins among the dark lines.
+        g.display_tick(display::FRAME / 2);
+        submit(&mut g, &mut ram, 0, &[&wait[..], &store].concat());
+        assert!(g.stalled, "line {}", g.display.shown(&g.regs));
+        g.display_tick(display::FRAME / 2 - 1);
+        g.run(&mut ram);
+        assert!(!g.stalled);
+        assert!((720..750).contains(&rd(&ram, 0x5000)), "{}", rd(&ram, 0x5000));
     }
 }
