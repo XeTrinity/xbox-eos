@@ -47,7 +47,7 @@ and open it. Windows may warn about it, because the program is not signed. You c
 
 1. **Set up your console** on the console setup page. Either press "Download from Microsoft", and you
    are done. Or choose "My own console" and drop its files there. You need a
-   NAND backup, the fuses and the 1BL key, and for games the security value:
+   NAND backup, the CPU key and the 1BL key, and for games the security value:
    [where to get them](docs/KEYS.md). The page says if something is missing.
 2. **Press Turn on**, at the bottom left, to start the console. Plug in a gamepad, or use the keyboard:
    arrow keys to move, Enter for A, Backspace for B.

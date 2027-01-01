@@ -11,10 +11,15 @@ use tauri_plugin_dialog::DialogExt;
 use xe_boot::about::About;
 use xe_boot::settings::Settings;
 use xe_boot::setup::{self, Collection};
-use xe_boot::{BootConfig, drives};
+use xe_boot::{BootConfig, drives, flash};
 
 use crate::console::Console;
 use crate::{Home, lock};
+
+/// The console with a NAND dump, whether or not it is the one to start.
+pub fn own_console(home: &Path) -> BootConfig {
+    BootConfig::chosen(home, &Settings { update: None, ..Settings::default() })
+}
 
 #[derive(Default)]
 pub struct Files(Mutex<Brought>);
@@ -51,7 +56,7 @@ pub struct Setup {
     unsaved: bool,
     about: Option<About>,
     nand: Need,
-    fuses: Need,
+    cpu_key: Need,
     onebl: Need,
     security_value: Need,
     warnings: Vec<String>,
@@ -62,13 +67,15 @@ impl Setup {
     fn of(b: &Brought, home: &Path) -> Setup {
         let c = &b.all;
         let v = c.verdict();
+        let files = own_console(home);
+        let in_place = !b.unsaved && files.complete();
         Setup {
             ready: v.ready(),
-            in_place: !b.unsaved && BootConfig::in_folder(home).complete(),
+            in_place,
             unsaved: b.unsaved,
-            about: c.about(&v),
+            about: if in_place { About::of_files(&files) } else { c.about(&v) },
             nand: v.nand.into(),
-            fuses: v.fuses.into(),
+            cpu_key: v.cpu_key.into(),
             onebl: v.onebl.into(),
             security_value: v.security_value.into(),
             warnings: v.warnings,
@@ -106,10 +113,11 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
     Ok(Taken { setup: Setup::of(&b, home), saved: Some(news), trouble: drives::make_first(home).err() })
 }
 
-type Stamps = [(PathBuf, Option<SystemTime>); 3];
+type Stamps = [(PathBuf, Option<SystemTime>); 4];
 
 /// The console the user has chosen. The files of one with a NAND dump are looked at
-/// once for as long as they stay the same.
+/// once for as long as they stay the same. What it changes itself, as with a system
+/// update, is in a new file of the folder each time, which the folder's own time tells.
 #[derive(Default)]
 pub struct Known(Mutex<Option<(Stamps, Option<About>)>>);
 
@@ -120,14 +128,14 @@ impl Known {
         if let Some(dashboard) = s.update {
             return b.complete().then(|| About::of_update(dashboard));
         }
-        let files = [b.nand, b.keys, b.fuses].map(|p| {
+        let files = [&b.nand, &b.keys, &b.fuses, home].map(|p| {
             let changed = p.metadata().and_then(|m| m.modified()).ok();
-            (p, changed)
+            (p.to_path_buf(), changed)
         });
         let mut known = lock(&self.0);
         match &*known {
             Some((then, about)) if *then == files => about.clone(),
-            _ => known.insert((files, About::in_folder(home))).1.clone(),
+            _ => known.insert((files, About::of_files(&b))).1.clone(),
         }
     }
 
@@ -145,6 +153,12 @@ pub fn about_console(home: State<'_, Home>, known: State<'_, Known>) -> Option<A
 pub fn unlink_console(home: State<'_, Home>, console: State<'_, Console>, files: State<'_, Files>) -> Result<Setup, String> {
     console.while_off(|| setup::unlink(&home.0))?;
     Ok(console_files(home, files, true))
+}
+
+/// Go back to the console as it is in the NAND dump.
+#[tauri::command(async)]
+pub fn reset_console(home: State<'_, Home>, console: State<'_, Console>) -> Result<(), String> {
+    console.while_off(|| flash::forget(&own_console(&home.0)))
 }
 
 /// What there is so far: what the user has brought, or with `afresh` only what

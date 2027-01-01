@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 
+use crate::hle::CHIP_READY;
+
 pub const BASE: u64 = 0x200_EA00_1000;
 pub const TX_DATA: u64 = BASE + 0x80;
 pub const TX_STATUS: u64 = BASE + 0x84;
@@ -31,6 +33,22 @@ pub const EJECT_BUTTON: u8 = 0x12;
 /// The kernel takes this for a VGA cable (observed). With HDMI, the other one
 /// tried with a picture of up to 1080 lines, it does not start.
 const VGA_CABLE: u8 = 0x5B;
+
+/// Pins beside the SMC. Writing 1 to the first makes a pin an output (libxenon), and
+/// the others put outputs high, put them low and tell how pins are.
+const PINS_OUT: u64 = 0x200_EA00_1020;
+const PINS_SET: u64 = 0x200_EA00_1034;
+const PINS_CLEAR: u64 = 0x200_EA00_1038;
+const PINS: u64 = 0x200_EA00_1040;
+
+/// Versions of the video chip, in its register [`VIDEO_VERSION`]. libxenon tells
+/// a Corona from a Trinity by it. Of the 32 bits only 0 to 3 and 16 to 19 are
+/// known: a system update has them in a table for each board (observed, 17559).
+pub mod video {
+    pub const TRINITY: u32 = 0x1_0001;
+    pub const CORONA: u32 = 0x2_0003;
+}
+const VIDEO_VERSION: u8 = 0xFE;
 
 /// The power LED is to be off, whatever the SMC would show (libxenon).
 const LED_OFF: u8 = 3;
@@ -116,6 +134,10 @@ pub struct Smc {
     clock: Option<u64>,
     /// What turned the console on, if not the power button.
     pub cause: Option<u8>,
+    /// The version of the video chip, one of [`video`].
+    pub video: u32,
+    pins_out: u32,
+    pins_high: u32,
 }
 
 /// Where the clock counts from: 2001-11-15 00:00 UTC, in Unix milliseconds.
@@ -126,17 +148,19 @@ const CLOCK_MAX: u64 = (1 << 40) - 1;
 
 impl Smc {
     pub fn handles(addr: u64) -> bool {
-        matches!(addr, TX_DATA | TX_STATUS | RX_DATA | RX_STATUS | INT_STATUS | INT_ACK)
+        matches!(addr, TX_DATA | RX_DATA) || Smc::is_status(addr)
     }
 
     pub fn is_status(addr: u64) -> bool {
-        matches!(addr, TX_STATUS | RX_STATUS | INT_STATUS | INT_ACK)
+        matches!(addr, TX_STATUS | RX_STATUS | INT_STATUS | INT_ACK | PINS_OUT | PINS_SET | PINS_CLEAR | PINS)
     }
 
     pub fn read32(&mut self, addr: u64) -> u32 {
         match addr {
             TX_STATUS => READY,
             INT_STATUS => self.int_status,
+            PINS_OUT => self.pins_out,
+            PINS => self.pins_out & self.pins_high | !self.pins_out & CHIP_READY,
             RX_STATUS => {
                 if self.rx.is_empty() {
                     0
@@ -173,6 +197,9 @@ impl Smc {
                 }
             }
             TX_DATA => self.tx.extend_from_slice(&v.to_be_bytes()),
+            PINS_OUT => self.pins_out = v,
+            PINS_SET => self.pins_high |= v,
+            PINS_CLEAR => self.pins_high &= !v,
             INT_ACK => {
                 self.int_status &= !v;
                 if self.more && self.int_status & INT_REPLY == 0 {
@@ -261,6 +288,13 @@ impl Smc {
             0x07 => self.reply(&[0x07, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D, 0x00, 0x2D]),
             0x0A => self.reply(&[0x0A, self.tray.state]),
             0x0F => self.reply(&[0x0F, VGA_CABLE]),
+            // Reading a register of the video chip (libxenon's
+            // `xenon_smc_ana_read`). The rest only say that it went well.
+            0x11 if msg[1..4] == [0x10, 5, 0xF0] && msg[6] == VIDEO_VERSION => {
+                let mut r = [0x11, 0, 0, 0, 0, 0, 0, 0];
+                r[4..].copy_from_slice(&self.video.to_le_bytes());
+                self.reply(&r)
+            }
             0x11 => self.reply(&[0x11, 0x00]),
             0x12 => self.reply(&[0x12, 0x41, 0x02, 0x03]),
             0x16 => self.reply(&[0x16, 0x0F]),
@@ -289,7 +323,24 @@ impl Smc {
 }
 
 xe_state::state!(SmcMessage { to_smc, bytes });
-xe_state::state!(Smc { tx, tx_open, rx, rx_pos, rx_open, log, power, int_status, irq_request, more, tray, clock, cause });
+xe_state::state!(Smc {
+    tx,
+    tx_open,
+    rx,
+    rx_pos,
+    rx_open,
+    log,
+    power,
+    int_status,
+    irq_request,
+    more,
+    tray,
+    clock,
+    cause,
+    video,
+    pins_out,
+    pins_high
+});
 
 #[cfg(test)]
 mod tests {
@@ -338,6 +389,27 @@ mod tests {
             send(&mut s, q);
             assert_eq!(recv(&mut s).unwrap()[..2], [0x01, reason]);
         }
+    }
+
+    #[test]
+    fn tells_the_version_of_the_video_chip() {
+        let mut s = Smc { video: video::CORONA, ..Default::default() };
+        for (register, answer) in [(VIDEO_VERSION, [3, 0, 2, 0]), (0, [0; 4])] {
+            send(&mut s, [0x11, 0x10, 5, 0xF0, 0, 0xF0, register, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(recv(&mut s).unwrap()[..8], [[0x11, 0, 0, 0], answer].concat());
+        }
+    }
+
+    #[test]
+    fn a_pin_reads_as_what_the_console_puts_on_it() {
+        let mut s = Smc::default();
+        s.write32(PINS_SET, 0x40C0);
+        assert_eq!(s.read32(PINS), CHIP_READY, "none is an output yet");
+        s.write32(PINS_OUT, 0x40F0);
+        assert_eq!([s.read32(PINS), s.read32(PINS_OUT)], [0x40C0 | CHIP_READY, 0x40F0]);
+        s.write32(PINS_CLEAR, 0x4000);
+        s.write32(PINS_SET, 0x10);
+        assert_eq!(s.read32(PINS), 0xD0 | CHIP_READY);
     }
 
     #[test]

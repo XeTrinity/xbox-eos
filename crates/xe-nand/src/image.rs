@@ -1,11 +1,16 @@
 //! Raw NAND images: spare-area detection, EDC checks, and the logical
 //! (spare-stripped) view everything else reads from.
 
+use xe_crypto::sha1;
+
 pub const PAGE: usize = 0x200;
 pub const SPARE: usize = 0x10;
 pub const RAW_PAGE: usize = PAGE + SPARE;
 
 const EMMC_SYSTEM: usize = 48 << 20;
+pub(crate) const EMMC_TABLES: [usize; 2] = [0x2FE_8000, 0x2FE_C000];
+/// Where one of its tables has the first block number.
+const EMMC_BLOCKS: usize = 0x1C;
 
 /// How the 16 spare bytes of each page are laid out. Differs by flash
 /// controller and chip generation.
@@ -33,6 +38,20 @@ impl SpareLayout {
             SpareLayout::SmallBlock => (((s[1] & 0xF) as u16) << 8) | s[0] as u16,
             SpareLayout::BigOnSmall | SpareLayout::BigBlock => (((s[2] & 0xF) as u16) << 8) | s[1] as u16,
         }
+    }
+
+    /// The spare bytes of a page in a block with part of a file, or of a program
+    /// that starts the console, without the EDC.
+    fn plain(self, block: u16) -> [u8; SPARE] {
+        let mut s = [0; SPARE];
+        let (id, good) = match self {
+            SpareLayout::SmallBlock => (0, 5),
+            SpareLayout::BigOnSmall => (1, 5),
+            SpareLayout::BigBlock => (1, 0),
+        };
+        s[id..id + 2].copy_from_slice(&block.to_le_bytes());
+        s[good] = 0xFF;
+        s
     }
 
     /// The bad-block marker byte (0xFF means good).
@@ -99,6 +118,7 @@ pub struct EdcReport {
 }
 
 /// A loaded NAND image.
+#[derive(Clone)]
 pub struct NandImage {
     /// Logical contents with spare data removed.
     pub data: Vec<u8>,
@@ -198,6 +218,55 @@ impl NandImage {
             }
         }
         self.data
+    }
+
+    /// Where the newest copy is of what raw NAND calls block type `kind`: 0x30 is
+    /// the list of files, 0x31 the settings. Of the settings a block has several
+    /// copies, of 0x800 bytes each.
+    pub fn newest(&self, kind: u8) -> Option<usize> {
+        if let Some(spare) = &self.spare {
+            // The names are free60's: FsSequence, from its lowest byte.
+            let first = if self.layout? == SpareLayout::SmallBlock { 2 } else { 0 };
+            let sequence = |s: &[u8; SPARE]| [6, 4, 3, first].map(|i| s[i]);
+            let copies = spare.iter().enumerate().step_by(0x800 / PAGE).filter(|(_, s)| s[0xC] & 0x3F == kind);
+            return copies.max_by_key(|&(p, s)| (sequence(s), p)).map(|(p, _)| p * PAGE);
+        }
+        let newest = self.emmc_tables().max_by_key(|t| u32::from_be_bytes(t[0x18..0x1C].try_into().unwrap()))?;
+        let at = EMMC_BLOCKS + 4 * (kind as usize).checked_sub(0x30)?;
+        let block = u16::from_be_bytes(*newest.get(at..)?.first_chunk()?);
+        (block != 0).then_some(block as usize * 0x4000)
+    }
+
+    /// On eMMC one of two tables tells, by turns: a SHA-1 of the rest of it, a
+    /// version at 0x18, then block and size of what raw NAND calls type 0x30,
+    /// 0x31 and so on. These are the ones that are not damaged.
+    fn emmc_tables(&self) -> impl Iterator<Item = &[u8]> {
+        let tables = EMMC_TABLES.into_iter().filter_map(|t| self.data.get(t..t + PAGE));
+        tables.filter(|t| sha1(&[&t[0x14..]]) == t[..0x14])
+    }
+
+    /// Write a block of 0x4000 bytes as one that has part of a file or an update slot,
+    /// with zeros behind `data`.
+    pub fn write_block(&mut self, block: usize, data: &[u8]) {
+        for i in 0..0x4000 / PAGE {
+            let page = block * (0x4000 / PAGE) + i;
+            if let (Some(spare), Some(layout)) = (&mut self.spare, self.layout) {
+                spare[page] = layout.plain(block as u16);
+            }
+            let mut whole = [0; PAGE];
+            let part = data.get(i * PAGE..).unwrap_or_default();
+            let len = part.len().min(PAGE);
+            whole[..len].copy_from_slice(&part[..len]);
+            self.write_page(page, &whole);
+        }
+    }
+
+    /// Write a page and leave what its spare bytes say about it.
+    pub fn write_page(&mut self, page: usize, data: &[u8; PAGE]) {
+        self.data[page * PAGE..][..PAGE].copy_from_slice(data);
+        if let Some(spare) = self.spare.as_mut().and_then(|s| s.get_mut(page)) {
+            fix_edc(data, spare);
+        }
     }
 
     pub fn slice(&self, off: usize, len: usize) -> Result<&[u8], String> {

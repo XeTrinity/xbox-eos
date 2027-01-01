@@ -17,6 +17,9 @@ whatever writes it. What a maintainer asks for wins over them.
 - **Two ways to start, both kept.** From the user's own NAND files, which run the console's
   whole boot chain, and from Microsoft's system update with our own kernel
   (`crates/xe-kernel`), which needs no console. Do not break or drop one for the other.
+- **A NAND is the user's own console.** It runs as it is: the emulator does not update it, patch
+  it or offer another dashboard for it. What the console itself writes is kept in a file of its
+  own. Choosing a dashboard is for Microsoft's system update.
 - **Modified consoles and homebrew are supported,** and that is to grow: images for a glitch
   chip (RGH), XeLL, unsigned programs. Loading mods and playing together over a network are
   planned. Do not build anything that shuts them out.

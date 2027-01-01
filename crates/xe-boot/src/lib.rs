@@ -9,7 +9,7 @@ pub mod cache;
 pub mod console;
 pub mod controls;
 pub mod drives;
-mod flash;
+pub mod flash;
 pub mod games;
 pub mod options;
 pub mod region;
@@ -21,13 +21,13 @@ pub mod versions;
 mod zone;
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use xe_kernel::update::Update;
 use xe_machine::disk_image::{DiskImage, Kind};
-use xe_machine::{Machine, Soc, disc::Disc, fuses, usb::DISKS};
-use xe_nand::{Keys, Nand, NandImage};
+use xe_machine::{Machine, Soc, disc::Disc, fuses, smc::video, usb::DISKS};
+use xe_nand::{Keys, NandImage};
 
 use about::About;
 use console::{Console, Dumped, Updated};
@@ -39,6 +39,9 @@ use versions::Used;
 pub struct BootConfig {
     pub nand: PathBuf,
     pub keys: PathBuf,
+    /// A listing of the console's fuses, for the CPU key in it if the keys have
+    /// none, or one that is not of this console. The rows a console starts with
+    /// come from [`fuses::make`].
     pub fuses: PathBuf,
     /// Microsoft's system update, to start with our own kernel from that. Of
     /// the NAND dump, which can be of any console, only the fonts are used
@@ -48,7 +51,8 @@ pub struct BootConfig {
     /// keeps its own region, which a stock image has signed with the CPU key.
     pub region: region::Region,
     /// A file that keeps the console's settings. With a NAND dump it is one
-    /// beside it, whose name also has an ID of the dump.
+    /// beside it, whose name also has an ID of the dump, and system updates that
+    /// the console installs are kept there too.
     pub settings: Option<PathBuf>,
     /// The user's folder, where it is kept which dashboard used a drive last.
     pub home: Option<PathBuf>,
@@ -117,7 +121,27 @@ impl BootConfig {
         if let Some(update) = &self.update {
             return update.exists();
         }
-        self.nand.exists() && self.fuses.exists() && load_keys(&self.keys).is_ok_and(|k| k.onebl.is_some())
+        self.nand.exists() && self.console_keys().is_ok_and(|k| k.onebl.is_some() && k.cpu.is_some())
+    }
+
+    /// The keys for the NAND dump. The fuse listing is only looked at if the
+    /// CPU key is not among them.
+    pub fn console_keys(&self) -> Result<Keys, String> {
+        let mut keys = load_keys(&self.keys)?;
+        if keys.cpu.is_none() {
+            keys.cpu = self.listed_cpu_key()?;
+        }
+        Ok(keys)
+    }
+
+    /// The CPU key in the fuse listing, if there is one.
+    fn listed_cpu_key(&self) -> Result<Option<[u8; 16]>, String> {
+        if !self.fuses.exists() {
+            return Ok(None);
+        }
+        let named = |e: String| format!("{}: {e}", self.fuses.display());
+        let listing = std::fs::read_to_string(&self.fuses).map_err(|e| named(e.to_string()))?;
+        Ok(Some(fuses::cpu_key(&fuses::parse(&listing).map_err(named)?)))
     }
 
     /// The console the user has chosen to start: the one whose files are in
@@ -149,7 +173,8 @@ impl BootConfig {
 pub struct Prepared {
     pub machine: Console,
     pub notes: Vec<String>,
-    /// What the change from another dashboard does to the user's drives.
+    /// What the user has to know although the console starts, such as what the change
+    /// from another dashboard does to their drives.
     pub warnings: Vec<String>,
     pub used: Used,
     /// e.g. "CB 13181 / CB 13181 / CD 13181 / CF 17511".
@@ -215,7 +240,7 @@ pub fn prepare(cfg: &BootConfig) -> Result<Prepared, String> {
     p.machine.trace_len = cfg.trace_len;
     p.machine.code_cache = cfg.cache.clone();
     // It cannot look into drives that the console has.
-    p.warnings = before_start(cfg, p.used);
+    p.warnings.extend(before_start(cfg, p.used));
     connect(cfg, &mut p.machine.soc, &mut p.notes)?;
     remember(cfg, p.used, &mut p.notes);
     Ok(p)
@@ -243,10 +268,18 @@ pub fn plugged(cfg: &BootConfig, used: Used, drive: &Path, notes: &mut Vec<Strin
     warnings
 }
 
-/// Write a file anew. If that fails, the old one stays as it was.
+/// Write a file anew. If that fails, the old one stays as it was. It is on the drive
+/// before it takes the place of the old one: a computer that loses power has one or the
+/// other, whole.
 fn swap_in(file: &Path, bytes: &[u8]) -> Result<(), String> {
     let new = file.with_extension("new");
-    std::fs::write(&new, bytes).and_then(|()| std::fs::rename(&new, file)).map_err(|e| format!("{}: {e}", file.display()))
+    let write = || {
+        let mut f = File::create(&new)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&new, file)
+    };
+    write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
 }
 
 /// The time at power-on.
@@ -298,37 +331,34 @@ fn from_update(cfg: &BootConfig, update: &Path) -> Result<Prepared, String> {
 
 /// A machine positioned at the first instruction of CB.
 fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
-    let keys = load_keys(&cfg.keys)?;
-    let raw = std::fs::read(&cfg.nand).map_err(|e| format!("{}: {e}", cfg.nand.display()))?;
-    let n = Nand::open(raw, &keys)?;
-    let rows = fuses::parse(&std::fs::read_to_string(&cfg.fuses).map_err(|e| format!("{}: {e}", cfg.fuses.display()))?)?;
+    let flash::Opened { nand: n, keys, mut kept, damaged } = flash::open(cfg)?;
+    let cpu = keys.cpu.ok_or("need cpu_key in keys.toml")?;
     let mut notes = Vec::new();
-    if let Some(cpu) = keys.cpu
-        && fuses::cpu_key(&rows) != cpu
-    {
-        notes.push("warning: the CPU key in the fuses does not match keys.toml".into());
+    if cfg.hdd_scratch {
+        kept.stop();
+    } else if damaged {
+        kept.put_aside()?;
     }
     let cb = n.chain.loaders.first().ok_or("no CB in this NAND")?;
     let dec = cb.decrypted.as_ref().ok_or("CB is not decrypted (need onebl_key in keys.toml)")?;
-    let chain = n
-        .chain
-        .in_use(fuses::updates(&rows))
-        .iter()
-        .map(|l| format!("{} {}", l.header.name(), l.header.build))
-        .collect::<Vec<_>>()
-        .join(" / ");
-    let used = Used { dashboard: About::of(&n, Some(&rows)).dashboard, backup: true };
+    let rows = fuses::make(&cpu, n.chain.newest_accepted().unwrap_or(1), n.burned_updates(&cpu));
+    let chain = n.chain.in_use().iter().map(|l| format!("{} {}", l.header.name(), l.header.build)).collect::<Vec<_>>().join(" / ");
+    let used = Used { dashboard: About::of(&n).dashboard, backup: true };
 
-    let mut soc = Soc::new(n.image.data.clone(), rows);
+    let emmc = n.image.is_emmc();
+    let mut soc = Soc::new(n.image.data, rows);
+    soc.nand_spare = n.image.spare.unwrap_or_default();
     soc.strict = cfg.strict;
-    if n.image.is_emmc() {
+    if emmc {
         soc.fit_emmc();
         notes.push("flash: eMMC".into());
     }
     soc.smc.set_clock(power_on(cfg));
-    if let Some(sp) = &n.image.spare {
-        soc.nand_spare = sp.clone();
-    }
+    soc.smc.video = match about::board(&n.chain) {
+        Some("Trinity") => video::TRINITY,
+        Some("Corona") => video::CORONA,
+        _ => 0,
+    };
     match keys.security_value {
         Some(v) => soc.security_value = v,
         None => notes.push("no security_value in keys.toml: games cannot be decrypted (see docs/KEYS.md)".into()),
@@ -339,12 +369,11 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
             soc.dvd.unit.inquiry = i;
         }
         soc.dvd.unit.key = kv.key(DVD_KEY);
-        soc.dvd.unit.answers = keys.cpu.and_then(|k| xe_machine::dvd_auth::find_answers(&n.image.data, &k)).unwrap_or_default();
+        soc.dvd.unit.answers = xe_machine::dvd_auth::find_answers(&soc.nand, &cpu).unwrap_or_default();
         let pair = |at: [usize; 2]| Some([kv.key(at[0])?, kv.key(at[1])?]);
         soc.usb.pad.security.keys =
             pair(DEVICE_KEYS).zip(pair(WIRED_CONTROLLER_KEYS)).map(|(shared, wired)| xe_machine::xsm3::Keys { shared, wired });
     }
-    let kept = flash::Kept::start(n.image, &n.header, cfg.settings.as_deref(), !cfg.hdd_scratch, &mut soc, &mut notes)?;
     let mut m = Machine::new(soc);
     let next = (cb.offset as u64 + cb.header.size as u64 + 15) & !15;
     let key = cb.key.ok_or("CB has no key")?;
@@ -353,7 +382,11 @@ fn from_nand(cfg: &BootConfig) -> Result<Prepared, String> {
     xe_machine::hle::glitch_cb_b_check(&mut m, dec);
     xe_machine::hle_1bl(&mut m, dec, &key, cb.header.entry, next)?;
     notes.push(format!("1BL (HLE): {} {} placed in SRAM, entry {:#x}", cb.header.name(), cb.header.build, m.cpus[0].pc));
-    Ok(Prepared { machine: Console::Nand(Box::new(Dumped::new(m, kept))), notes, warnings: Vec::new(), used, chain })
+    let mut warnings = Vec::new();
+    if damaged {
+        warnings.push("What your console has saved is damaged. It started as in your NAND backup.".into());
+    }
+    Ok(Prepared { machine: Console::Nand(Box::new(Dumped::new(m, kept))), notes, warnings, used, chain })
 }
 
 /// Connect the drives and put the disc in.

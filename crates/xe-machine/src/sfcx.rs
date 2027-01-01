@@ -9,6 +9,8 @@
 //! blocks would need the block ids in the spare area honoured). Physical
 //! reads return the page plus its 16 spare bytes.
 
+use std::collections::BTreeSet;
+
 use crate::dma::Dma;
 
 pub const BASE: u64 = 0x200_EA00_C000;
@@ -106,8 +108,8 @@ impl Default for Sfcx {
 pub struct Flash<'a> {
     pub data: &'a mut [u8],
     pub spare: &'a mut [[u8; SPARE]],
-    /// Set by every write and erase.
-    pub changed: &'a mut bool,
+    /// Every page written or erased is added.
+    pub changed: &'a mut BTreeSet<u32>,
 }
 
 impl Flash<'_> {
@@ -133,7 +135,7 @@ impl Flash<'_> {
         if let Some(old) = self.spare.get_mut(page) {
             old.iter_mut().zip(spare).for_each(|(o, n)| *o &= n);
         }
-        *self.changed = true;
+        self.changed.insert(page as u32);
         true
     }
 
@@ -145,7 +147,7 @@ impl Flash<'_> {
         if let Some(spare) = self.spare.get_mut(first..first + PAGES) {
             spare.fill([0xFF; SPARE]);
         }
-        *self.changed = true;
+        self.changed.extend(first as u32..(first + PAGES) as u32);
         true
     }
 }
@@ -297,7 +299,7 @@ mod tests {
         let mut data = vec![0u8; PAGE * 4];
         data[PAGE..PAGE + 4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         let mut spare = vec![[0x11u8; SPARE]; 4];
-        let mut flash = Flash { data: &mut data, spare: &mut spare, changed: &mut false };
+        let mut flash = Flash { data: &mut data, spare: &mut spare, changed: &mut BTreeSet::new() };
         let mut ram = vec![0u8; 0x10000];
         let mut s = Sfcx::default();
         s.write(BASE + ADDRESS, PAGE as u32, &mut flash, &mut ram);
@@ -322,7 +324,7 @@ mod tests {
     fn a_block_can_be_erased_and_written_anew() {
         let mut data = vec![0x0F; 3 * PAGES * PAGE];
         let mut spare = vec![[0x22; SPARE]; 3 * PAGES];
-        let mut changed = false;
+        let mut changed = BTreeSet::new();
         let mut ram = vec![0u8; 0x4000];
         ram[0x1000..0x1000 + 2 * PAGE].fill(0x3C);
         ram[0x3000..0x3000 + 2 * SPARE].fill(0x77);
@@ -350,6 +352,6 @@ mod tests {
         let seen = [0, 1, 2, 3, PAGES, PAGES + 1, PAGES + 2, PAGES + 3, 2 * PAGES].map(|p| (data[p * PAGE], spare[p][0]));
         let (old, over, erased, new) = ((0x0F, 0x22), (0x0C, 0x22), (0xFF, 0xFF), (0x3C, 0x77));
         assert_eq!(seen, [old, over, over, old, erased, new, new, erased, old]);
-        assert!(changed);
+        assert!(changed.into_iter().eq([1, 2].into_iter().chain(PAGES as u32..2 * PAGES as u32)));
     }
 }

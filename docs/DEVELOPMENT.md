@@ -195,8 +195,6 @@ was. The start of the file has all options and tells how to describe a scene.
   buttons, such as the tabs in the network settings.
 - **Cable:** a console with a NAND dump has a VGA cable. With HDMI the real kernel does not start, and
   we do not know what it waits for. The picture starts at 1280x720, and the dashboard's settings go up to 1080p.
-- **System updates** that a console with a NAND dump installs are gone at its next start, since burnt
-  fuses are not kept.
 - **Drives:** a hard drive can only be changed while the console is off. A real kernel does not notice one
   that comes or goes, and neither does ours. When a USB drive is pulled with a profile signed in from it
   and plugged in again, the storage settings show that profile's picture with our kernel, and an

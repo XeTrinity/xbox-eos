@@ -9,8 +9,8 @@ import { Switch } from "./ui/switch";
 const numbered = (all: [number, string][]) => all.map(([value, name]) => ({ value, name }));
 const plain = (all: string[]) => all.map((name) => ({ value: name, name }));
 
-/** The console's own settings, which its dashboard changes too. */
-export function ConsoleOptions({ prefs, running, tell }: Pick<PageProps, "prefs" | "running" | "tell">) {
+/** The console's own settings, which its dashboard changes too. They are read again with each new number of `resets`. */
+export function ConsoleOptions({ prefs, running, tell, resets }: Pick<PageProps, "prefs" | "running" | "tell"> & { resets: number }) {
   // Undefined until they have been read.
   const [options, setOptions] = useState<native.ConsoleOptions | null>();
   const [trouble, setTrouble] = useState<string>();
@@ -31,7 +31,7 @@ export function ConsoleOptions({ prefs, running, tell }: Pick<PageProps, "prefs"
     await native.consoleOptions().then(show, (e) => show(null, String(e)));
   }, []);
   // Not whenever the preferences are new: it reads the whole NAND backup.
-  useEffect(() => void look(), [look, prefs.update, prefs.ready, busy]);
+  useEffect(() => void look(), [look, prefs.update, prefs.ready, busy, resets]);
 
   if (options === undefined) return null;
   if (options === null) {

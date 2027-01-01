@@ -80,6 +80,7 @@ fn main() {
             setup::about_console,
             setup::console_files,
             setup::pick_files,
+            setup::reset_console,
             setup::type_key,
             setup::unlink_console,
             updates::add_update,

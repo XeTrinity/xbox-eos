@@ -14,6 +14,7 @@ use xe_boot::settings::{Accent, Mouse, Settings, View};
 use xe_boot::{BootConfig, cache, drives, shelf};
 
 use crate::console::Console;
+use crate::setup::own_console;
 use crate::{Home, lock};
 
 /// What was wrong with the settings when the launcher started, until it is told.
@@ -38,6 +39,8 @@ pub struct Preferences {
     cache: u64,
     /// Whether the console's files are there.
     ready: bool,
+    /// Whether there is one with a NAND dump, in use or not.
+    own_console: bool,
     trouble: Option<String>,
 }
 
@@ -68,6 +71,7 @@ pub fn preferences(home: State<'_, Home>, trouble: State<'_, Trouble>) -> Prefer
     Preferences {
         on_accent: settings.accent.text(),
         ready: files.complete(),
+        own_console: own_console(&home.0).complete(),
         settings,
         home: home.0.clone(),
         drives_folder: drives::usual_folder(&home.0),

@@ -329,9 +329,11 @@ impl Thread {
             insn: 0,
         };
         t.sprs[spr::PIR as usize] = pir;
-        // Xenon processor version (DD2-era part). Revisions differ; the
-        // harness can override it.
-        t.sprs[spr::PVR as usize] = 0x0071_0200;
+        // The processor of a slim console, as the other devices here. System
+        // updates look for its version and the graphics chip's in a table, and
+        // refuse a pair that is not there (observed with 17559: 0x7108 with
+        // 0x5841). The last two digits are assumed.
+        t.sprs[spr::PVR as usize] = 0x0071_0800;
         t
     }
 

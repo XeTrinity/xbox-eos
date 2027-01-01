@@ -60,6 +60,8 @@ export type Preferences = Settings & {
   cache: number;
   /** Whether the console's files are there. */
   ready: boolean;
+  /** Whether there is one with a NAND backup, in use or not. */
+  own_console: boolean;
   /** The dashboard of Microsoft's update that the console starts from, or null for the user's NAND files. */
   update: number | null;
   /** Why the settings had to start afresh. Told once. */
@@ -185,7 +187,7 @@ export type Setup = {
   unsaved: boolean;
   about: About | null;
   nand: Need;
-  fuses: Need;
+  cpu_key: Need;
   onebl: Need;
   security_value: Need;
   warnings: string[];
@@ -203,6 +205,7 @@ export const addFiles = (paths: string[]) => invoke<Taken>("add_files", { paths 
 export const pickFiles = () => invoke<string[]>("pick_files");
 export const typeKey = (text: string) => invoke<Taken>("type_key", { text });
 export const unlinkConsole = () => invoke<Setup>("unlink_console");
+export const resetConsole = () => invoke<void>("reset_console");
 
 /** A system update that is `here` or that Microsoft has for download, which is `offered`. */
 export type Version = { dashboard: number; bytes: number; here: boolean; offered: boolean };

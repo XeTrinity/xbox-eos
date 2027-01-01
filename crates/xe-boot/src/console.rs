@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use xe_kernel::{kernel::Kernel, settings::Settings, update::Update};
-use xe_machine::{Machine, Stop};
+use xe_machine::{Machine, Stop, fuses};
 
 use crate::flash::Kept;
 use crate::region::Region;
@@ -21,39 +21,69 @@ pub enum Console {
 pub struct Dumped {
     machine: Machine,
     kept: Kept,
-    /// The console has changed its flash since that was last saved.
-    unsaved: bool,
+    /// How many pages of its flash the console has changed that are not saved yet,
+    /// and when it last did, in ticks of its time base.
+    changed: (usize, u64),
 }
+
+const SECOND: u64 = 50_000_000;
+/// So many pages at once are a system update. A console with half of one does not
+/// start, so it is only saved when the console restarts, as it does after each part
+/// of one, or has long been done. Kernels 13604 and 16202 write 17559 in parts of 1632
+/// to 12644 pages with no gap over a quarter of a second. A start between two parts
+/// writes 224 and settings take 32 (observed).
+const UPDATE: usize = 512;
 
 impl Dumped {
     pub(crate) fn new(machine: Machine, kept: Kept) -> Dumped {
-        Dumped { machine, kept, unsaved: false }
+        Dumped { machine, kept, changed: (0, 0) }
     }
 
     fn run(&mut self, max: u64, breakpoints: &[u64]) -> Stop {
         let stop = self.machine.run(max, breakpoints);
-        let changed = std::mem::take(&mut self.machine.soc.nand_changed);
-        self.unsaved |= changed;
-        // A record takes the console a few writes.
-        if self.unsaved && (!changed || matches!(stop, Stop::Power(_))) {
+        let (now, pages) = (self.machine.cpus[0].tb, self.machine.soc.nand_changed.len());
+        if pages != self.changed.0 {
+            self.changed = (pages, now);
+        }
+        let quiet = if pages < UPDATE { SECOND } else { 10 * SECOND };
+        // It is off, too, if `stop` is that it has run for long enough.
+        let off = self.machine.soc.smc.power().is_some();
+        if pages != 0 && (now.abs_diff(self.changed.1) > quiet || off) {
             self.save();
         }
         stop
     }
 
     fn save(&mut self) {
-        self.unsaved = false;
+        self.machine.soc.nand_changed.clear();
+        self.changed.0 = 0;
         if let Err(e) = self.kept.save(&self.machine.soc) {
-            eprintln!("the console's settings are not kept: {e}");
+            eprintln!("what the console has changed is not kept: {e}");
         }
+    }
+
+    fn leave(&mut self) {
+        let soc = &mut self.machine.soc;
+        if !soc.nand_changed.is_empty() && self.kept.only_settings(soc) {
+            self.save();
+        }
+    }
+
+    fn load_file(&mut self, path: &Path) -> io::Result<()> {
+        let key = |m: &Machine| fuses::cpu_key(&m.soc.fuses);
+        let ours = key(&self.machine);
+        self.machine.load_file(path)?;
+        // Its flash is then of no use to the console in the dump.
+        if key(&self.machine) != ours {
+            self.kept.stop();
+        }
+        Ok(())
     }
 }
 
 impl Drop for Dumped {
     fn drop(&mut self) {
-        if self.unsaved || self.machine.soc.nand_changed {
-            self.save();
-        }
+        self.leave();
     }
 }
 
@@ -105,6 +135,14 @@ impl Console {
         }
     }
 
+    /// Keep what the console has just changed, before another one is made from the same
+    /// files. It is not to run after this.
+    pub fn leave(&mut self) {
+        if let Console::Nand(d) = self {
+            d.leave();
+        }
+    }
+
     pub fn save_file(&mut self, path: &Path) -> io::Result<()> {
         match self {
             Console::Nand(d) => d.machine.save_file(path),
@@ -115,7 +153,7 @@ impl Console {
     /// As [`Machine::load_file`].
     pub fn load_file(&mut self, path: &Path) -> io::Result<()> {
         match self {
-            Console::Nand(d) => d.machine.load_file(path),
+            Console::Nand(d) => d.load_file(path),
             Console::Update(u) => {
                 u.kernel.load_file(path)?;
                 u.started = !u.kernel.modules.is_empty();

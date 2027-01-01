@@ -1,69 +1,189 @@
-//! What a console with a NAND dump writes to its flash, such as its settings,
-//! kept for its next start in a file of our own: a dump is never written to.
-//!
-//! A system update that the console installs does not last. It burns fuses, and
-//! those are not kept.
+//! What a console with a NAND dump writes to its flash, such as its settings and
+//! system updates, kept for its next start in a file of our own: a dump is never
+//! written to.
 
+use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use xe_crypto::sha1;
 use xe_machine::Soc;
-use xe_nand::header::NandHeader;
-use xe_nand::image::{NandImage, PAGE, SPARE, SpareLayout, edc_ok, fix_edc};
+use xe_nand::files::{BLOCK, Files};
+use xe_nand::image::{PAGE, SPARE, edc_ok};
+use xe_nand::{Keys, Nand, NandHeader, NandImage};
 
-use crate::swap_in;
+use crate::setup::{opens_keyvault, put_aside};
+use crate::{BootConfig, swap_in};
 
-const MAGIC: &[u8; 8] = b"xeosnand";
+/// Followed by the SHA-1 of the rest, which is the pages.
+const MAGIC: &[u8; 8] = b"xeosnan2";
+/// Files from before updates were kept: only pages, and none of the programs that
+/// start the console.
+const OLD_MAGIC: &[u8; 8] = b"xeosnand";
 /// A page in the file: its number, data and spare bytes.
 const KEPT: usize = 4 + PAGE + SPARE;
 
+/// A console with a NAND dump as it is at its next start.
+pub(crate) struct Opened {
+    pub nand: Nand,
+    pub keys: Keys,
+    pub kept: Kept,
+    /// It would not start with what is kept: this is the console in the dump.
+    pub damaged: bool,
+}
+
+pub(crate) fn open(cfg: &BootConfig) -> Result<Opened, String> {
+    let mut keys = cfg.console_keys()?;
+    let raw = fs::read(&cfg.nand).map_err(|e| format!("{}: {e}", cfg.nand.display()))?;
+    let dump = NandImage::from_bytes(raw)?;
+    let opens = |k: &[u8; 16]| NandHeader::parse(&dump).is_ok_and(|h| opens_keyvault(&dump, &h, k));
+    if keys.cpu.is_some_and(|k| !opens(&k))
+        && let Ok(Some(listed)) = cfg.listed_cpu_key()
+        && opens(&listed)
+    {
+        keys.cpu = Some(listed);
+    }
+    let kept = Kept::of(dump, cfg.settings.as_deref());
+    let flash = kept.flash()?;
+    let there = flash.is_some();
+    if let Some(nand) = flash.flatten().and_then(|f| Nand::of(f, &keys).ok()).filter(starts) {
+        return Ok(Opened { nand, keys, kept, damaged: false });
+    }
+    let nand = Nand::of(kept.first(), &keys)?;
+    // If the dump does not start either, it is the keys that are wrong.
+    let damaged = there && starts(&nand);
+    Ok(Opened { nand, keys, kept, damaged })
+}
+
+/// Whether the keys open its first loader.
+fn starts(n: &Nand) -> bool {
+    n.chain.loaders.first().is_some_and(|l| l.slot.is_none() && l.decrypted.is_some())
+}
+
+/// Have the console start as in its NAND dump again, without the updates it has
+/// installed and the settings it has changed.
+pub fn forget(cfg: &BootConfig) -> Result<(), String> {
+    let raw = fs::read(&cfg.nand).map_err(|e| format!("{}: {e}", cfg.nand.display()))?;
+    Kept::of(NandImage::from_bytes(raw)?, cfg.settings.as_deref()).forget()
+}
+
 pub(crate) struct Kept {
     dump: NandImage,
-    /// Where the programs that start the console end.
-    system: usize,
-    /// Where changes go, if they are to last.
     file: Option<PathBuf>,
 }
 
 impl Kept {
-    /// Put what is kept beside `file`, for this dump alone, into a machine that
-    /// has the dump. `keep` what changes there.
-    pub fn start(
-        dump: NandImage,
-        header: &NandHeader,
-        file: Option<&Path>,
-        keep: bool,
-        soc: &mut Soc,
-        notes: &mut Vec<String>,
-    ) -> Result<Kept, String> {
-        // Updates to those programs come last. Older images leave out the size.
-        let size = if header.patch_slot_size == 0 { 0x1_0000 } else { header.patch_slot_size as usize };
-        let updates = size.saturating_mul(header.patch_slots.max(1) as usize);
-        let system = updates.saturating_add(header.cf1_offset as usize).min(dump.data.len());
-        let mut now = Pages { data: std::mem::take(&mut soc.nand), spare: std::mem::take(&mut soc.nand_spare) };
-        let file = file.map(|f| beside(&dump, f));
-        if let Some(damaged) = restore(&dump, file.as_deref(), &mut now)? {
-            notes.push(format!("{damaged}: starting with what is in the dump"));
+    /// What is kept beside `file` is for this dump alone.
+    pub fn of(dump: NandImage, file: Option<&Path>) -> Kept {
+        let file = file.map(|f| {
+            let id: String = sha1(&[&dump.data])[..8].iter().map(|b| format!("{b:02x}")).collect();
+            f.with_file_name(format!("{}-{id}.bin", f.file_stem().unwrap_or_default().to_string_lossy()))
+        });
+        Kept { dump, file }
+    }
+
+    /// The flash at the console's first start.
+    fn first(&self) -> NandImage {
+        let mut flash = self.dump.clone();
+        choose_hd(&mut flash);
+        flash
+    }
+
+    /// The flash as the console left it, or None if it has not changed it yet. If
+    /// there is one and it is damaged, that is None inside.
+    pub fn flash(&self) -> Result<Option<Option<NandImage>>, String> {
+        let Some(file) = &self.file else { return Ok(None) };
+        match fs::read(file) {
+            Ok(kept) => Ok(Some(restore(&kept, &self.dump))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", file.display())),
         }
-        (soc.nand, soc.nand_spare) = (now.data, now.spare);
-        Ok(Kept { dump, system, file: file.filter(|_| keep) })
+    }
+
+    /// Leave the file as it is from now on.
+    pub fn stop(&mut self) {
+        self.file = None;
+    }
+
+    /// Give a file that is of no use another name, so that nothing is lost.
+    pub fn put_aside(&self) -> Result<(), String> {
+        let Some(file) = &self.file else { return Ok(()) };
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        put_aside(file, &stem).map_err(|e| format!("{}: {e}", file.display()))
+    }
+
+    /// Whether the console starts although it was in the middle of what it has written:
+    /// that is only settings then, and no part of an update.
+    pub fn only_settings(&self, soc: &mut Soc) -> bool {
+        let spare = Some(take(&mut soc.nand_spare)).filter(|s| !s.is_empty());
+        let flash = NandImage { data: take(&mut soc.nand), spare, layout: self.dump.layout, raw_len: self.dump.raw_len };
+        let free = |files: Files| soc.nand_changed.iter().all(|&p| files.is_free(&flash, p as usize * PAGE / BLOCK));
+        let only = Files::of(&flash).is_ok_and(free);
+        (soc.nand, soc.nand_spare) = (flash.data, flash.spare.unwrap_or_default());
+        only
     }
 
     pub fn save(&self, soc: &Soc) -> Result<(), String> {
+        self.keep(&soc.nand, &soc.nand_spare)
+    }
+
+    /// Have the console start with this flash from now on.
+    pub fn keep(&self, data: &[u8], spares: &[[u8; SPARE]]) -> Result<(), String> {
         let Some(file) = &self.file else { return Ok(()) };
-        if soc.nand.get(..self.system) != self.dump.data.get(..self.system) {
-            return Ok(());
+        let spare = |s: &[[u8; SPARE]], p: usize| s.get(p).copied().unwrap_or([0xFF; SPARE]);
+        let old = self.dump.spare.as_deref().unwrap_or_default();
+        let mut pages = Vec::new();
+        let (was, is) = (self.dump.data.as_chunks::<PAGE>().0, data.as_chunks::<PAGE>().0);
+        for (p, (was, is)) in was.iter().zip(is).enumerate() {
+            let now = spare(spares, p);
+            if was != is || spare(old, p) != now {
+                pages.extend((p as u32).to_be_bytes());
+                pages.extend(is);
+                pages.extend(now);
+            }
         }
-        save(&self.dump, &soc.nand, &soc.nand_spare, file)
+        swap_in(file, &[&MAGIC[..], &sha1(&[&pages]), &pages].concat())
+    }
+
+    /// Have the console as in the dump at its next start.
+    fn forget(&self) -> Result<(), String> {
+        let Some(file) = &self.file else { return Ok(()) };
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("{}: {e}", file.display())),
+            _ => Ok(()),
+        }
     }
 }
 
-/// The console's settings in its flash, while it is off.
+/// The dump with the pages of a file in their places; None if that is damaged.
+fn restore(kept: &[u8], dump: &NandImage) -> Option<NandImage> {
+    let pages = match kept.strip_prefix(MAGIC) {
+        Some(rest) => rest.split_first_chunk().filter(|(sum, pages)| sha1(&[pages]) == **sum)?.1,
+        None => kept.strip_prefix(OLD_MAGIC)?,
+    };
+    let (pages, rest) = pages.as_chunks::<KEPT>();
+    let at = |p: &[u8; KEPT]| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
+    if !rest.is_empty() || pages.iter().any(|p| at(p) >= dump.page_count()) {
+        return None;
+    }
+    let mut flash = dump.clone();
+    for p in pages {
+        flash.data[at(p) * PAGE..][..PAGE].copy_from_slice(&p[4..4 + PAGE]);
+        if let Some(spare) = flash.spare.as_mut().and_then(|s| s.get_mut(at(p))) {
+            spare.copy_from_slice(&p[4 + PAGE..]);
+        }
+    }
+    Some(flash)
+}
+
+/// The console's settings, 0x800 bytes. It adds a copy at each change (observed
+/// with kernels 17511 and 17559).
+const SETTINGS_KIND: u8 = 0x31;
+
+/// The settings in the console's flash, while it is off.
 pub(crate) struct Record {
-    dump: NandImage,
-    now: Pages,
-    file: PathBuf,
+    kept: Kept,
+    flash: NandImage,
     /// Where they are.
     at: usize,
 }
@@ -71,131 +191,53 @@ pub(crate) struct Record {
 impl Record {
     pub const SIZE: usize = 0x800;
 
-    /// `file` as for [`Kept::start`].
-    pub fn open(dump: NandImage, file: &Path) -> Result<Record, String> {
-        let mut now = Pages { data: dump.data.clone(), spare: dump.spare.clone().unwrap_or_default() };
-        let file = beside(&dump, file);
-        if let Some(damaged) = restore(&dump, Some(&file), &mut now)? {
-            return Err(format!("{damaged}. Delete it to go back to the settings in your NAND backup."));
+    pub fn open(cfg: &BootConfig) -> Result<Record, String> {
+        let Opened { nand, kept, damaged, .. } = open(cfg)?;
+        if damaged {
+            return Err("What your console has saved is damaged. It will start as in your NAND backup.".into());
         }
-        let at = settings(dump.layout, &now).filter(|at| at + Self::SIZE <= now.data.len());
+        if !starts(&nand) {
+            return Err("The keys in keys.toml do not open your NAND backup.".into());
+        }
+        Record::of(kept, nand.image)
+    }
+
+    fn of(kept: Kept, flash: NandImage) -> Result<Record, String> {
+        let at = flash.newest(SETTINGS_KIND).filter(|at| at + Self::SIZE <= flash.data.len());
         let at = at.ok_or("There are no settings in your NAND backup.")?;
-        let pages = now.data[at..at + Self::SIZE].as_chunks::<PAGE>().0.iter();
-        // On eMMC there is nothing to check them by.
-        if pages.zip(now.spare.iter().skip(at / PAGE)).any(|(page, spare)| !edc_ok(page, spare)) {
+        if !(at / PAGE..(at + Self::SIZE) / PAGE).all(|page| whole(&flash, page)) {
             return Err("The settings of this console are damaged.".into());
         }
-        Ok(Record { dump, now, file, at })
+        Ok(Record { kept, flash, at })
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.now.data[self.at..self.at + Self::SIZE]
+        &self.flash.data[self.at..self.at + Self::SIZE]
     }
 
     /// `at` counts from their start.
     pub fn put(&mut self, at: usize, value: &[u8]) {
-        self.now.put(self.at + at, value);
+        put(&mut self.flash, self.at + at, value);
     }
 
     pub fn save(&self) -> Result<(), String> {
-        save(&self.dump, &self.now.data, &self.now.spare, &self.file)
+        self.kept.keep(&self.flash.data, self.flash.spare.as_deref().unwrap_or_default())
     }
 }
 
-/// What is in the flash.
-struct Pages {
-    data: Vec<u8>,
-    spare: Vec<[u8; SPARE]>,
+/// Whether a page is there and not damaged. On eMMC there is nothing to check it by.
+fn whole(flash: &NandImage, page: usize) -> bool {
+    let spare = flash.spare.as_ref().and_then(|s| s.get(page));
+    let data = flash.data.get(page * PAGE..(page + 1) * PAGE);
+    data.is_some_and(|data| spare.is_none_or(|spare| edc_ok(data, spare)))
 }
 
-impl Pages {
-    /// Change something that is in one page.
-    fn put(&mut self, at: usize, value: &[u8]) {
-        self.data[at..at + value.len()].copy_from_slice(value);
-        let page = at / PAGE;
-        if let Some(spare) = self.spare.get_mut(page) {
-            fix_edc(&self.data[page * PAGE..(page + 1) * PAGE], spare);
-        }
-    }
-}
-
-/// The file for this dump, named after `file`.
-fn beside(dump: &NandImage, file: &Path) -> PathBuf {
-    let id: String = sha1(&[&dump.data])[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let name = file.file_stem().unwrap_or_default().to_string_lossy();
-    file.with_file_name(format!("{name}-{id}.bin"))
-}
-
-/// Keep what is not as in the dump.
-fn save(dump: &NandImage, data: &[u8], spares: &[[u8; SPARE]], file: &Path) -> Result<(), String> {
-    let spare = |s: &[[u8; SPARE]], p: usize| s.get(p).copied().unwrap_or([0xFF; SPARE]);
-    let old = dump.spare.as_deref().unwrap_or_default();
-    let mut out = MAGIC.to_vec();
-    let (was, is) = (dump.data.as_chunks::<PAGE>().0, data.as_chunks::<PAGE>().0);
-    for (p, (was, is)) in was.iter().zip(is).enumerate() {
-        let now = spare(spares, p);
-        if was != is || spare(old, p) != now {
-            out.extend((p as u32).to_be_bytes());
-            out.extend(is);
-            out.extend(now);
-        }
-    }
-    swap_in(file, &out)
-}
-
-/// Have the flash as the console left it, or, without a good file, as it is at
-/// the first start. Tells if the file is damaged.
-fn restore(dump: &NandImage, file: Option<&Path>, now: &mut Pages) -> Result<Option<String>, String> {
-    let mut damaged = None;
-    if let Some(file) = file {
-        match fs::read(file) {
-            Ok(pages) if put_back(&pages, now) => return Ok(None),
-            Ok(_) => damaged = Some(format!("{} is damaged", file.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", file.display())),
-        }
-    }
-    choose_hd(dump.layout, now);
-    Ok(damaged)
-}
-
-/// Put the pages of a file in their places; false, and nothing changed, if it
-/// is damaged.
-fn put_back(kept: &[u8], now: &mut Pages) -> bool {
-    let Some(pages) = kept.strip_prefix(MAGIC) else { return false };
-    let (pages, rest) = pages.as_chunks::<KEPT>();
-    let at = |p: &[u8; KEPT]| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
-    if !rest.is_empty() || pages.iter().any(|p| at(p) >= now.data.len() / PAGE) {
-        return false;
-    }
-    for p in pages {
-        now.data[at(p) * PAGE..][..PAGE].copy_from_slice(&p[4..4 + PAGE]);
-        if let Some(spare) = now.spare.get_mut(at(p)) {
-            spare.copy_from_slice(&p[4 + PAGE..]);
-        }
-    }
-    true
-}
-
-/// Where the newest copy of the console's settings is, 0x800 bytes. It adds one
-/// at each change (observed with kernels 17511 and 17559).
-fn settings(layout: Option<SpareLayout>, now: &Pages) -> Option<usize> {
-    const TYPE: u8 = 0x31;
-    if !now.spare.is_empty() {
-        // The names are free60's: FsSequence, from its lowest byte.
-        let first = if layout? == SpareLayout::SmallBlock { 2 } else { 0 };
-        let sequence = |s: &[u8; SPARE]| [6, 4, 3, first].map(|i| s[i]);
-        let copies = now.spare.iter().enumerate().step_by(0x800 / PAGE).filter(|(_, s)| s[0xC] & 0x3F == TYPE);
-        return copies.max_by_key(|&(p, s)| (sequence(s), p)).map(|(p, _)| p * PAGE);
-    }
-    // On eMMC one of two tables tells, by turns: a SHA-1 of the rest of it, a
-    // version at 0x18, then block and size of what raw NAND calls type 0x30,
-    // 0x31 and so on.
-    let tables = [0x2FE_8000, 0x2FE_C000].into_iter().filter_map(|t| now.data.get(t..t + PAGE));
-    let word = |t: &[u8], at: usize| u32::from_be_bytes(t[at..at + 4].try_into().unwrap());
-    let newest = tables.filter(|t| sha1(&[&t[0x14..]]) == t[..0x14]).max_by_key(|t| word(t, 0x18))?;
-    let block = word(newest, 0x1C + 4 * (TYPE as usize - 0x30)) >> 16;
-    (block != 0).then_some(block as usize * 0x4000)
+/// Change something that is in one page.
+fn put(flash: &mut NandImage, at: usize, value: &[u8]) {
+    let mut page = [0; PAGE];
+    page.copy_from_slice(&flash.data[at / PAGE * PAGE..][..PAGE]);
+    page[at % PAGE..][..value.len()].copy_from_slice(value);
+    flash.write_page(at / PAGE, &page);
 }
 
 /// Width and height of the picture on a VGA screen in the settings, 16 bits
@@ -209,27 +251,21 @@ const HD: u32 = 1280 << 16 | 720;
 /// starts with the smallest picture on one that is new to it. Choose 1280x720
 /// there, unless its user has chosen another size. A damaged page stays one that
 /// can be told.
-fn choose_hd(layout: Option<SpareLayout>, now: &mut Pages) {
-    let Some(at) = settings(layout, now).map(|s| s + VGA_SIZE) else { return };
-    let page = at / PAGE;
-    let whole = |data: &[u8]| now.spare.get(page).is_none_or(|spare| edc_ok(data, spare));
-    if now.data.get(page * PAGE..(page + 1) * PAGE).is_some_and(whole)
-        && NEVER_CHOSEN.iter().any(|n| n.to_be_bytes() == now.data[at..at + 4])
-    {
-        now.put(at, &HD.to_be_bytes());
+fn choose_hd(flash: &mut NandImage) {
+    let Some(at) = flash.newest(SETTINGS_KIND).map(|s| s + VGA_SIZE) else { return };
+    if whole(flash, at / PAGE) && NEVER_CHOSEN.contains(&flash.u32_at(at)) {
+        put(flash, at, &HD.to_be_bytes());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xe_nand::{Keys, Nand};
+    use xe_nand::image::{SpareLayout, fix_edc};
 
     /// Pages in a block.
     const BLOCK: usize = 0x20;
-    /// Where the programs end that start the console.
-    const SYSTEM: usize = 0x3_0000 / PAGE;
-    const SETTINGS: usize = SYSTEM + BLOCK;
+    const SETTINGS: usize = 0x4_0000 / PAGE;
 
     fn page(kind: u8, sequence: u8) -> [u8; SPARE] {
         let mut s = [0; SPARE];
@@ -237,33 +273,28 @@ mod tests {
         s
     }
 
-    fn nand(size: usize) -> Nand {
+    fn image(size: usize) -> NandImage {
         let mut data = vec![0; size];
         data[..2].copy_from_slice(&[0xFF, 0x4F]);
-        let mut put = |at: usize, v: u32| data[at..at + 4].copy_from_slice(&v.to_be_bytes());
-        put(0x8, 0x8000);
-        put(0xC, 0x1_0000);
-        put(0x68, 2 << 16);
-        put(0x70, 0x1_0000);
-        Nand::open(data, &Keys::default()).unwrap()
+        NandImage::from_bytes(data).unwrap()
     }
 
     /// With two blocks of settings, of which the first is newer and has two
     /// copies.
-    fn raw() -> Nand {
-        let mut n = nand(0x8_0000);
+    fn raw() -> NandImage {
+        let mut n = image(0x8_0000);
         let mut spare = vec![[0xFF; SPARE]; 0x8_0000 / PAGE];
         spare[SETTINGS..][..8].fill(page(0x31, 3));
         spare[SETTINGS + BLOCK..][..BLOCK].fill(page(0x31, 2));
         spare[SETTINGS..][..2 * BLOCK].iter_mut().for_each(|s| fix_edc(&[0; PAGE], s));
-        (n.image.spare, n.image.layout) = (Some(spare), Some(SpareLayout::SmallBlock));
+        (n.spare, n.layout) = (Some(spare), Some(SpareLayout::SmallBlock));
         n
     }
 
-    fn emmc() -> Nand {
-        let mut n = nand(48 << 20);
+    fn emmc() -> NandImage {
+        let mut n = image(48 << 20);
         for (at, version, block) in [(0x2FE_8000, 1, 0x310), (0x2FE_C000, 2, 0x311)] {
-            let t = &mut n.image.data[at..at + PAGE];
+            let t = &mut n.data[at..at + PAGE];
             t[0x1B] = version;
             t[0x20..0x22].copy_from_slice(&u16::to_be_bytes(block));
             let sum = sha1(&[&t[0x14..]]);
@@ -279,11 +310,12 @@ mod tests {
         dir
     }
 
-    fn start(nand: Nand, dir: &Path, keep: bool) -> (Kept, Soc, Vec<String>) {
-        let (mut soc, mut notes) = (Soc::new(nand.image.data.clone(), [0; 12]), Vec::new());
-        soc.nand_spare = nand.image.spare.clone().unwrap_or_default();
-        let kept = Kept::start(nand.image, &nand.header, Some(&dir.join("settings.bin")), keep, &mut soc, &mut notes).unwrap();
-        (kept, soc, notes)
+    fn start(dump: NandImage, dir: &Path) -> (Kept, Soc) {
+        let kept = Kept::of(dump, Some(&dir.join("settings.bin")));
+        let flash = kept.flash().unwrap().map_or_else(|| kept.first(), |f| f.expect("not damaged"));
+        let mut soc = Soc::new(flash.data, [0; 12]);
+        soc.nand_spare = flash.spare.unwrap_or_default();
+        (kept, soc)
     }
 
     fn size(soc: &Soc, settings: usize) -> u32 {
@@ -293,22 +325,26 @@ mod tests {
     #[test]
     fn what_a_console_writes_is_there_at_its_next_start() {
         let dir = folder("next");
-        let (kept, mut soc, _) = start(raw(), &dir, true);
+        let (kept, mut soc) = start(raw(), &dir);
+        soc.nand[0x8000] = 6;
         soc.nand[(SETTINGS + 8) * PAGE] = 7;
         soc.nand_spare[SETTINGS + 9] = page(0x31, 3);
         kept.save(&soc).unwrap();
-        let (_, again, notes) = start(raw(), &dir, true);
-        assert!(again.nand == soc.nand && again.nand_spare == soc.nand_spare && notes.is_empty());
+        let (again, now) = start(raw(), &dir);
+        assert!(now.nand == soc.nand && now.nand_spare == soc.nand_spare);
 
         // What one console wrote is not for another.
         let mut other = raw();
-        other.image.data[0x100] = 2;
-        assert_eq!(start(other, &dir, true).1.nand[(SETTINGS + 8) * PAGE], 0);
+        other.data[0x100] = 2;
+        assert_eq!(start(other, &dir).1.nand[(SETTINGS + 8) * PAGE], 0);
 
-        let (kept, mut soc, _) = start(emmc(), &dir, true);
+        assert_eq!([again.forget(), again.forget()], [Ok(()), Ok(())]);
+        assert!(start(raw(), &dir).1.nand == again.first().data, "as in the dump again");
+
+        let (kept, mut soc) = start(emmc(), &dir);
         soc.nand[0x312 * 0x4000] = 8;
         kept.save(&soc).unwrap();
-        assert!(start(emmc(), &dir, true).1.nand == soc.nand);
+        assert!(start(emmc(), &dir).1.nand == soc.nand);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -316,80 +352,90 @@ mod tests {
     fn a_console_starts_in_hd_until_a_size_is_chosen() {
         let dir = folder("hd");
         let newest = (SETTINGS + 4) * PAGE;
-        let (kept, mut soc, _) = start(raw(), &dir, true);
+        let (kept, mut soc) = start(raw(), &dir);
         assert_eq!([newest, SETTINGS * PAGE, (SETTINGS + BLOCK) * PAGE].map(|s| size(&soc, s)), [HD, 0, 0]);
-        assert!(xe_nand::image::edc_ok(&soc.nand[newest..][..PAGE], &soc.nand_spare[SETTINGS + 4]));
-        assert_eq!(size(&start(emmc(), &dir, true).1, 0x311 * 0x4000), HD);
+        assert!(edc_ok(&soc.nand[newest..][..PAGE], &soc.nand_spare[SETTINGS + 4]));
+        assert_eq!(size(&start(emmc(), &dir).1, 0x311 * 0x4000), HD);
 
         let small = NEVER_CHOSEN[1];
         soc.nand[newest + VGA_SIZE..][..4].copy_from_slice(&small.to_be_bytes());
         kept.save(&soc).unwrap();
-        assert_eq!(size(&start(raw(), &dir, true).1, newest), small);
+        assert_eq!(size(&start(raw(), &dir).1, newest), small);
 
         let (full, mut chosen) = (1920 << 16 | 1080, raw());
-        chosen.image.data[newest + VGA_SIZE..][..4].copy_from_slice(&u32::to_be_bytes(full));
-        assert_eq!(size(&start(chosen, &dir, true).1, newest), full);
+        put(&mut chosen, newest + VGA_SIZE, &u32::to_be_bytes(full));
+        assert_eq!(size(&start(chosen, &dir).1, newest), full);
+
+        let mut torn = raw();
+        torn.data[newest] = 1;
+        assert!(start(torn.clone(), &dir).1.nand == torn.data, "a damaged page can still be told");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_console_starts_with_what_was_changed_while_it_was_off() {
         let dir = folder("off");
-        let file = dir.join("settings.bin");
-        for (nand, at) in [(raw as fn() -> Nand, (SETTINGS + 4) * PAGE), (emmc, 0x311 * 0x4000)] {
-            let mut r = Record::open(nand().image, &file).unwrap();
+        let open = |dump: NandImage| {
+            let kept = Kept::of(dump, Some(&dir.join("settings.bin")));
+            let flash = kept.flash().unwrap().map_or_else(|| kept.first(), |f| f.expect("not damaged"));
+            Record::of(kept, flash)
+        };
+        for (dump, at) in [(raw(), (SETTINGS + 4) * PAGE), (emmc(), 0x311 * 0x4000)] {
+            let mut r = open(dump.clone()).unwrap();
             r.put(0x2C, &[0, 0, 0, 3]);
             r.save().unwrap();
-            let (_, soc, _) = start(nand(), &dir, true);
+            assert_eq!(open(dump.clone()).unwrap().bytes()[0x2C..0x30], [0, 0, 0, 3]);
+            let soc = start(dump.clone(), &dir).1;
             assert_eq!((soc.nand[at + 0x2F], size(&soc, at)), (3, HD), "with the size of a first start");
-            // Nothing else is another.
-            let other = soc.nand.iter().zip(&nand().image.data).filter(|(a, b)| a != b).count();
-            assert_eq!(other, 1 + HD.to_be_bytes().iter().filter(|b| **b != 0).count());
-            let page = at / PAGE;
-            assert!(soc.nand_spare.get(page).is_none_or(|s| edc_ok(&soc.nand[at..at + PAGE], s)));
+            let other = soc.nand.iter().zip(&dump.data).filter(|(a, b)| a != b).count();
+            assert_eq!(other, 1 + HD.to_be_bytes().iter().filter(|b| **b != 0).count(), "and nothing else");
+            assert!(soc.nand_spare.get(at / PAGE).is_none_or(|s| edc_ok(&soc.nand[at..at + PAGE], s)));
         }
 
-        let kept = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
-        for file in &kept {
-            fs::write(file, b"damaged").unwrap();
-        }
-        assert!(Record::open(raw().image, &file).is_err_and(|e| e.contains("damaged")));
-        let mut without = nand(0x8_0000);
-        without.image.data[0x100] = 1;
-        assert!(Record::open(without.image, &file).is_err_and(|e| e.contains("no settings")));
+        assert!(open(image(0x8_0000)).is_err_and(|e| e.contains("no settings")));
         for page in [SETTINGS + 4, SETTINGS + 5] {
             let mut torn = raw();
-            torn.image.data[page * PAGE] = 1;
-            assert!(Record::open(torn.image, &file).is_err_and(|e| e.contains("damaged")));
+            torn.data[page * PAGE] = 1;
+            assert!(open(torn).is_err_and(|e| e.contains("damaged")));
         }
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn nothing_is_kept_of_a_system_update_or_without_being_asked() {
-        let dir = folder("not");
-        let (kept, soc, _) = start(raw(), &dir, false);
-        kept.save(&soc).unwrap();
-        let (kept, mut soc, _) = start(raw(), &dir, true);
-        soc.nand[SYSTEM * PAGE - 1] = 1;
-        kept.save(&soc).unwrap();
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_damaged_file_is_left_out() {
+    fn a_damaged_file_is_not_used() {
         let dir = folder("damaged");
-        let (kept, soc, _) = start(raw(), &dir, true);
+        let (kept, mut soc) = start(raw(), &dir);
+        soc.nand[0x8000] = 6;
         kept.save(&soc).unwrap();
-        let file = kept.file.unwrap();
-        let mut far = fs::read(&file).unwrap();
-        far[8] = 0xFF;
-        for bad in [&b"xeosnand and too little"[..], b"", &far] {
+        let file = kept.file.clone().unwrap();
+        let good = fs::read(&file).unwrap();
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let far = [&OLD_MAGIC[..], &[0xFF; KEPT]].concat();
+        // Cut off after a whole number of pages, too.
+        for bad in [&b"xeosnan2 and too little"[..], b"", &flipped, &good[..MAGIC.len() + 20], &far] {
             fs::write(&file, bad).unwrap();
-            let (_, again, notes) = start(raw(), &dir, true);
-            assert!(notes[0].contains("damaged") && again.nand == soc.nand);
+            assert!(matches!(kept.flash(), Ok(Some(None))));
         }
+        let old = [&OLD_MAGIC[..], &good[MAGIC.len() + 20..]].concat();
+        fs::write(&file, old).unwrap();
+        assert!(start(raw(), &dir).1.nand == soc.nand, "a file from before there was a sum");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_computer_that_goes_off_while_it_writes_leaves_the_flash_from_before() {
+        let dir = folder("cut");
+        let (kept, mut soc) = start(raw(), &dir);
+        soc.nand[0x8000] = 6;
+        kept.save(&soc).unwrap();
+        let file = kept.file.clone().unwrap();
+        fs::write(file.with_extension("new"), &fs::read(&file).unwrap()[..100]).unwrap();
+        let (kept, mut now) = start(raw(), &dir);
+        assert!(now.nand == soc.nand);
+        now.nand[0x8000] = 7;
+        kept.save(&now).unwrap();
+        assert!(start(raw(), &dir).1.nand == now.nand);
         fs::remove_dir_all(dir).unwrap();
     }
 }

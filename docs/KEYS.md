@@ -8,7 +8,7 @@ everything goes in `user/`, which git ignores.
 |---|---|
 | `user/nand.bin` | Everything. A raw dump, with or without spare data, or an image made for the same console with a glitch chip (RGH). From a console with 4 GB inside, exactly the first 48 MB. |
 | `user/keys.toml` | Keyvault and boot chain decryption |
-| `user/fuses.txt` | `xeos boot`: the fuse rows the boot code reads |
+| `user/fuses.txt` | Optional: the CPU key, if `keys.toml` has none |
 
 `keys.toml`:
 
@@ -19,7 +19,9 @@ onebl_key = "32 hex digits"  # unlocks CB, the first bootloader
 security_value = "16 hex digits"  # only for games, see below
 ```
 
-`fuses.txt` is the `fuseset 00: ...` listing XeLL and J-Runner produce.
+`fuses.txt` is the `fuseset 00: ...` listing XeLL and J-Runner produce. Only the CPU key in it is
+used. The emulator [makes the other rows](BOOT_LOG.md#fuses) to fit your backup, so a
+backup from before an update starts too, which a real console would refuse.
 
 The 1BL key lives in the CPU's boot ROM, not the NAND, and this project does not
 have it. The ROM is 32 KB at physical address `0x200_0000_0000`, which a program

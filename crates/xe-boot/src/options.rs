@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use xe_kernel::settings::{self, Settings, USER};
-use xe_nand::image::NandImage;
 
 use crate::region::Region;
 use crate::{BootConfig, flash, swap_in, zone};
@@ -213,8 +212,7 @@ impl Record {
     fn open(cfg: &BootConfig) -> Result<Record, String> {
         let file = cfg.settings.as_deref().ok_or("This console keeps no settings.")?;
         if cfg.update.is_none() {
-            let dump = std::fs::read(&cfg.nand).map_err(|e| format!("{}: {e}", cfg.nand.display()))?;
-            return flash::Record::open(NandImage::from_bytes(dump)?, file).map(Record::Nand);
+            return flash::Record::open(cfg).map(Record::Nand);
         }
         let (settings, damaged) = of_update(cfg, file)?;
         let places = [LANGUAGE, VIDEO, FLAGS, COUNTRY, SCREEN].into_iter().chain(ZONE);

@@ -20,10 +20,10 @@ const needs = [
     how: "A copy of the console's built-in memory, 16 MB or more. It is often called nanddump1.bin or flashdmp.bin. J-Runner can read it. Or start XeLL with a network cable plugged in and open the address it shows in a browser.",
   },
   {
-    id: "fuses",
-    name: "Fuses",
-    digits: null,
-    how: "Twelve rows of digits. XeLL shows them on the TV as fuseset 00 to 11, and J-Runner saves them as Fuses.txt. A text file you copied them into works too.",
+    id: "cpu_key",
+    name: "CPU key",
+    digits: 32,
+    how: "32 digits. XeLL shows them on the TV, and J-Runner saves them as cpukey.txt. The console's fuses in a text file work too.",
   },
   {
     id: "onebl",
@@ -306,7 +306,7 @@ function Said({ setup, saved }: { setup: native.Setup; saved: boolean | null }) 
         .slice(0, 6);
   const lines: [ReactNode, string][] = [
     ...(saved === false
-      ? ([[<Minus className="text-muted" />, "Nothing changed. To switch, add the other console's NAND and fuses together."]] as [ReactNode, string][])
+      ? ([[<Minus className="text-muted" />, "Nothing changed. To switch, add the other console's NAND and CPU key together."]] as [ReactNode, string][])
       : []),
     ...setup.warnings.map((w): [ReactNode, string] => [<TriangleAlert className="text-warn" />, w]),
     ...refused.map((r): [ReactNode, string] => [<X className="text-bad" />, r]),

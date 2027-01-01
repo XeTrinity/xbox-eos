@@ -17,7 +17,8 @@ those of that version. Offsets are into the decrypted loader.
   the start of a CG. The older update stays in its slot, and either slot can have
   the newer one. Byte 0x21F of the decrypted CF is the number of the update; the kernel
   that runs comes from the slot whose number is that of the update fuses burned (a
-  digit each, from fuse row 7 on). Seen on three dumps: two Coronas and a Trinity.
+  digit each, from fuse row 7 on). Seen on three dumps: two Coronas and a Trinity. If a
+  slot has the next number, that one starts and burns its digit, see [Fuses](#fuses).
 - CF: RC4 from 0x30, keyed with HMAC-SHA1(1BL key, bytes 0x20-0x2F).
 
 ### Keys of the loaders
@@ -42,7 +43,7 @@ next stage reads it from there.
 - r31 = NAND offset of the next loader (CB's offset + its size). r27-r30 are
   loaded from the header pad at SRAM+0x20.
 - Fuse rows are 64-bit, 0x200 apart from 0x200_0002_0000. The CPU key is
-  (row3 | row4) ‖ (row5 | row6).
+  (row3 | row4) ‖ (row5 | row6). See [Fuses](#fuses).
 - The hardware RNG is read at 0x200_0002_6000.
 - The POST register is at 0x200_0006_1010, with the code in the top byte.
 
@@ -259,11 +260,64 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   before it draws. What it waits for there is not known; it has not asked for an
   HDMI chip by then.
 - **Where it goes.** The dump stays as it is, and `xe-boot/src/flash.rs` keeps what
-  is different for the next start. **Tradeoff:** not after a change to the
-  programs that start the console. That is a system update, which also burns
-  fuses, and those are not kept.
+  is different for the next start.
 - An image made for a glitch chip writes a file and a new list of files at its
   first start.
+
+## Fuses
+
+A console with a NAND dump starts without a listing of its fuses: `xe-machine/src/fuses.rs` makes
+the rows. The names and the use of the rows are from Free60 ("Fusesets"), the rest was observed.
+
+| Rows | What we put there |
+|---|---|
+| 0, 1 | What our three consoles have |
+| 2 | One digit, at the highest position that the last CB in the flash accepts ([positions](#older-kernels)) |
+| 3 to 6 | The CPU key, each half twice |
+| 7 to 11 | A digit for each update, as many as the number of the newest update slot, or one less if `secdata.bin` is still one behind |
+
+- **Stand-in:** a real console has the fuses it burned, so it refuses loaders and updates from before
+  them. The emulated one always has the fuses that fit its flash, so an older image of the same
+  console starts too.
+- **Burning.** An installation burns nothing. At the next start a slot with the next number runs, and
+  the console burns its digit, one bit at a time: it sets bit 63 of 0x200_0002_2018, writes 1 to the
+  row's address + 8 for each bit from the highest, reads that back and clears bit 63. What is burned
+  here lasts until the console is turned off.
+- **`secdata.bin`** has the number of updates, too. The hypervisor raises it in a start with an update whose
+  digit is not burned yet. If it is further behind, the hypervisor wipes its copy, and the next update ends
+  with status C005-0012 (seen with 16202).
+
+## System updates (from 16202 to 17559)
+
+- **Which console it is.** The update has a list of consoles, in a signed part for the hypervisor: the
+  high bytes of the CPU's version (PVR), the graphics chip's ID, the version of the video chip, and fuse
+  rows 1 and 2. With no match the update ends with 0xC8101005. The slim consoles have PVR 0x0071_0800
+  (libxenon, `xb360.c`). The video chip's version is asked through the SMC, message
+  `11 10 05 F0 xx F0 FE`: 0x1_0001 on a Trinity and 0x2_0003 on a Corona fit the list.
+- **Steps.** The first writes 1632 pages of 0x200 bytes to the flash, among them the new update slot, and
+  restarts the console (reason 0x33). The second writes 7616 and restarts it (0x30). The dashboard then
+  writes 32.
+- **In the middle of a step** the flash does not start any more. So `xe-boot/src/console.rs` keeps the
+  flash of an update only once the console restarts. Turned off before that, it is as before that step.
+  After the first step the console goes on with the second at its next start, and asks for the drive with
+  the update if that is gone.
+- **What is offered.** 17559 does not offer 16202, and an image for a glitch chip with 15574 not 17559.
+- **Room.** A console with 16 MB needs a hard drive or USB drive with 190 MB free, or the update stops
+  after its first restart and says so.
+- **Corona with 4 GB.** Once the console has the versions above, 17559 talks to a chip over the SMC's pins
+  (0xEA00_1020 to 0xEA00_1040, `xenon_gpio.c` in libxenon) and waits until pin 11 is high.
+  **Stand-in:** that pin is always high.
+- **What is installed.** `xboxupd.bin` in the update is CF with CG behind it. They go into the slot that is
+  not in use, and what has no room there into the file `sysupdate.xexp1` or `sysupdate.xexp2`, by slot.
+  The programs named `$flash_…` go into the flash without that, and patches (`.xexp`, `.xttp`) get the
+  slot's number, too. All patches from before are deleted.
+- **CF is made for the console.** In the decrypted CF the console fills in the blocks of the `sysupdate`
+  file (their number at 0x30, then each, 16 bits), the slot at 0x21B, three bytes at 0x21C that are the
+  same in all its CFs, the number of the update at 0x21F, and at 0x220 an HMAC-SHA1 with the CPU key over
+  all before that, with CF's own key in place of the salt. With the wrong slot there CD takes a trap.
+- **A newer CB.** From 13604 to 17559 the console also puts in CB and CD 9231 (seen on a Trinity).
+  `xboxupd.bin` has none. It has to: 14719 and 17559 stop behind CB 9188 and 13121, and 15574 and 17559
+  behind 9230 and 13180.
 
 ## Drives (kernel 17511)
 
@@ -381,8 +435,7 @@ and differ in 17559; the routines checked in the hypervisor have not moved, but 
 (0x2_50B8) is made at 0x2_4D58.
 
 The images were not dumped: xeBuild made them as type `retail` from the same consoles'
-17511 dumps and Microsoft's update. The update number has to be the one in the
-fuses, so that no new fuse is needed.
+17511 dumps and Microsoft's update.
 
 ### Region (Trinity)
 
@@ -463,8 +516,7 @@ backups. [CONSOLES.md](CONSOLES.md#what-we-tried) lists the results for each con
   the key, so the hash differs and it stops: POST 0x69, then 0xFF. That is the console's own check.
   14719 starts behind 9230 on the Trinity and 13180 on the Coronas. Behind 9188 on the Trinity,
   13604, 13599, 12625, 12416 and 9199 start. Behind 13121 on the Coronas, 13604 and 13599 start.
-  These tests used copies of the fuse files with row 2 set back, for the emulator only. 15574 and
-  16202 start with the consoles' own fuses.
+  On the consoles themselves only 15574 and later would start, because of row 2.
 - **12416 and 12625 stop in CD on both Coronas.** CD 12905 stops at POST 0xB9 and CD 13181 takes a
   trap. We do not know why. 9199 was not tried on a Corona.
 - **Hard drive signature (9199, 12416, 12625).** These kernels do not call the routine that newer ones
@@ -498,9 +550,8 @@ Seen on the images xeBuild made for the user's three consoles (type `glitch2`, 1
 - **XeLL** starts instead of the kernel if the SMC says that the eject button turned the
   console on: command 0x01 answers 0x12 instead of 0x11 (values from the Free60 wiki,
   "SMC Command 0x01"). `--eject` does that. Stock images start as usual then.
-- XeLL then shows the fuses and keys, all as in the user's files. It looks for a network
-  for about 20 s first. **Known gap:** it calls every console "Xenon/Zephyr", because the
-  emulated CPU has the version number of the first one (PVR 0x0071_0200).
+- XeLL then shows the keys as in the user's files and the fuses [made here](#fuses). It looks for a
+  network for about 20 s first. It knows a Trinity and a Corona with 4 GB by their names.
 - **Homebrew.** XeXMenu 1.2 starts from the dashboard's list of games, and Freestyle Dash
   3.0.775 from XeXMenu or from `launch.ini` on the hard drive, which DashLaunch reads.
   Both show the drive's files. Call of Duty 4 starts from Freestyle Dash.

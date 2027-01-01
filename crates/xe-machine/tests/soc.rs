@@ -16,6 +16,24 @@ fn fuse_rows_are_0x200_apart() {
     assert!(s.read_u64(phys::FUSES + 12 * 0x200).is_ok(), "past the rows is latch space, not a fuse");
 }
 
+/// As CD does for the 18th update: the second digit of row 8.
+#[test]
+fn a_fuse_is_burned_by_its_own_address_once_there_is_power() {
+    let mut s = soc();
+    let (row, power) = (phys::FUSES + 8 * 0x200, phys::FUSE_POWER);
+    let was = s.fuses;
+    s.write_u64(row + 7 * 8, 1).unwrap();
+    assert_eq!(s.fuses, was, "no power");
+    s.write_u64(power, 1 << 63).unwrap();
+    for bit in 4..8 {
+        s.write_u64(row + bit * 8, 1).unwrap();
+    }
+    s.write_u64(row, 0).unwrap();
+    s.write_u64(power, 0).unwrap();
+    assert_eq!(s.read_u64(row).unwrap(), was[8] | 0x0F00_0000_0000_0000, "what was burned stays");
+    assert_eq!((s.fuses[7], s.fuses[9]), (was[7], was[9]));
+}
+
 #[test]
 fn post_codes_are_recorded() {
     let mut s = soc();

@@ -5,10 +5,9 @@ use std::path::Path;
 
 use serde::Serialize;
 use xe_kernel::update::Update;
-use xe_machine::fuses;
-use xe_nand::{Keys, Nand};
+use xe_nand::{Chain, Nand};
 
-use crate::{BootConfig, load_keys};
+use crate::BootConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct About {
@@ -19,10 +18,12 @@ pub struct About {
     pub made: Option<String>,
 }
 
-/// The board a first bootloader is for. Numbers as J-Runner with Extras lists them;
-/// 9188, 9231, 10918 and 13181 were seen on dumps.
-fn board(first_loader: u16) -> Option<&'static str> {
-    Some(match first_loader {
+/// The board the last CB is for: images for a glitch chip can have another board's
+/// before it. Numbers as J-Runner with Extras lists them; 9188, 9231, 10918 and
+/// 13181 were seen on dumps.
+pub(crate) fn board(chain: &Chain) -> Option<&'static str> {
+    let cb = chain.loaders.iter().rfind(|l| &l.header.name == b"CB")?;
+    Some(match cb.header.build {
         1888..=1960 | 7373..=7378 | 8192 => "Xenon",
         4540..=4590 => "Zephyr",
         5760..=5780 => "Falcon",
@@ -59,13 +60,13 @@ fn month(date: &[u8]) -> Option<String> {
 }
 
 impl About {
-    pub fn of(nand: &Nand, rows: Option<&[u64; 12]>) -> About {
+    pub fn of(nand: &Nand) -> About {
         let builds = |chain: &[&xe_nand::Loader]| {
             let mut all: Vec<u16> = chain.iter().filter(|l| &l.header.name == b"CF").map(|l| l.header.build).collect();
             all.dedup();
             all
         };
-        let used = nand.chain.in_use(rows.map_or(0, fuses::updates));
+        let used = nand.chain.in_use();
         // With several, there is no telling which one starts.
         let dashboard = match builds(&used)[..] {
             [one] => Some(one),
@@ -74,7 +75,7 @@ impl About {
         let vault = nand.keyvault.as_ref().and_then(|k| k.as_ref().ok()).filter(|k| k.zero_fraction() > 0.05);
         let field = |at: usize, len: usize| vault.and_then(|k| k.data.get(at..at + len));
         About {
-            board: nand.chain.loaders.first().and_then(|l| board(l.header.build)),
+            board: board(&nand.chain),
             storage: Some(if nand.image.is_emmc() { "4 GB".into() } else { format!("{} MB", nand.image.data.len() >> 20) }),
             dashboard,
             region: field(0xC8, 2).and_then(|c| region([c[0], c[1]])),
@@ -98,10 +99,7 @@ impl About {
         if let Some(update) = &files.update {
             return Some(About::of_update(Update::open(update, None).ok()?.dashboard()));
         }
-        let keys: Keys = load_keys(&files.keys).ok()?;
-        let nand = Nand::open(std::fs::read(&files.nand).ok()?, &keys).ok()?;
-        let rows = fuses::parse(&std::fs::read_to_string(&files.fuses).ok()?).ok();
-        Some(About::of(&nand, rows.as_ref()))
+        Some(About::of(&crate::flash::open(files).ok()?.nand))
     }
 }
 

@@ -18,6 +18,10 @@ pub const HEADER_LEN: usize = 0x20;
 /// update whose number is that of the update fuses burned (observed: all three
 /// dumps tried hold two, and the kernel that runs is that one).
 pub const CF_UPDATE_COUNT: usize = 0x21F;
+/// Where a decrypted CB has the digits of fuse row 2 it accepts, the highest bit
+/// for the last digit: the last one burned has to be among them (observed: six
+/// builds, 9188 to 13181).
+const CB_ACCEPTS: std::ops::Range<usize> = 0x3B2..0x3B4;
 /// CF keeps its salt after the header, and is encrypted from after that.
 const CF_SALT: std::ops::Range<usize> = 0x20..0x30;
 
@@ -213,13 +217,30 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// The loaders that a console with this many update fuses burned uses. If no
-    /// update fits, or none could be decrypted, that is all of them.
-    pub fn in_use(&self, update_fuses: u8) -> Vec<&Loader> {
-        let fits =
-            |l: &&Loader| &l.header.name == b"CF" && l.decrypted.as_ref().and_then(|d| d.get(CF_UPDATE_COUNT)) == Some(&update_fuses);
-        let slot = self.loaders.iter().find(fits).and_then(|l| l.slot);
+    /// The number and the slot of the newest update.
+    fn newest(&self) -> Option<(u8, Option<usize>)> {
+        let cfs = self.loaders.iter().filter(|l| &l.header.name == b"CF");
+        cfs.filter_map(|l| Some((*l.decrypted.as_ref()?.get(CF_UPDATE_COUNT)?, l.slot))).max_by_key(|u| u.0)
+    }
+
+    /// The loaders that a console uses whose fuses are burned for the newest
+    /// update here. If none could be decrypted, that is all of them.
+    pub fn in_use(&self) -> Vec<&Loader> {
+        let slot = self.newest().and_then(|n| n.1);
         self.loaders.iter().filter(|l| slot.is_none() || l.slot.is_none() || l.slot == slot).collect()
+    }
+
+    /// The number of the newest update here; 0 without one.
+    pub fn newest_update(&self) -> u8 {
+        self.newest().map_or(0, |n| n.0)
+    }
+
+    /// The last digit of fuse row 2, counted from 1, that the CB here accepts.
+    /// None if none could be decrypted that looks.
+    pub fn newest_accepted(&self) -> Option<u8> {
+        let cbs = self.loaders.iter().filter(|l| &l.header.name == b"CB");
+        let mut masks = cbs.filter_map(|l| l.decrypted.as_ref()?.get(CB_ACCEPTS)).map(|m| u16::from_be_bytes([m[0], m[1]]));
+        masks.rfind(|&m| m != 0).map(|m| 16 - m.leading_zeros() as u8)
     }
 }
 

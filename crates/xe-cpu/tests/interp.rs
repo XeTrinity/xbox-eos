@@ -523,7 +523,7 @@ fn sprs() {
     );
     assert_eq!(t.gpr[5], 0x1234);
     assert_eq!(t.sprs[spr::HSPRG0 as usize], 0x2000_0000_0000);
-    assert_eq!(t.gpr[6], 0x0071_0200);
+    assert_eq!(t.gpr[6], 0x0071_0800);
     assert_eq!(t.gpr[7], 0x1234);
 }
 

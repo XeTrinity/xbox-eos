@@ -3,7 +3,7 @@
 //! Addresses here are physical (what the CPU puts on the bus after HRMOR /
 //! translation, with the top four bits of the effective address dropped).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use xe_cpu::{Bus, BusFault};
@@ -31,6 +31,8 @@ pub mod phys {
     /// eFuse rows, one 64-bit row every 0x200 bytes.
     pub const FUSES: u64 = 0x200_0002_0000;
     pub const FUSES_SIZE: u64 = 12 * 0x200;
+    /// Its highest bit is set while fuses are burned (observed).
+    pub const FUSE_POWER: u64 = 0x200_0002_2018;
     /// Hardware random number generator: each 64-bit read returns fresh bits.
     pub const RNG: u64 = 0x200_0002_6000;
     pub const RNG_SIZE: u64 = 0x100;
@@ -160,8 +162,9 @@ pub struct Soc {
     pub dvd: crate::ata::Port<crate::dvd::Dvd>,
     /// Spare (metadata) bytes of each NAND page, when the dump has them.
     pub nand_spare: Vec<[u8; 16]>,
-    /// The console has written to its flash since this was last cleared.
-    pub nand_changed: bool,
+    /// The pages of its flash that the console has written or erased since this was
+    /// last cleared.
+    pub nand_changed: BTreeSet<u32>,
     pub code: crate::code::CodeMap,
 }
 
@@ -204,7 +207,7 @@ impl Soc {
             hdd: crate::ata::Port::new(Default::default()),
             dvd: crate::ata::Port::new(Default::default()),
             nand_spare: Vec::new(),
-            nand_changed: false,
+            nand_changed: BTreeSet::new(),
             code: Default::default(),
         };
         s.init_status();
@@ -398,12 +401,30 @@ impl Soc {
     fn fuse_read(&self, addr: u64, buf: &mut [u8]) -> bool {
         let off = addr - phys::FUSES;
         let row = (off / 0x200) as usize;
-        let within = (off % 0x200) as usize;
+        // The addresses of its bits, for burning, all read as the whole row: the
+        // console looks at the one it has burned (observed).
+        let within = (off % 8) as usize;
         if row >= 12 || within + buf.len() > 8 {
             return false;
         }
         let bytes = self.fuses[row].to_be_bytes();
         buf.copy_from_slice(&bytes[within..within + buf.len()]);
+        true
+    }
+
+    /// Writing 1 burns one bit. Each has 8 bytes of its row, the highest bit first
+    /// (observed: a console that starts a new update burns a digit for it so). It
+    /// lasts as long as the machine, see [`crate::fuses`].
+    fn fuse_write(&mut self, addr: u64, data: &[u8]) -> bool {
+        let off = addr - phys::FUSES;
+        let powered = self.latches.get(&phys::FUSE_POWER).is_some_and(|v| v >> 63 != 0);
+        let Ok(value) = data.try_into().map(u64::from_be_bytes) else { return false };
+        if !off.is_multiple_of(8) {
+            return false;
+        }
+        if powered && value == 1 {
+            self.fuses[(off / 0x200) as usize] |= 1 << (63 - off % 0x200 / 8);
+        }
         true
     }
 
@@ -454,9 +475,9 @@ impl Soc {
             let offset = addr - crate::emmc::BASE;
             let value = if write {
                 let v = u32::from_le_bytes(data.try_into().unwrap());
-                let written = emmc.written_bytes;
                 emmc.write(offset, v, &mut self.nand, &mut Shared { ram: &mut self.ram, graphics: &mut self.gpu.renderer });
-                self.nand_changed |= emmc.written_bytes != written;
+                let wrote = std::mem::take(&mut emmc.wrote);
+                self.nand_changed.extend(wrote.step_by(crate::sfcx::PAGE).map(|at| (at / crate::sfcx::PAGE) as u32));
                 v
             } else {
                 let v = emmc.read(offset);
@@ -857,6 +878,9 @@ impl Bus for Soc {
             self.code.written(phys::RAM_SIZE as u32 + o as u32, n);
             return Ok(());
         }
+        if (phys::FUSES..phys::FUSES + phys::FUSES_SIZE).contains(&addr) {
+            return if self.fuse_write(addr, data) { Ok(()) } else { Err(BusFault { addr, size: n as u8, write: true }) };
+        }
         if addr == phys::POST && n == 8 {
             self.post.push(data[0]);
             return Ok(());
@@ -870,5 +894,5 @@ impl Bus for Soc {
 }
 
 xe_state::state!(Soc {
-    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, emmc, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, code,
-} skip { nand_changed, strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });
+    rom, ram, sram, fuses, nand, rng_state, post, latches, smc, iic, uart_out, pci, sfcx, emmc, gpu, usb, enet, audio, xma, hdd, dvd, nand_spare, nand_changed, code,
+} skip { strict, stub_regs, security_value, mmio_log, mmio_counts, latch_regions, watch, watch_hit });

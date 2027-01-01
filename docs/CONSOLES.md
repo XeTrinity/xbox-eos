@@ -107,26 +107,26 @@ We used a Trinity with 16 MB, a Corona with 16 MB and a Corona with 4 GB. All th
 
 The table uses the build number. For example, 17511 is the dashboard the launcher calls 2.0.17511.0.
 
-| Dashboard | Trinity 16 MB | Corona 16 MB | Corona 4 GB | Fuse file | Game disc started on |
-|---|---|---|---|---|---|
-| 17559 | Works | Works | Works | Original | All three |
-| 17511 | Works | Works | Works | Original | All three |
-| 16202 | Works | Works | Works | Original | Corona 16 MB |
-| 15574 | Works | Works | Works | Original | Trinity, Corona 4 GB |
-| 14719 | Works | Works | Works | One row set back | Trinity |
-| 13604 | Works | Works | Works | One row set back | Corona 16 MB |
-| 13599 | Works | Works | Works | One row set back | Corona 4 GB |
-| 12625 | Works | Stops in CD | Stops in CD | One row set back | Trinity |
-| 12416 | Works | Stops in CD | Stops in CD | One row set back | Trinity |
-| 9199 | Works | Not tried | Not tried | One row set back | Trinity |
+| Dashboard | Trinity 16 MB | Corona 16 MB | Corona 4 GB | Game disc started on |
+|---|---|---|---|---|
+| 17559 | Works | Works | Works | All three |
+| 17511 | Works | Works | Works | All three |
+| 16202 | Works | Works | Works | Corona 16 MB |
+| 15574 | Works | Works | Works | Trinity, Corona 4 GB |
+| 14719 | Works | Works | Works | Trinity |
+| 13604 | Works | Works | Works | Corona 16 MB |
+| 13599 | Works | Works | Works | Corona 4 GB |
+| 12625 | Works | Stops in CD | Stops in CD | Trinity |
+| 12416 | Works | Stops in CD | Stops in CD | Trinity |
+| 9199 | Works | Not tried | Not tried | Trinity |
 
-- **Original** means we used the console's own fuses.
-- **One row set back** means we changed one row in a copy of the fuse file, for the emulator only.
-  Nothing was changed on the consoles.
-- **Stops in CD** means the fourth bootloader stopped. We do not know why.
+**Stops in CD** means the fourth bootloader stopped. We do not know why.
 
-Images made for a glitch chip (RGH) also started, with the consoles' own fuses: 17559, 15574 and
-13604 on all three, and 9199 on the Trinity.
+The emulator makes the console's fuses to fit the image. The real consoles would refuse images of 14719 and
+older by now, because they have burned fuses since. [More about that](BOOT_LOG.md#fuses).
+
+Images made for a glitch chip (RGH) also started: 17559, 15574 and 13604 on all three, and 9199 on the
+Trinity.
 
 The last column lists successful starts. It does not say how far a game ran or whether it was tried on
 the other consoles. For each version from 16202 down, we also tried sound on at least one console.

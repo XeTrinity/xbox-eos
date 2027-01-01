@@ -781,10 +781,7 @@ impl App {
     fn trouble(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let Some(why) = self.console.trouble().map(str::to_string) else { return };
         let boot = self.boot();
-        let no_files = match &boot.update {
-            Some(update) => !update.exists(),
-            None => [&boot.nand, &boot.keys, &boot.fuses].iter().any(|p| !p.exists()),
-        };
+        let no_files = !boot.complete();
         let no_drive = boot.hdd.iter().chain(&boot.usb).any(|p| !p.exists());
         let no_disc = boot.disc.is_some_and(|p| !p.exists());
         let no_card = self.card.is_err() && !self.options.software;

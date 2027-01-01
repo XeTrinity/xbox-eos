@@ -49,7 +49,6 @@ pub struct Collection {
     /// How many of the backups were the console's already, and not brought to replace it.
     settled: usize,
     keys: Vec<(Label, Key)>,
-    fuses: Vec<[u64; 12]>,
     security_values: Vec<u64>,
     rom_pubkey: Option<Vec<u8>>,
     /// What each file that was of use is, in the order they came.
@@ -76,21 +75,20 @@ impl State {
 /// What a console needs, each checked against the others.
 pub struct Verdict {
     pub nand: State,
-    pub fuses: State,
+    pub cpu_key: State,
     pub onebl: State,
     /// Only games need it.
     pub security_value: State,
     /// Things that may go wrong later.
     pub warnings: Vec<String>,
     backup: Option<usize>,
-    rows: Option<[u64; 12]>,
     keys: Keys,
 }
 
 impl Verdict {
     /// Whether the console can be started.
     pub fn ready(&self) -> bool {
-        self.nand.good() && self.fuses.good() && self.onebl.good()
+        self.nand.good() && self.cpu_key.good() && self.onebl.good()
     }
 }
 
@@ -241,7 +239,7 @@ impl Collection {
     fn text(&mut self, text: &str) -> Vec<String> {
         let mut what = Vec::new();
         if let Ok(rows) = fuses::parse(text) {
-            self.fuses.push(rows);
+            self.keys.push((Label::Cpu, fuses::cpu_key(&rows)));
             what.push("fuses".to_string());
         }
         let mut note = |s: &str| {
@@ -317,7 +315,7 @@ impl Collection {
         let mut c = Collection::default();
         let has = BootConfig::in_folder(home);
         if has.complete() {
-            [&has.nand, &has.keys, &has.fuses].into_iter().for_each(|p| c.add(p));
+            [&has.nand, &has.keys, &has.fuses].into_iter().filter(|p| p.exists()).for_each(|p| c.add(p));
             c.settle();
         } else if home.is_dir() {
             c.add(home);
@@ -332,12 +330,11 @@ impl Collection {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.backups.is_empty() && self.keys.is_empty() && self.fuses.is_empty() && self.security_values.is_empty()
+        self.backups.is_empty() && self.keys.is_empty() && self.security_values.is_empty()
     }
 
     pub fn verdict(&self) -> Verdict {
-        let cpu_keys: Vec<Key> =
-            self.fuses.iter().map(fuses::cpu_key).chain(self.keys.iter().filter(|k| k.0 == Label::Cpu).map(|k| k.1)).collect();
+        let cpu_keys: Vec<Key> = self.keys.iter().filter(|k| k.0 == Label::Cpu).map(|k| k.1).collect();
         // Tools name the images they make to be written back; the console's
         // own is preferred.
         let made = |b: &Backup| {
@@ -352,7 +349,6 @@ impl Collection {
         let b = backup.map(|i| &self.backups[i]);
         let cpu = b.and_then(|b| cpu_keys.iter().find(|k| opens_keyvault(&b.nand.image, &b.nand.header, k)));
         let onebl = b.and_then(|b| self.keys.iter().map(|k| k.1).find(|k| opens_loader(&b.nand, k)));
-        let rows = self.fuses.iter().find(|r| cpu.is_none_or(|c| *c == fuses::cpu_key(r))).copied();
         let mut warnings = Vec::new();
 
         let nand = match b {
@@ -376,16 +372,13 @@ impl Collection {
                 State::Good(format!("{} MB", b.megabytes))
             }
         };
-        let fuses = match (b, rows, cpu) {
-            (Some(_), Some(_), Some(_)) => State::Good("The CPU key in them opens the NAND.".into()),
-            (None, Some(_), _) => State::Good("Not checked yet: that takes the NAND backup.".into()),
-            (Some(_), _, None) if !cpu_keys.is_empty() => {
+        let cpu_key = match (b, cpu) {
+            _ if cpu_keys.is_empty() => State::Missing,
+            (Some(_), Some(_)) => State::Good("It opens the NAND.".into()),
+            (None, _) => State::Good("Not checked yet: that takes the NAND backup.".into()),
+            (Some(_), None) => {
                 State::Bad("The CPU key does not open this NAND. They are from two different consoles, or a digit is wrong.".into())
             }
-            (_, None, _) if !cpu_keys.is_empty() => {
-                State::Bad("The CPU key alone is not enough: the console's boot code reads all twelve fuse rows.".into())
-            }
-            _ => State::Missing,
         };
         let claimed = self.keys.iter().any(|k| matches!(k.0, Label::OneBl | Label::Typed));
         let onebl_state = match (b, onebl) {
@@ -399,45 +392,42 @@ impl Collection {
         let security = self.security_values.last().copied();
         Verdict {
             nand,
-            fuses,
+            cpu_key,
             onebl: onebl_state,
             security_value: security
                 .map_or(State::Missing, |_| State::Good("It is only put to use when a game starts, so it cannot be checked here.".into())),
             warnings,
             backup,
-            rows,
             keys: Keys { cpu: cpu.copied(), dvd: None, onebl, rom_pubkey: self.rom_pubkey.clone(), security_value: security },
         }
     }
 
     pub fn about(&self, v: &Verdict) -> Option<About> {
         let nand = Nand::open(self.backups[v.backup?].raw.clone(), &v.keys).ok()?;
-        Some(About::of(&nand, v.rows.as_ref()))
+        Some(About::of(&nand))
     }
 
     /// Keep a copy of what the console needs in `dir`, under the names
     /// [`crate::BootConfig::in_folder`] looks for. Returns whether that was any news.
     pub fn store(&self, v: &Verdict, dir: &Path) -> Result<bool, String> {
-        let (Some(b), Some(rows), true) = (v.backup.map(|i| &self.backups[i]), v.rows, v.ready()) else {
+        let (Some(b), true) = (v.backup.map(|i| &self.backups[i]), v.ready()) else {
             return Err("something is still missing".into());
         };
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let listing: String = rows.iter().enumerate().map(|(i, r)| format!("fuseset {i:02}: {r:016X}\n")).collect();
         let nand = keep(dir, "nand", "bin", &b.raw)?;
-        let fuses = keep(dir, "fuses", "txt", listing.as_bytes())?;
-        Ok(keep(dir, "keys", "toml", v.keys.write().as_bytes())? || nand || fuses)
+        Ok(keep(dir, "keys", "toml", v.keys.write().as_bytes())? || nand)
     }
 }
 
 pub fn unlink(home: &Path) -> Result<(), String> {
     let has = BootConfig::in_folder(home);
-    let away = |p: &PathBuf| put_aside(p).map_err(|e| format!("{}: {e}", p.display()));
-    [has.nand, has.fuses, has.keys].iter().filter(|p| p.exists()).try_for_each(away)
+    let away = |(p, stem): (&PathBuf, &str)| put_aside(p, stem).map_err(|e| format!("{}: {e}", p.display()));
+    [(&has.nand, "nand"), (&has.fuses, "fuses"), (&has.keys, "keys")].into_iter().filter(|f| f.0.exists()).try_for_each(away)
 }
 
-fn put_aside(path: &Path) -> std::io::Result<()> {
+/// Give a file a name that is free.
+pub(crate) fn put_aside(path: &Path, stem: &str) -> std::io::Result<()> {
     let ending = path.extension().unwrap_or_default().to_string_lossy();
-    let stem = ["nand", "keys", "fuses"].into_iter().find(|s| path.file_stem().is_some_and(|n| n == *s)).unwrap_or("nand");
     let data = std::fs::read(path)?;
     let free = |p: &PathBuf| !p.exists() || std::fs::read(p).is_ok_and(|old| old == data);
     let old = (1..).map(|n| path.with_file_name(format!("{stem}-old-{n}.{ending}"))).find(free).unwrap();
@@ -460,7 +450,7 @@ fn keep(dir: &Path, stem: &str, ending: &str, data: &[u8]) -> Result<bool, Strin
                 return Ok(false);
             }
             std::fs::write(&part, data)?;
-            put_aside(&to)?;
+            put_aside(&to, stem)?;
         } else {
             std::fs::write(&part, data)?;
         }
@@ -480,7 +470,7 @@ pub(crate) fn opens_backup(path: &Path, cpu_key: &Key) -> bool {
     nand.is_some_and(|n| opens_keyvault(&n.image, &n.header, cpu_key))
 }
 
-fn opens_keyvault(image: &NandImage, header: &xe_nand::NandHeader, cpu_key: &Key) -> bool {
+pub(crate) fn opens_keyvault(image: &NandImage, header: &xe_nand::NandHeader, cpu_key: &Key) -> bool {
     let Ok(sealed) = image.slice(header.kv_offset as usize, 0x4000) else { return false };
     // Under a wrong key it is noise, with a zero in 256 bytes.
     xe_nand::Keyvault::open(sealed, cpu_key, None).zero_fraction() > 0.05
@@ -583,6 +573,35 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_key_is_enough_without_the_fuses() {
+        let (cpu, onebl) = ([0x11; 16], [0x22; 16]);
+        let mut c = Collection::default();
+        assert_eq!(c.verdict().cpu_key, State::Missing);
+        c.backup(Path::new("nand.bin"), backup(&cpu, 1)).unwrap();
+        c.keys.push((Label::Cpu, [0x33; 16]));
+        assert!(matches!(c.verdict().cpu_key, State::Bad(_)), "another console's");
+        c.typed(&fuses::make(&cpu, 1, 0).iter().enumerate().map(|(i, r)| format!("fuseset {i:02}: {r:016X}\n")).collect::<String>())
+            .unwrap();
+        assert!(c.verdict().cpu_key.good(), "in a listing of the fuses");
+
+        let home = std::env::temp_dir().join(format!("xe-boot-key-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("nand.bin"), backup(&cpu, 1)).unwrap();
+        let has = BootConfig::in_folder(&home);
+        let (listing, key) = (fuses::make(&cpu, 1, 0), |name: &str, k: Key| format!("{name} = \"{}\"\n", xe_crypto::hex(&k)));
+        std::fs::write(&has.keys, key("onebl_key", onebl)).unwrap();
+        assert!(!has.complete());
+        std::fs::write(&has.fuses, listing.iter().enumerate().map(|(i, r)| format!("fuseset {i:02}: {r:016X}\n")).collect::<String>())
+            .unwrap();
+        assert_eq!(has.console_keys().unwrap().cpu, Some(cpu));
+        assert!(has.complete());
+        std::fs::write(&has.keys, key("onebl_key", onebl) + &key("cpu_key", [0x44; 16])).unwrap();
+        std::fs::write(&has.fuses, "not a listing").unwrap();
+        assert_eq!(has.console_keys().unwrap().cpu, Some([0x44; 16]), "the listing is not looked at");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn an_unlinked_console_is_gone_but_its_files_are_not() {
         let home = std::env::temp_dir().join(format!("xe-boot-unlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -590,7 +609,8 @@ mod tests {
         let fill = || {
             std::fs::write(home.join("nand.bin"), backup(&[0x11; 16], 1)).unwrap();
             std::fs::write(home.join("fuses.txt"), "fuseset").unwrap();
-            std::fs::write(home.join("keys.toml"), format!("onebl_key = \"{}\"\n", "22".repeat(16))).unwrap();
+            let keys = Keys { cpu: Some([0x11; 16]), onebl: Some([0x22; 16]), ..Keys::default() };
+            std::fs::write(home.join("keys.toml"), keys.write()).unwrap();
         };
         for _ in 0..2 {
             fill();

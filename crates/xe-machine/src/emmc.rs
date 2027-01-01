@@ -107,6 +107,8 @@ pub struct Emmc {
     pub commands: u64,
     pub read_bytes: u64,
     pub written_bytes: u64,
+    /// Where on the chip a transfer has just put something, until it is taken.
+    pub wrote: std::ops::Range<usize>,
     /// Commands that failed: (command, argument).
     pub failed: Vec<(u32, u32)>,
 }
@@ -134,6 +136,7 @@ impl Default for Emmc {
             commands: 0,
             read_bytes: 0,
             written_bytes: 0,
+            wrote: 0..0,
             failed: Vec::new(),
         }
     }
@@ -267,7 +270,7 @@ impl Emmc {
         if self.command & cmd::DMA != 0 {
             let card = if write { Err(&mut chip[from..from + len]) } else { Ok(&data[..]) };
             if self.dma(card, len, ram) {
-                self.count(write, len);
+                self.count(write.then_some(from), len);
                 self.raise(status::TRANSFER_DONE);
             } else {
                 self.fail(status::ADMA);
@@ -279,8 +282,10 @@ impl Emmc {
         self.raise(if write { status::WRITE_READY } else { status::READ_READY });
     }
 
-    fn count(&mut self, write: bool, len: usize) {
-        *(if write { &mut self.written_bytes } else { &mut self.read_bytes }) += len as u64;
+    fn count(&mut self, written_to: Option<usize>, len: usize) {
+        let Some(at) = written_to else { return self.read_bytes += len as u64 };
+        self.written_bytes += len as u64;
+        self.wrote = at..at + len;
     }
 
     /// Follow the descriptors, from the card (`Ok`) or to it (`Err`).
@@ -346,7 +351,7 @@ impl Emmc {
     fn advance(&mut self, ready: u32) {
         self.at += 4;
         if self.at == self.buffer.len() {
-            self.count(self.target.is_some(), self.at);
+            self.count(self.target, self.at);
             self.end_transfer();
             self.raise(status::TRANSFER_DONE);
         } else if self.at.is_multiple_of(BLOCK_SIZE) {
@@ -385,7 +390,7 @@ xe_state::state!(Emmc {
     read_bytes,
     written_bytes,
     failed,
-});
+} skip { wrote });
 
 #[cfg(test)]
 mod tests {
@@ -440,6 +445,7 @@ mod tests {
 
         ram[0x1000..0x1100].fill(0xEE);
         assert_eq!(go(&mut e, cmd::WRITE_MULTIPLE, R | 0x23, 8, &mut chip, &mut ram), done);
+        assert_eq!(e.wrote, 0x1000..0x1400);
         assert_eq!(chip[0x1000..0x1100], [0xEE; 0x100]);
         assert_eq!(chip[0x1100..0x1400], before[0x700..0xA00]);
         assert_eq!((&chip[..0x1000], &chip[0x1400..]), (&before[..0x1000], &before[0x1400..]));

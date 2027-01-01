@@ -4,12 +4,14 @@
 //! No console keys are embedded anywhere in this project.
 
 pub mod boot;
+pub mod files;
 pub mod header;
 pub mod image;
 pub mod keys;
 pub mod kv;
 
 pub use boot::{Chain, Loader};
+use files::Files;
 pub use header::NandHeader;
 pub use image::NandImage;
 pub use keys::Keys;
@@ -25,7 +27,10 @@ pub struct Nand {
 
 impl Nand {
     pub fn open(raw: Vec<u8>, keys: &Keys) -> Result<Self, String> {
-        let image = NandImage::from_bytes(raw)?;
+        Nand::of(NandImage::from_bytes(raw)?, keys)
+    }
+
+    pub fn of(image: NandImage, keys: &Keys) -> Result<Self, String> {
         let header = NandHeader::parse(&image)?;
 
         let keyvault = keys.cpu.as_ref().map(|cpu| {
@@ -45,6 +50,17 @@ impl Nand {
             patch.iter().flat_map(|p| (0..slots).map_while(|i| p.checked_add(i.checked_mul(header.patch_slot_size as usize)?))).collect();
         let chain = boot::walk_chain(&image, header.cb_offset as usize, &patches, keys.onebl.as_ref(), keys.cpu.as_ref());
         Ok(Nand { image, header, keyvault, chain })
+    }
+
+    /// For how many updates the console has burned a fuse: for all here, or all but
+    /// the newest. The one in `secdata.bin` follows when the console starts with an
+    /// update whose fuse is not burned yet. With one that is behind the fuses it
+    /// takes no further updates (status 0xC0050012, observed with 16202).
+    pub fn burned_updates(&self, cpu_key: &[u8; 16]) -> u8 {
+        let newest = self.chain.newest_update();
+        let secdata = Files::of(&self.image).ok().and_then(|f| f.read(&self.image, "secdata.bin"));
+        let known = secdata.and_then(|d| files::secdata_updates(&d, cpu_key));
+        if known.is_some_and(|k| k.checked_add(1) == Some(newest)) { newest - 1 } else { newest }
     }
 }
 
@@ -187,13 +203,37 @@ mod tests {
     }
 
     #[test]
-    fn the_fuses_say_which_update_starts() {
-        let n = Nand::open(build_updated_image(), &keys(true)).unwrap();
+    fn the_newest_update_starts() {
         let names = |l: Vec<&Loader>| l.iter().map(|l| format!("{} {}", l.header.name(), l.header.build)).collect::<Vec<_>>();
+        let mut img = build_updated_image();
+        let n = Nand::open(img.clone(), &keys(true)).unwrap();
         assert_eq!(names(n.chain.loaders.iter().collect()), ["CB 1234", "CD 1234", "CF 1000", "CG 1000", "CF 2000", "CG 2000"]);
-        assert_eq!(names(n.chain.in_use(3)), ["CB 1234", "CD 1234", "CF 1000", "CG 1000"]);
-        assert_eq!(names(n.chain.in_use(4)), ["CB 1234", "CD 1234", "CF 2000", "CG 2000"]);
-        assert_eq!(n.chain.in_use(9).len(), 6, "no slot fits: name them all");
+        assert_eq!(names(n.chain.in_use()), ["CB 1234", "CD 1234", "CF 2000", "CG 2000"]);
+        assert_eq!(Nand::open(img.clone(), &keys(false)).unwrap().chain.in_use().len(), 6, "no telling: name them all");
+
+        let (a, b) = img[0x7_0000..].split_at_mut(0x1_0000);
+        a.swap_with_slice(b);
+        assert_eq!(names(Nand::open(img, &keys(true)).unwrap().chain.in_use()), ["CB 1234", "CD 1234", "CF 2000", "CG 2000"]);
+    }
+
+    #[test]
+    fn the_loaders_say_what_fuses_they_expect() {
+        let expects = |img, k: &Keys| {
+            let n = Nand::open(img, k).unwrap();
+            (n.chain.newest_update(), n.chain.newest_accepted())
+        };
+        let with = |mask: u16| {
+            let mut img = build_updated_image();
+            let mut cb = loader(b"CB", 0x400, 0xA1);
+            cb[0x3B2..0x3B4].copy_from_slice(&mask.to_be_bytes());
+            img[0x8000..0x8400].copy_from_slice(&encrypt(cb, &derive(&TEST_1BL, &[0xA1; 16], None)));
+            img
+        };
+        assert_eq!(expects(with(0b1101), &keys(true)), (4, Some(4)));
+        assert_eq!(expects(with(1), &keys(true)), (4, Some(1)));
+        assert_eq!(expects(with(0), &keys(true)), (4, None), "a CB that does not look");
+        assert_eq!(expects(with(1), &keys(false)), (0, None), "nothing can be decrypted");
+        assert_eq!(expects(build_image(), &keys(true)).0, 0, "never updated");
     }
 
     #[test]

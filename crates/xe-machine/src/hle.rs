@@ -1,6 +1,6 @@
 //! High-level stand-ins for guest routines the emulator cannot run as-is.
 //!
-//! All but the last cover signature checks. The first are those made with
+//! The first four cover signature checks. The first are those made with
 //! the boot ROM's RSA public key. That key lives in the CPU's mask ROM, which
 //! this project does not ship, so the checks would fail. Since the emulator
 //! only boots the user's own NAND dump, which already passed those checks
@@ -28,10 +28,21 @@
 //! as a game made only for downloads. A real console with its own software
 //! does that too; images made by xeBuild leave the check out. The emulator
 //! reports every program on a disc as allowed.
+//!
+//! Two more stand in for hardware. A Corona with 4 GB has a chip that tells
+//! over a pin when it is ready. There is none here, only that pin
+//! ([`CHIP_READY`]), which is always high. And a console with a NAND dump does
+//! not have the fuses of the real one: [`crate::fuses`] makes rows that fit what is
+//! in its flash, so it also starts programs that the real one would refuse as
+//! too old.
 
 use crate::Machine;
 use crate::{dvd_auth, game_disc};
 use xe_cpu::Bus;
+
+/// A pin beside the SMC ([`crate::smc`]). Kernel 17559 talks to the chip over pins 6, 7
+/// and 14, and does not go on before this one is high (observed).
+pub(crate) const CHIP_READY: u32 = 1 << 11;
 
 /// Replace the guest routine that starts at a physical address (DRAM,
 /// after view aliases are removed: the hypervisor runs the same code at

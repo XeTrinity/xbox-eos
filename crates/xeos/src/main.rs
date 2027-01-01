@@ -64,7 +64,9 @@ the console writes lasts until the end of the run (and goes into --save states).
 What it wrote to a USB drive is gone once that is disconnected.
 --fast-drives makes the disc and the drives quicker than real ones.
 --settings keeps the console's settings, such as its language, for the next run.
-With a NAND dump they go into a file beside FILE that is for that dump alone.
+With a NAND dump they go into a file beside FILE that is for that dump alone, and
+so do system updates.
+--fuses is only read for the CPU key, if FILE of --keys has none.
 Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch and --interpret run every instruction in the
@@ -170,7 +172,7 @@ fn setup(o: &Opts, paths: &[&str]) -> Result<(), String> {
     let v = c.verdict();
     println!();
     for (name, state) in
-        [("NAND backup", &v.nand), ("Fuses", &v.fuses), ("1BL key", &v.onebl), ("Security value (for games)", &v.security_value)]
+        [("NAND backup", &v.nand), ("CPU key", &v.cpu_key), ("1BL key", &v.onebl), ("Security value (for games)", &v.security_value)]
     {
         match state {
             State::Good(what) => println!("{name}: ok. {what}"),

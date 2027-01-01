@@ -11,7 +11,8 @@ your drives, but [not your profiles](#changing-the-dashboard).
   text without a [NAND backup](#known-issues). It has to be dashboard 16091 or newer: older updates
   [do not have all that is needed](CONSOLES.md#microsofts-updates). The console's serial number, which it
   wants before it formats a hard drive, is twelve zeros.
-- **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here.
+- **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here. It
+  runs as it is in your NAND backup, with the dashboard that is on it. xbox-eos does not update or change it.
 
 ## Changing the dashboard
 
@@ -150,8 +151,12 @@ These need an image made for a console with a glitch chip (RGH).
 ## Your files
 
 Your NAND backup is never written to. What your console changes, such as its settings, is kept in your
-`user` folder in a `console-settings-….bin` for each backup. Delete it while the console is off to have
-the console as it is in the backup. A system update that the console installs does not last.
+`user` folder in a `console-settings-….bin` for each backup. To have the console as it is in the backup
+again, choose "Go back" under "My own console" in the settings while it is off.
+
+**System updates** that you accept on your own console last, as on a real one. A console with 16 MB of storage needs a hard drive
+or USB drive with room for one. If you turn it off in the middle, leave the drives in: it goes on at its
+next start or asks you again. Your real console and its backup are never changed.
 
 Removing a console deletes nothing: its files stay in your `user` folder, with `-old-1` in their
 names. System updates are in its folder `updates`, and you can delete them on the console setup page. To

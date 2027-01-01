@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Check, Folder, FolderOpen, FolderPlus, Pipette, Scale, Trash2, X } from "lucide-react";
+import { Check, Folder, FolderOpen, FolderPlus, Pipette, RotateCcw, Scale, Trash2, X } from "lucide-react";
 import { useCallback, useState } from "react";
 import type { PageProps } from "./app";
 import { ConsoleOptions } from "./console-options";
@@ -9,6 +9,7 @@ import * as native from "./native";
 import { Column, Group, Page, Row } from "./page";
 import { Button } from "./ui/button";
 import { Choice } from "./ui/choice";
+import { Dialog } from "./ui/dialog";
 import { Slider } from "./ui/slider";
 import { Switch } from "./ui/switch";
 
@@ -39,6 +40,13 @@ const regions: { value: native.Region; name: string }[] = [
 ];
 
 export function SettingsPage({ prefs, running, change, tell, attempt }: PageProps) {
+  const [asking, setAsking] = useState(false);
+  const [resets, setResets] = useState(0);
+  const reset = async () => {
+    setAsking(false);
+    await attempt("Your console was not changed", native.resetConsole());
+    setResets((n) => n + 1);
+  };
   const flip = (name: string, which: "mute" | "fullscreen" | "fast_drives") => (
     <Row name={name}>
       <Switch name={name} on={prefs[which]} onChange={(on) => change({ [which]: on })} />
@@ -82,7 +90,7 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
             <Choice name="Console region" value={prefs.region} options={regions} onChange={(region) => change({ region })} />
           </Row>
         </Group>
-        <ConsoleOptions prefs={prefs} running={running} tell={tell} />
+        <ConsoleOptions prefs={prefs} running={running} tell={tell} resets={resets} />
         <Group name="Controller">
           <Controller tell={tell} />
         </Group>
@@ -140,6 +148,21 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
               Clear
             </Button>
           </Row>
+          {prefs.own_console && (
+            <Row
+              name={
+                <>
+                  My own console
+                  <p className="mt-0.5 font-normal text-pretty text-muted">Go back to how it is in your NAND backup.</p>
+                </>
+              }
+            >
+              <Button disabled={running !== null} title={running ? "Turn the console off first" : undefined} onClick={() => setAsking(true)}>
+                <RotateCcw />
+                Go back
+              </Button>
+            </Row>
+          )}
         </Group>
         <Group name="About">
           <Row name="xbox-eos">
@@ -150,6 +173,21 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
           </Row>
         </Group>
       </Column>
+      <Dialog
+        open={asking}
+        onClose={() => setAsking(false)}
+        title="Go back to your NAND backup?"
+        close="Cancel"
+        actions={
+          <Button look="primary" onClick={reset}>
+            Go back
+          </Button>
+        }
+      >
+        <p className="text-[13px] text-pretty text-muted">
+          The system updates your console has installed and the changes to its settings are lost. What is on its drives stays.
+        </p>
+      </Dialog>
     </Page>
   );
 }

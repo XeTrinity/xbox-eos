@@ -190,7 +190,7 @@ pub struct Config {
     /// the start, name and position.
     pub script: Vec<(f64, String, i32)>,
     pub menu: Option<menu::Shown>,
-    /// What the user has to know about their drives. It is told only once, so a restart must
+    /// What the user has to know at a start. It is told only once, so a restart must
     /// not lose it, as it does the snapshot.
     pub warn: Sender<String>,
 }
@@ -474,6 +474,7 @@ fn run(
                     }
                 }
                 Cmd::Reset => {
+                    s.m.leave();
                     let Some(mut new) = start_or_wait(&cfg, &rx, &shared, &shown) else { return };
                     swap_drives(&mut s, &mut new);
                     shown.set(None);
