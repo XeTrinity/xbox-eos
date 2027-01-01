@@ -19,11 +19,8 @@ pub enum Cmd {
     Run,
     Pause,
     Step(u64),
-    Reset,
     Save(PathBuf),
     Load(PathBuf),
-    /// Plug the controller in or pull it out.
-    Plug(bool),
     Controls(Controls),
     /// Press the eject button.
     Eject,
@@ -102,8 +99,6 @@ pub struct Snapshot {
     pub code: Vec<(u64, u32, String)>,
     /// Most recent instructions executed, oldest first.
     pub flow: Vec<(u64, u32, String)>,
-    /// Frames the console has put on the screen each second.
-    pub fps: f32,
     /// The console's time over real time.
     pub speed: f32,
     /// The outcome of the last save or load. Each is an `Arc` of its own, which
@@ -111,7 +106,6 @@ pub struct Snapshot {
     pub message: Arc<str>,
     pub threads: Vec<ThreadView>,
     pub uart: String,
-    pub plugged: bool,
     pub drives: Drives,
 }
 
@@ -119,7 +113,6 @@ pub struct Snapshot {
 #[derive(Clone, Default)]
 pub struct Drives {
     pub tray_open: bool,
-    pub disc: Option<String>,
     pub disc_read: u64,
     /// Bytes read and written, when a hard drive is attached.
     pub hdd: Option<[u64; 2]>,
@@ -168,12 +161,10 @@ impl Default for Snapshot {
             slb_len: 0,
             code: Vec::new(),
             flow: Vec::new(),
-            fps: 0.0,
             speed: 0.0,
             message: Arc::default(),
             threads: Vec::new(),
             uart: String::new(),
-            plugged: false,
             drives: Drives::default(),
         }
     }
@@ -267,7 +258,6 @@ struct Session {
     pictures: Vec<Arc<Screen>>,
     /// At the last [`Session::picture`].
     drawn: Drawn,
-    fps: f32,
     speed: f32,
     message: Arc<str>,
     used: Used,
@@ -295,7 +285,6 @@ fn start(cfg: &Config) -> Result<Session, String> {
         mips_history: Vec::new(),
         pictures: Vec::new(),
         drawn: (0, 0),
-        fps: 0.0,
         speed: 0.0,
         message: Arc::default(),
         used: p.used,
@@ -387,17 +376,16 @@ fn resume_from(s: &mut Session, cfg: &Config, path: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Start a session. On failure show why and try again at each restart
-/// request; None when the window has closed.
+/// Start a session. On failure show why, and return once the window has let go of
+/// this thread: one that ends before counts as broken down.
 fn start_or_wait(cfg: &Config, rx: &Receiver<Cmd>, shared: &Mutex<Snapshot>, shown: &Shown) -> Option<Session> {
-    loop {
-        match start(cfg) {
-            Ok(s) => return Some(s),
-            Err(e) => {
-                shared.lock().unwrap().error = Some(e);
-                (shown.repaint)();
-                while !matches!(rx.recv().ok()?, Cmd::Reset) {}
-            }
+    match start(cfg) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            shared.lock().unwrap().error = Some(e);
+            (shown.repaint)();
+            while rx.recv().is_ok() {}
+            None
         }
     }
 }
@@ -422,7 +410,7 @@ fn run(
     }
     let began = s.m.cpus[0].tb;
     let mut running = autorun;
-    let mut frames = (Instant::now(), s.m.soc.gpu.swaps, s.m.cpus[0].tb);
+    let mut timed = (Instant::now(), s.m.cpus[0].tb);
     let mut mips = 0.0;
     let mut window = (Instant::now(), 0u64);
     let mut swapped = Instant::now();
@@ -473,19 +461,6 @@ fn run(
                         note_stop(&mut s, stop);
                     }
                 }
-                Cmd::Reset => {
-                    s.m.leave();
-                    let Some(mut new) = start_or_wait(&cfg, &rx, &shared, &shown) else { return };
-                    swap_drives(&mut s, &mut new);
-                    shown.set(None);
-                    new.m.soc.dvd.unit.next = s.m.soc.dvd.unit.next.take();
-                    s = new;
-                    sound.lock().unwrap().clear();
-                    running = autorun;
-                    window = (Instant::now(), 0);
-                    frames = (Instant::now(), 0, 0);
-                    mips = 0.0;
-                }
                 Cmd::Save(p) => {
                     s.message = match s.m.save_file(&p) {
                         Ok(()) => format!("saved {}", p.display()),
@@ -499,9 +474,8 @@ fn run(
                     } else {
                         sound.lock().unwrap().clear();
                     }
-                    frames = (Instant::now(), s.m.soc.gpu.swaps, s.m.cpus[0].tb);
+                    timed = (Instant::now(), s.m.cpus[0].tb);
                 }
-                Cmd::Plug(on) => s.m.soc.plug_pad(on),
                 Cmd::Eject => s.m.soc.press_eject(),
                 Cmd::Disc(None) => s.m.soc.change_disc(None),
                 Cmd::Disc(Some(d)) => {
@@ -578,11 +552,10 @@ fn run(
                 }
                 window = (Instant::now(), 0);
             }
-            if frames.0.elapsed() >= Duration::from_secs(1) {
-                let (swaps, time, passed) = (s.m.soc.gpu.swaps, s.m.cpus[0].tb, frames.0.elapsed().as_secs_f32());
-                s.fps = swaps.saturating_sub(frames.1) as f32 / passed;
-                s.speed = time.saturating_sub(frames.2) as f32 / 50e6 / passed;
-                frames = (Instant::now(), swaps, time);
+            if timed.0.elapsed() >= Duration::from_secs(1) {
+                let (time, passed) = (s.m.cpus[0].tb, timed.0.elapsed().as_secs_f32());
+                s.speed = time.saturating_sub(timed.1) as f32 / 50e6 / passed;
+                timed = (Instant::now(), time);
             }
             note_stop(&mut s, stop);
             if s.stop.is_some() || s.m.soc.smc.power().is_some() {
@@ -718,7 +691,6 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
         slb_len: c.slb.len(),
         code,
         flow,
-        fps: s.fps,
         speed: s.speed,
         message: s.message.clone(),
         threads: m
@@ -733,10 +705,8 @@ fn capture(s: &mut Session, state: RunState, mips: f64) -> Snapshot {
             })
             .collect(),
         uart: String::from_utf8_lossy(&m.soc.uart_out[m.soc.uart_out.len().saturating_sub(2000)..]).into_owned(),
-        plugged: m.soc.usb.plugged(),
         drives: Drives {
             tray_open: m.soc.smc.tray.state != tray::state::CLOSED,
-            disc: m.soc.dvd.unit.disc.as_ref().map(|d| d.path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
             disc_read: m.soc.dvd.read_bytes,
             hdd: m.soc.hdd.unit.image.is_some().then_some([m.soc.hdd.read_bytes, m.soc.hdd.written_bytes]),
             usb: m.soc.usb.disks.iter().filter(|d| d.image.is_some()).map(|d| [d.read_bytes, d.written_bytes]).collect(),
