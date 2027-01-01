@@ -14,6 +14,16 @@ whatever writes it. What a maintainer asks for wins over them.
   a real Xbox 360. A difference is a bug, even if no game is known to notice it.
 - **Then improve on it.** Running faster, loading faster and what makes the emulator nicer to
   use are welcome, as long as games keep working as on a console.
+- **Everything new belongs to one of three parts.** Say which one before you build it:
+  1. **The console:** kernel, devices, dashboard, games. It does what a real Xbox 360 does and
+     nothing more. We do not change Microsoft's dashboard or make our own.
+  2. **The emulator around it:** launcher, window, mouse and keyboard, saved states, speed,
+     changing drives. New features go here, where programs on the console do not notice them.
+  3. **Add-ons:** mods, plugins, homebrew dashboards. Off unless the user wants them, and loaded
+     as on a modified console.
+- **Dashboard 17559 has full support.** Features are made for it and checked with it. Older ones
+  get the basics: they start, a controller works, games run, and data on drives is safe. A
+  feature may be missing there, but must not break those.
 - **Two ways to start, both kept.** From the user's own NAND files, which run the console's
   whole boot chain, and from Microsoft's system update with our own kernel
   (`crates/xe-kernel`), which needs no console. Do not break or drop one for the other.
