@@ -112,8 +112,9 @@ Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-
   title starts. The console is one for North America, and turns into one for another region while a game
   or a disc in the dashboard needs that. So games that ask for the region get an answer that suits them.
 - The console's own settings are in `console-settings.bin`, in the order and with the numbers of
-  `ExGetXConfigSetting` (`src/settings.rs`). A new console has this computer's time zone in them, if the
-  dashboard knows one with the same time. The launcher changes that file, or the one beside a NAND dump,
+  `ExGetXConfigSetting` (`src/settings.rs`). Unlike a real one, a new console has been through its first
+  setup: it has the answers that fit its region, and this computer's time zone, if the dashboard knows one
+  with the same time. `xeos` starts one without any. The launcher changes that file, or the one beside a NAND dump,
   while the console is off (`xe-boot/src/options.rs`). It has no copy of its own.
   [What is where](BOOT_LOG.md#what-a-user-sets-in-the-dashboard-17559).
 - A saved state has the kernel's part and the machine's, and fits only the same region and the same files

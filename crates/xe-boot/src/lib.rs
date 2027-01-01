@@ -52,9 +52,9 @@ pub struct BootConfig {
     pub settings: Option<PathBuf>,
     /// The user's folder, where it is kept which dashboard used a drive last.
     pub home: Option<PathBuf>,
-    /// Whether a console that starts from an update, and has no settings yet, gets
-    /// this computer's time zone.
-    pub local_zone: bool,
+    /// Whether a console that starts from an update, and has no settings yet, goes
+    /// straight to its dashboard. A real one begins with its first setup.
+    pub skip_setup: bool,
     /// Stop on accesses to devices that are not modeled (off: log them
     /// and read zero).
     pub strict: bool,
@@ -95,7 +95,7 @@ impl Default for BootConfig {
             region: Default::default(),
             settings: None,
             home: None,
-            local_zone: false,
+            skip_setup: false,
             strict: true,
             stub_regs: Vec::new(),
             trace_len: 48,
@@ -128,7 +128,7 @@ impl BootConfig {
             region: s.region,
             settings: Some(home.join("console-settings.bin")),
             home: Some(home.into()),
-            local_zone: true,
+            skip_setup: true,
             ..Self::in_folder(home)
         }
     }

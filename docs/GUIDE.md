@@ -89,13 +89,13 @@ are the same settings as in the console's dashboard, not a second set: what you 
 changed in the other. While the console is on, change them in its dashboard.
 
 - Each console has its own: the one from Microsoft's update, and each NAND backup.
-- "First-time setup at the next start" is on for a new console. Turn it off to go straight to the dashboard. If
-  you have not chosen a language and country, you get those that the setup would have offered first.
+- A new console from Microsoft's update goes straight to the dashboard. It has your computer's time zone, and
+  the language and country that fit its region: English and the United States if it is region free. For the
+  setup that a real console begins with, turn on "First-time setup at the next start".
 - An older dashboard may not have every language, and is in English then. 16091 has no Dutch, no Turkish and
   no simplified Chinese.
 - "Normal" or "Widescreen" is only there for the resolutions that can be both, as on the console.
 - With "Disc" under "Start with", a game starts by itself instead of waiting in the dashboard.
-- A new console from Microsoft's update gets your computer's time zone.
 - A quick save brings back the settings it was made with.
 
 ## Games

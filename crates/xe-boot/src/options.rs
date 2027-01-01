@@ -178,25 +178,28 @@ pub fn change(cfg: &BootConfig, change: &Change) -> Result<(), String> {
 }
 
 /// What a console with a system update starts with, and what is wrong with the
-/// file. A new one gets this computer's time zone if `cfg` says so, as its first
-/// setup does not ask for one.
+/// file.
 pub(crate) fn of_update(cfg: &BootConfig, file: &Path) -> Result<(Settings, Option<String>), String> {
     match std::fs::read(file) {
         Ok(kept) => {
             let (settings, whole) = settings::read(&kept);
             Ok((settings, (!whole).then(|| format!("{} is damaged", file.display()))))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok((new(cfg.local_zone.then(zone::local).flatten()), None)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((if cfg.skip_setup { ready(cfg.region) } else { Settings::new() }, None)),
         Err(e) => Err(format!("{}: {e}", file.display())),
     }
 }
 
-fn new(zone: Option<(zone::Zone, bool)>) -> Settings {
+/// Those of a new console that goes straight to its dashboard, with this computer's
+/// time zone.
+fn ready(region: Region) -> Settings {
     let mut r = Record::Update { file: PathBuf::new(), settings: Settings::new() };
-    if let Some((zone, changes)) = zone {
+    if let Some((zone, changes)) = zone::local() {
         r.set_zone(&zone);
         r.flag(flag::NO_DAYLIGHT_SAVING, !changes);
     }
+    r.flag(flag::SET_UP, true);
+    r.answer_setup(region);
     let Record::Update { settings, .. } = r else { unreachable!() };
     settings
 }
@@ -444,24 +447,27 @@ mod tests {
     }
 
     #[test]
-    fn a_new_console_has_its_zone_and_begins_with_its_setup() {
+    fn a_new_console_goes_straight_to_the_dashboard_if_it_is_to() {
         let (file, mut cfg) = console("new");
         let new = read(&cfg).unwrap();
         assert_eq!((new.language, new.country, new.size.as_deref(), new.zone), (None, None, Some("1280 x 720"), None));
         assert!(new.first_setup && new.sounds && new.daylight_saving && new.start_disc == Some(false));
+        cfg.skip_setup = true;
+        let here = zone::local().map(|(z, _)| z.name());
+        for (region, language, country) in [(Region::Free, 1, 103), (Region::Japan, 2, 53)] {
+            cfg.region = region;
+            let new = read(&cfg).unwrap();
+            assert_eq!((new.first_setup, new.language, new.country), (false, Some(language), Some(country)));
+            assert_eq!(new.zone, here);
+        }
         assert!(!file.exists(), "reading keeps nothing");
 
-        cfg.local_zone = true;
-        let here = zone::local().map(|(z, _)| z.name());
-        assert_eq!(read(&cfg).unwrap().zone, here);
-        change(&cfg, &Change { language: Some(3), ..Default::default() }).unwrap();
-        assert_eq!(read(&cfg).unwrap().zone, here);
-
-        // Without its setup it has a country all the same, and what was chosen stays.
-        cfg.region = Region::Japan;
+        // Who wants the setup can have it, and without it what was chosen stays.
+        change(&cfg, &Change { first_setup: Some(true), language: Some(3), ..Default::default() }).unwrap();
+        assert!(read(&cfg).unwrap().first_setup);
         change(&cfg, &Change { first_setup: Some(false), ..Default::default() }).unwrap();
         let now = read(&cfg).unwrap();
-        assert_eq!((now.first_setup, now.language, now.country), (false, Some(3), Some(53)));
+        assert_eq!((now.first_setup, now.language, now.country, now.zone), (false, Some(3), Some(53), here));
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
