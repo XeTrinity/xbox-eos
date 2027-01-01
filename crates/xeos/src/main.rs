@@ -32,6 +32,9 @@ USAGE:
                       [--disc FILE.iso [--play]] [--fast-drives]
                       [--rtc YYYY-MM-DD[THH:MM[:SS]]] [--cache DIR] [--eject]
                       [--frames DIR [--every N]] [--settings FILE]
+                      [--calls N] [--trace-skip FROM-TO,...] [--break-thread N]
+                      [--dis ADDR[:COUNT],...] [--show-mmu] [--show-pci]
+                      [--show-latches]
                       run the NAND boot chain from CB until it stops
   xeos boot --update FILE.zip [--region NAME] ...
                       start with our own kernel from Microsoft's system update
@@ -72,6 +75,14 @@ Defaults: --nand user/nand.bin  --keys user/keys.toml  --out user/out
           --fuses user/fuses.txt  --steps 10000000
 --trace, --calls, --watch and --interpret run every instruction in the
 interpreter; otherwise code that runs a lot is recompiled. Results are the same.
+--trace-skip leaves code at these addresses, such as an idle loop, out of --trace.
+--calls lists the last N function calls at the end of the run.
+--break-thread makes --break and --log-pc count on one CPU thread only; not with
+--update.
+At the end of the run, for the CPU thread that ran last, --dis disassembles at the
+addresses it sees and --show-mmu lists how it maps memory. --show-pci lists where
+the PCI devices are, and --show-latches the values of registers that only store
+what is written to them.
 --parallel runs the CPU threads side by side on several host threads. That is
 faster when many are busy, but does not repeat exactly.
 --cache keeps recompiled code and shaders in a folder for the next run.
@@ -112,7 +123,17 @@ impl Opts {
         while let Some(a) = it.next() {
             if matches!(
                 a.as_str(),
-                "--lax" | "--interpret" | "--parallel" | "--hdd-scratch" | "--fast-drives" | "--play" | "--stray" | "--eject"
+                "--lax"
+                    | "--interpret"
+                    | "--parallel"
+                    | "--hdd-scratch"
+                    | "--fast-drives"
+                    | "--play"
+                    | "--stray"
+                    | "--eject"
+                    | "--show-mmu"
+                    | "--show-pci"
+                    | "--show-latches"
             ) {
                 flags.push((a[2..].into(), "1".into()));
             } else if let Some(name) = a.strip_prefix("--") {
@@ -778,8 +799,6 @@ fn boot(o: &Opts) -> Result<(), String> {
             println!("  tlb va {:#014x} +{:#x} -> {:#014x}", t.ea, t.size, t.pa);
         }
     }
-    // --dis EA[:COUNT] (comma-separated list): disassemble through the
-    // current thread's translation.
     if let Some(list) = o.get("dis") {
         for item in list.split(',') {
             let (ea, n) = match item.split_once(':') {
@@ -1047,6 +1066,14 @@ mod tests {
     fn a_region_is_refused_without_an_update() {
         let args = ["--region", "japan", "--nand", "none.bin"].map(String::from);
         assert!(boot(&Opts::parse(&args).unwrap()).is_err_and(|e| e.contains("--region")));
+    }
+
+    #[test]
+    fn what_to_show_at_the_end_takes_no_value() {
+        let args = ["--show-mmu", "--show-pci", "--show-latches", "--hdd", "drive.img"].map(String::from);
+        let o = Opts::parse(&args).unwrap();
+        assert!(["show-mmu", "show-pci", "show-latches"].iter().all(|name| o.get(name).is_some()));
+        assert_eq!(o.get("hdd"), Some("drive.img"));
     }
 
     #[test]
