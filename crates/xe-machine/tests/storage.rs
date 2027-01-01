@@ -679,6 +679,27 @@ fn a_format_is_the_one_the_console_makes() {
     assert_eq!(page(0x1_3122_D000)[..0x16], *b"\xFE\xFF\0H\0a\0r\0d\0 \0D\0r\0i\0v\0e");
 }
 
+#[test]
+fn a_drive_that_cannot_be_read_is_not_a_blank_one() {
+    let (img, larger) = (Temp::new("unreadable"), Temp::new("unreadable-larger"));
+    DiskImage::create(&img.0, 8_000_000_000 / 512).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    fatx::format(&mut d).unwrap();
+    let mut to = d.successor(&larger.0, 9_000_000_000 / 512).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&img.0).unwrap().set_len(STORAGE).unwrap();
+    assert!(fatx::formatted(&mut d).is_err());
+    assert!(fatx::grow(&mut d, &mut to, |_, _| ()).is_err());
+}
+
+#[test]
+fn a_drive_that_ends_before_its_storage_is_a_blank_one() {
+    let img = Temp::new("too-small");
+    DiskImage::create(&img.0, 1 << 11).unwrap();
+    let mut d = DiskImage::open(&img.0, false).unwrap();
+    assert!(!fatx::formatted(&mut d).unwrap());
+    assert!(fatx::format(&mut d).unwrap_err().to_string().contains("too small"));
+}
+
 /// The table has one entry more than the drive has clusters (observed), which
 /// can take a page of its own.
 #[test]

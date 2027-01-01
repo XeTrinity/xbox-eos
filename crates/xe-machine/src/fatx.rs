@@ -75,9 +75,12 @@ fn find(disk: &mut DiskImage) -> Result<Option<(u64, Option<usb_volume::Place>)>
         },
     };
     let base = place.as_ref().map_or(STORAGE, |p| p.table);
+    if base / SECTOR as u64 >= disk.sectors {
+        return Ok(None);
+    }
     let mut h = [0; SECTOR];
-    let there = disk.read(base / SECTOR as u64, &mut h).is_ok() && &h[..4] == b"XTAF";
-    Ok(there.then_some((base, place)))
+    disk.read(base / SECTOR as u64, &mut h)?;
+    Ok((&h[..4] == b"XTAF").then_some((base, place)))
 }
 
 /// Whether the console finds storage on the drive.
