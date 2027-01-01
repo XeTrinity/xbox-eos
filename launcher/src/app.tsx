@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { DrivesPage } from "./drives";
+import { DrivesPage, lacksDrive, NewDrive } from "./drives";
 import { LibraryPage } from "./library";
 import * as native from "./native";
 import { Power } from "./power";
@@ -19,6 +19,9 @@ export type PageProps = {
   running: native.Running | null;
   about: native.About | null;
   go: (page: PageName) => void;
+  /** Start the console with a disc or without. It asks for a drive first if there is none. */
+  play: (disc: string | null) => void;
+  addDrive: () => void;
   change: (change: Partial<native.Settings>) => void;
   tell: (title: string, text: string, details?: string) => void;
   /** Wait for something and look again, or tell that it went wrong. Returns
@@ -34,6 +37,9 @@ export function App() {
   const [page, setPage] = useState<PageName>("library");
   const [told, setTold] = useState<Told>();
   const [asked, setAsked] = useState(false);
+  /** While the user is asked for a hard drive. With `start` the console starts after that. */
+  const [asksDrive, setAsksDrive] = useState<{ start?: { disc: string | null } }>();
+  const [withoutDrive, setWithoutDrive] = useState(false);
 
   const tell = useCallback((title: string, text: string, details?: string) => {
     setTold({ title, text, details });
@@ -81,7 +87,7 @@ export function App() {
     [look, tell],
   );
   const drives = useDrives(tell);
-  const updates = useUpdates({ attempt, tell });
+  const updates = useUpdates(attempt);
 
   useEffect(() => {
     void look();
@@ -113,7 +119,11 @@ export function App() {
     setPrefs((p) => p && { ...p, ...change });
     native.changeSettings(change).then(lookAtPrefs, (e) => tell("The settings were not kept", String(e)));
   };
-  const props: PageProps = { prefs, games, running, about, go: setPage, change, tell, attempt };
+  const start = (disc: string | null) => void attempt("The console did not start", native.play(disc));
+  const play = (disc: string | null) => (lacksDrive(prefs) && !withoutDrive ? setAsksDrive({ start: { disc } }) : start(disc));
+  const startAsked = () => asksDrive?.start && start(asksDrive.start.disc);
+  const addDrive = () => setAsksDrive({});
+  const props: PageProps = { prefs, games, running, about, go: setPage, play, addDrive, change, tell, attempt };
 
   return (
     <div className="flex h-full">
@@ -125,6 +135,26 @@ export function App() {
       {page === "console" && <SetupPage {...props} updates={updates} />}
       {page === "settings" && <SettingsPage {...props} />}
 
+      {asksDrive && (
+        <NewDrive
+          first={{
+            onHave: () => setPage("drives"),
+            onSkip:
+              asksDrive.start &&
+              (() => {
+                setWithoutDrive(true);
+                startAsked();
+              }),
+          }}
+          usual={prefs.drives_folder}
+          onClose={() => setAsksDrive(undefined)}
+          onMade={() => {
+            void look();
+            void drives.look();
+            startAsked();
+          }}
+        />
+      )}
       <Dialog open={asked} onClose={() => setAsked(false)} title={told?.title ?? ""}>
         <p className="text-[13px] text-pretty text-muted">{told?.text}</p>
         {told?.details && (

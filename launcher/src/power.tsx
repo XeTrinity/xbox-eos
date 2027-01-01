@@ -18,7 +18,7 @@ const questions = {
   off: { title: "Turn the console off?", yes: "Turn off" },
 } as const;
 
-export function Power({ prefs, games, running, about, go, attempt }: PageProps) {
+export function Power({ prefs, games, running, about, go, play, attempt }: PageProps) {
   const [asked, setAsked] = useState<keyof typeof questions>("off");
   const [asking, setAsking] = useState(false);
   if (asking && !running) setAsking(false);
@@ -49,7 +49,7 @@ export function Power({ prefs, games, running, about, go, attempt }: PageProps) 
         <Button
           look="primary"
           className="w-full justify-center px-0!"
-          onClick={() => attempt("The console did not start", native.play(null))}
+          onClick={() => play(null)}
           aria-label="Turn on"
           title="Start your Xbox without a game. It opens the dashboard."
         >

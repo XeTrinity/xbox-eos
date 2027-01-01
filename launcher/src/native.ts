@@ -59,6 +59,10 @@ export type Preferences = Settings & {
   folders: string[];
   home: string;
   drives_folder: string;
+  /** The hard drive in the console. */
+  drive: string | null;
+  /** The USB drives in it. */
+  usb: string[];
   /** How much is kept to load faster, in bytes. */
   cache: number;
   /** Whether the console's files are there. */
@@ -199,7 +203,7 @@ export type Setup = {
 };
 
 /** `saved` is null while something is missing, and otherwise tells whether there was any news. */
-export type Taken = { setup: Setup; saved: boolean | null; trouble: string | null };
+export type Taken = { setup: Setup; saved: boolean | null };
 
 /** With `afresh`, what the user has brought and is not in place is forgotten. */
 export const consoleFiles = (afresh: boolean) => invoke<Setup>("console_files", { afresh });
@@ -211,8 +215,8 @@ export const typeKey = (text: string) => invoke<Taken>("type_key", { text });
  * if the console does not start from Microsoft's update. */
 export type Own = { id: string; name: string | null; about: About | null; chosen: boolean };
 export const ownConsoles = () => invoke<Own[]>("own_consoles");
-/** Tells what is wrong with the hard drive, if anything is. Only while the console is off. */
-export const useConsole = (id: string) => invoke<string | null>("use_console", { id });
+/** Only while the console is off. */
+export const useConsole = (id: string) => invoke<void>("use_console", { id });
 /** An empty name takes it away. */
 export const renameConsole = (id: string, name: string) => invoke<void>("rename_console", { id, name });
 /** Start on one more console: `addFiles` and `typeKey` are for it then, until it is whole or `consoleFiles(true)`. */
@@ -241,8 +245,8 @@ export const pickUpdate = () => invoke<string | null>("pick_update");
 export const isUpdate = (path: string) => invoke<boolean>("is_update", { path });
 /** Tells its dashboard. */
 export const addUpdate = (path: string) => invoke<number>("add_update", { path });
-/** Start from the user's NAND files with null. Tells what is wrong with the hard drive, if anything is. */
-export const useUpdate = (dashboard: number | null) => invoke<string | null>("use_update", { dashboard });
+/** Start from the user's NAND files with null. */
+export const useUpdate = (dashboard: number | null) => invoke<void>("use_update", { dashboard });
 /** What to tell the user about their drives before they start this one, or with null `console` of their own,
  * or the one in use. */
 export const updateWarnings = (dashboard: number | null, console?: string) =>

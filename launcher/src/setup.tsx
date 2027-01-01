@@ -2,6 +2,7 @@ import clsx from "clsx";
 import { Check, ChevronDown, ChevronRight, FileInput, LoaderCircle, Minus, Replace, TriangleAlert, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import type { PageProps } from "./app";
+import { lacksDrive } from "./drives";
 import * as native from "./native";
 import { Column, Group, Page, Row } from "./page";
 import { Button } from "./ui/button";
@@ -50,7 +51,7 @@ type Way = (typeof ways)[number]["value"];
 
 const fileName = (path: string) => path.split(/[\\/]/).pop();
 
-export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps & { updates: Updates }) {
+export function SetupPage({ prefs, running, addDrive, attempt, updates }: PageProps & { updates: Updates }) {
   const [setup, setSetup] = useState<native.Setup>();
   const [looked, setLooked] = useState<Way>();
   const lookAtUpdates = updates.look;
@@ -75,11 +76,10 @@ export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps 
   };
   const take = async (title: string, work: Promise<native.Taken>) => {
     setLooking(true);
-    const shown = work.then(({ setup, saved, trouble }) => {
-      show(setup, saved);
-      if (trouble) tell("Your console is set up, but it has no hard drive", trouble);
-    });
-    const good = await attempt(title, shown);
+    const good = await attempt(
+      title,
+      work.then(({ setup, saved }) => show(setup, saved)),
+    );
     await lookAtUpdates();
     setLooking(false);
     return good;
@@ -173,6 +173,15 @@ export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps 
             <Choice name="Source" value={way} options={[...ways]} onChange={choose} />
           </Row>
         </Group>
+        {prefs.ready && lacksDrive(prefs) && (
+          <div className="flex items-center gap-3 rounded-ui border border-line bg-panel px-4 py-3 text-[13px]">
+            <TriangleAlert className="size-4 shrink-0 text-warn" />
+            <p className="flex-1 text-pretty">Your console needs a hard drive to save games and profiles.</p>
+            <Button look="primary" disabled={off !== undefined} title={off} onClick={addDrive}>
+              Create one
+            </Button>
+          </div>
+        )}
         {way === "nand" ? body(setup) : <UpdateSetup updates={updates} now={now} over={over} off={off} />}
       </>
     );

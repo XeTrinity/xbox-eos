@@ -17,7 +17,7 @@ const views = [
   { value: "list", name: "List", icon: Rows3, show: List },
 ] as const satisfies { value: native.View; [more: string]: unknown }[];
 
-export function LibraryPage({ prefs, games, running, go, change, tell, attempt }: PageProps) {
+export function LibraryPage({ prefs, games, running, go, play, change, tell, attempt }: PageProps) {
   const [sought, setSought] = useState("");
   const search = useRef<HTMLInputElement>(null);
 
@@ -38,7 +38,7 @@ export function LibraryPage({ prefs, games, running, go, change, tell, attempt }
     if (file) await native.setCover(g.path, await toCover(file));
   };
   const act: ViewProps["act"] = {
-    play: (g) => attempt("The console did not start", native.play(g.path)),
+    play: (g) => play(g.path),
     explain: (g) => tell(`${g.title} cannot start`, g.trouble ?? "", g.path),
     reveal: (g) => void native.reveal(g.path),
     choose: (g) => attempt("The cover was not changed", choose(g)),

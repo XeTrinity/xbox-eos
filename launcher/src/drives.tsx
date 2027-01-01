@@ -129,7 +129,7 @@ export function DrivesPage({ prefs, running, tell, drives }: Props) {
           ))}
         </div>
       </Column>
-      <NewDrive open={making} usual={prefs.drives_folder} onClose={() => setMaking(false)} onMade={look} />
+      {making && <NewDrive usual={prefs.drives_folder} onClose={() => setMaking(false)} onMade={look} />}
       {growing && (
         <Expand
           drive={growing}
@@ -479,9 +479,18 @@ const kindsOfDrive = [
   { value: "usb", name: "USB drive" },
 ] as const satisfies { value: string; name: string }[];
 
-type NewDriveProps = { open: boolean; usual: string; onClose: () => void; onMade: () => void };
+/** Whether the console has nothing to save on. */
+export const lacksDrive = (prefs: native.Preferences) => prefs.drive === null && prefs.usb.length === 0;
 
-function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
+type NewDriveProps = {
+  usual: string;
+  onClose: () => void;
+  onMade: () => void;
+  /** For a console without a drive: what else the user can do. With `onSkip` it is about to start. */
+  first?: { onHave: () => void; onSkip?: () => void };
+};
+
+export function NewDrive({ usual, onClose, onMade, first }: NewDriveProps) {
   const [kind, setKind] = useState<(typeof kindsOfDrive)[number]["value"]>("hard");
   /** Null until the user types one. */
   const [typed, setTyped] = useState<string | null>(null);
@@ -491,57 +500,73 @@ function NewDrive({ open, usual, onClose, onMade }: NewDriveProps) {
   const usb = kind === "usb";
   const name = typed ?? suggested;
   const [trouble, setTrouble] = useState<string | null>(null);
+  const [making, setMaking] = useState(false);
 
-  const [before, setBefore] = useState(open);
-  if (open !== before) {
-    setBefore(open);
-    if (open) {
-      setFolder(usual);
-      setTyped(null);
-      setTrouble(null);
-    }
-  }
   useEffect(() => {
-    if (!open) return;
     let stale = false;
     void native.newDriveName(usual, usb).then((name) => stale || setSuggested(name));
     return () => {
       stale = true;
     };
-  }, [open, usual, usb]);
+  }, [usual, usb]);
   const make = (e: FormEvent) => {
     e.preventDefault();
+    if (making) return;
+    setMaking(true);
     native.makeDrive(folder, name, Number(gb), usb).then(
       () => {
         onClose();
         onMade();
       },
-      (e) => setTrouble(String(e)),
+      (e) => {
+        setMaking(false);
+        setTrouble(String(e));
+      },
     );
+  };
+  const leave = (then: () => void) => () => {
+    onClose();
+    then();
   };
   const choose = async () => {
     const picked = await native.pickDriveFolder();
     if (picked) setFolder(picked);
   };
   const actions = (
-    <Button look="primary" type="submit" form="new-drive">
-      Create
-    </Button>
+    <>
+      {first?.onSkip && (
+        <Button disabled={making} onClick={leave(first.onSkip)}>
+          Start without one
+        </Button>
+      )}
+      <Button look="primary" type="submit" form="new-drive" disabled={making}>
+        {first?.onSkip ? "Create and start" : "Create"}
+      </Button>
+    </>
   );
   return (
-    <Dialog open={open} onClose={onClose} title="New drive" close="Cancel" actions={actions}>
+    <Dialog open onClose={onClose} title={first ? "Your Xbox needs a hard drive" : "New drive"} close="Cancel" actions={actions}>
       <form id="new-drive" onSubmit={make} className="space-y-4 pt-1 text-[13px]">
-        <div className="flex">
-          <Choice
-            name="Kind of drive"
-            value={kind}
-            options={[...kindsOfDrive]}
-            onChange={(kind) => {
-              setKind(kind);
-              setGb(kind === "usb" ? "32" : "120");
-            }}
-          />
-        </div>
+        {first ? (
+          <p className="text-pretty text-muted">
+            Games and profiles are saved on it. Choose how big it is and where its file goes. The file starts small and grows as you use it.{" "}
+            <button type="button" className="text-ink underline underline-offset-2" onClick={leave(first.onHave)}>
+              I already have one
+            </button>
+          </p>
+        ) : (
+          <div className="flex">
+            <Choice
+              name="Kind of drive"
+              value={kind}
+              options={[...kindsOfDrive]}
+              onChange={(kind) => {
+                setKind(kind);
+                setGb(kind === "usb" ? "32" : "120");
+              }}
+            />
+          </div>
+        )}
         {usb && (
           <p className="text-pretty text-muted">
             The console takes two of these besides its hard drive, and uses up to 32 GB of each. Choose 16 GB or less for dashboard 16091 or older. Format it on the console: Settings, System, Storage.

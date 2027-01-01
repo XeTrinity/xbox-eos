@@ -119,6 +119,9 @@ changed in the other. While the console is on, change them in its dashboard.
 
 ## Drives
 
+- A console needs a drive to save games and profiles. If it has none, the launcher asks you to make a hard
+  drive before it starts: you choose how big it is and where its file goes. The file starts small and grows
+  with what is on it. You can also start without one.
 - Only drives made here can be used, so that a dump of a real one is never written to. On Windows
   they need a disk with NTFS.
 - The console takes one hard drive and two USB drives at a time. Its storage settings call a USB drive

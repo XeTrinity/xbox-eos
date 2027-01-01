@@ -15,7 +15,7 @@ use tauri_plugin_dialog::DialogExt;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use xe_boot::settings::Settings;
 use xe_boot::updates::{self, OFFERS, Version};
-use xe_boot::{BootConfig, drives, versions};
+use xe_boot::{BootConfig, versions};
 
 use crate::Home;
 use crate::console::Console;
@@ -124,11 +124,10 @@ pub fn add_update(home: State<'_, Home>, path: PathBuf) -> Result<u16, String> {
 }
 
 /// Start the console from this update, or without one from the user's NAND
-/// files. Tells what is wrong with its hard drive, if anything is.
+/// files.
 #[tauri::command(async)]
-pub fn use_update(home: State<'_, Home>, console: State<'_, Console>, dashboard: Option<u16>) -> Result<Option<String>, String> {
-    console.while_off(|| choose(&home.0, dashboard))?;
-    Ok(drives::make_first(&home.0).err())
+pub fn use_update(home: State<'_, Home>, console: State<'_, Console>, dashboard: Option<u16>) -> Result<(), String> {
+    console.while_off(|| choose(&home.0, dashboard))
 }
 
 fn choose(home: &Path, dashboard: Option<u16>) -> Result<(), String> {

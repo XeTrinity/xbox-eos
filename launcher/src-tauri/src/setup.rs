@@ -12,7 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 use xe_boot::about::About;
 use xe_boot::settings::Settings;
 use xe_boot::setup::{self, Collection};
-use xe_boot::{BootConfig, consoles, drives, flash};
+use xe_boot::{BootConfig, consoles, flash};
 
 use crate::console::Console;
 use crate::{Home, lock};
@@ -90,7 +90,6 @@ pub struct Taken {
     setup: Setup,
     /// None if something is still missing, otherwise whether there was any news in them.
     saved: Option<bool>,
-    trouble: Option<String>,
 }
 
 fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut Collection) -> Result<(), String>) -> Result<Taken, String> {
@@ -102,7 +101,7 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
     b.unsaved = true;
     let v = b.all.verdict();
     if !v.ready() {
-        return Ok(Taken { setup: Setup::of(&b, home), saved: None, trouble: None });
+        return Ok(Taken { setup: Setup::of(&b, home), saved: None });
     }
     let news = console.while_off(|| consoles::keep(home, &b.all, &v))?;
     if !BootConfig::chosen(home, &Settings::load(home).0).complete() {
@@ -111,7 +110,7 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
     let refused = std::mem::take(&mut b.all.refused);
     *b = Brought { all: Collection::of_home(home), unsaved: false };
     b.all.refused = refused;
-    Ok(Taken { setup: Setup::of(&b, home), saved: Some(news), trouble: drives::make_first(home).err() })
+    Ok(Taken { setup: Setup::of(&b, home), saved: Some(news) })
 }
 
 type Stamps = Vec<(PathBuf, Option<SystemTime>)>;
@@ -184,20 +183,14 @@ pub fn own_consoles(home: State<'_, Home>, known: State<'_, Known>) -> Vec<Own> 
     all.collect()
 }
 
-/// Start from this one. Tells what is wrong with its hard drive, if anything is.
+/// Start from this one.
 #[tauri::command(async)]
-pub fn use_console(
-    home: State<'_, Home>,
-    console: State<'_, Console>,
-    files: State<'_, Files>,
-    id: String,
-) -> Result<Option<String>, String> {
+pub fn use_console(home: State<'_, Home>, console: State<'_, Console>, files: State<'_, Files>, id: String) -> Result<(), String> {
     let mut b = lock(&files.0);
     console.while_off(|| consoles::choose(&home.0, &id))?;
     // What is brought next is for this one.
     *b = Brought { all: Collection::of_home(&home.0), unsaved: false };
-    drop(b);
-    Ok(drives::make_first(&home.0).err())
+    Ok(())
 }
 
 #[tauri::command(async)]

@@ -15,8 +15,6 @@ use xe_machine::usb_volume;
 
 use crate::settings::Settings;
 
-/// The size of the first drive, in GB.
-const USUAL: u64 = 120;
 /// Sizes a hard drive can have, in GB, and a USB drive: the console uses no more
 /// than 32 GB of one.
 const SIZES: std::ops::RangeInclusive<u64> = 8..=2000;
@@ -343,16 +341,6 @@ pub fn make(folder: &Path, name: &str, gb: u64, usb: bool) -> Result<PathBuf, St
         return Err(format!("{}: {e}", path.display()));
     }
     Ok(path)
-}
-
-/// Give a new console a hard drive, if there is none around.
-pub fn make_first(home: &Path) -> Result<(), String> {
-    let hard = |p: PathBuf| DiskImage::open(&p, true).map_or(true, |d| d.kind == Port::Hard);
-    if Settings::load(home).0.drive.is_some() || images(&usual_folder(home)).any(hard) {
-        return Ok(());
-    }
-    let drive = make(&usual_folder(home), "Hard drive", USUAL, false)?;
-    Settings::change(home, |s| s.attach(home, Some(&drive))).map(drop)
 }
 
 pub fn format(path: &Path) -> Result<(), String> {
@@ -834,11 +822,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_console_gets_one_drive_and_it_is_left_alone_while_on() {
+    fn a_drive_is_left_alone_while_the_console_is_on() {
         let home = folder("first-drive");
-        make_first(&home).unwrap();
-        make_first(&home).unwrap();
-        let s = Settings::load(&home).0;
+        let s = connect(&home, &make(&usual_folder(&home), "Hard drive", 20, false).unwrap()).unwrap();
         let all = look(&home, &s, false);
         assert!(matches!(&all[..], [Drive { attached: true, state: State::Ready { .. }, .. }]));
         assert!(matches!(look(&home, &s, true)[0].state, State::InUse));
@@ -847,30 +833,14 @@ pub(crate) mod tests {
         let s = link(&home, std::slice::from_ref(&elsewhere)).unwrap();
         assert_eq!(look(&home, &s, false).len(), 2);
         assert!(unlink(&home, &elsewhere).unwrap().unlinked.is_empty(), "nothing would find it again");
-
-        Settings::change(&home, |s| s.attach(&home, None)).unwrap();
-        make_first(&home).unwrap();
-        assert_eq!(Settings::load(&home).0.drive, None, "taking it out is a choice");
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn a_first_drive_that_failed_is_made_the_next_time() {
-        let home = folder("first-drive-again");
-        // What a try that could not make the drive leaves.
-        std::fs::create_dir_all(usual_folder(&home)).unwrap();
-        make(&usual_folder(&home), "USB drive", 8, true).unwrap();
-        make_first(&home).unwrap();
-        let all = look(&home, &Settings::load(&home).0, false);
-        assert!(matches!(&all[..], [Drive { attached: true, state: State::Ready { .. }, .. }, Drive { usb: true, .. }]));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
     fn an_unlinked_drive_keeps_its_file_and_can_come_back() {
         let home = folder("unlink-drive");
-        make_first(&home).unwrap();
-        let drive = Settings::load(&home).0.attached(&home).unwrap();
+        let drive = make(&usual_folder(&home), "Hard drive", 20, false).unwrap();
+        connect(&home, &drive).unwrap();
         let s = unlink(&home, &drive).unwrap();
         assert!(look(&home, &s, false).is_empty() && s.drive.is_none());
         assert!(drive.exists());
