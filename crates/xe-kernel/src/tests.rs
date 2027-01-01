@@ -823,6 +823,18 @@ fn a_title_that_ends_leaves_the_sound_decoder_to_the_next() {
 }
 
 #[test]
+fn programs_find_the_sound_decoders_streams_before_they_open_one() {
+    let mut c = Console::new();
+    let first = c.k.machine.soc.xma.read(xe_machine::xma::BASE);
+    let out = c.room(4);
+    for n in 0..3 {
+        assert_eq!(answers(&mut c, &[(call::OPEN_SOUND_STREAM, &[Is(out)])]), [status::SUCCESS]);
+        let at = memory::physical_of(c.k.r32(out));
+        assert_eq!(at.wrapping_sub(first), 64 * n, "stream {n} is at {at:#x}, the first at {first:#x}");
+    }
+}
+
+#[test]
 fn the_time_programs_ask_for_is_that_of_waits() {
     const WAIT: u64 = 100_000;
     let mut c = Console::new();

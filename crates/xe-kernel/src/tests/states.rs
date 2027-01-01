@@ -528,6 +528,24 @@ fn a_device_stays_while_a_file_on_it_is_open() {
 }
 
 #[test]
+fn a_state_from_before_the_sound_decoder_started_has_it_once_it_is_loaded() {
+    let files = Files::new("decoder");
+    let mut k = files.console();
+    k.devices.sound = Default::default();
+    k.device_write(xe_machine::xma::BASE, 0);
+    let old = state(&mut k);
+    let mut k = files.console();
+    k.load_state(&mut &old[..]).unwrap();
+    let first = k.machine.soc.xma.read(xe_machine::xma::BASE);
+    let free = k.memory.allocate(memory::TITLE_LARGE, memory::LARGE).unwrap();
+    k.tidy();
+    let mut c = Console { k, free };
+    let out = c.room(4);
+    assert_eq!(answers(&mut c, &[(call::OPEN_SOUND_STREAM, &[Is(out)])]), [status::SUCCESS]);
+    assert_eq!(memory::physical_of(c.k.r32(out)), first);
+}
+
+#[test]
 fn a_state_needs_the_fonts_it_was_made_with() {
     let files = Files::new("fonts");
     let path = files.0.join("state");
