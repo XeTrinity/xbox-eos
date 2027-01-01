@@ -62,9 +62,9 @@ pub enum View {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mouse {
-    #[default]
     Off,
     /// The selection comes to the pointer.
+    #[default]
     Pointer,
     /// Movements push the left stick.
     Stick,
@@ -324,7 +324,7 @@ mod tests {
             view: View::Covers,
             volume: 0.25,
             fast_drives: true,
-            mouse: Mouse::Pointer,
+            mouse: Mouse::Stick,
             region: Region::Europe,
             folders: vec!["D:/Games".into()],
             drive: Some("drive.img".into()),

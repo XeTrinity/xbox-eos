@@ -47,8 +47,15 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
     await attempt("Your console was not changed", native.resetConsole());
     setResets((n) => n + 1);
   };
-  const flip = (name: string, which: "mute" | "fullscreen" | "fast_drives") => (
-    <Row name={name}>
+  const flip = (name: string, which: "mute" | "fullscreen" | "fast_drives", what?: string) => (
+    <Row
+      name={
+        <>
+          {name}
+          {what && <p className="mt-0.5 font-normal text-pretty text-muted">{what}</p>}
+        </>
+      }
+    >
       <Switch name={name} on={prefs[which]} onChange={(on) => change({ [which]: on })} />
     </Row>
   );
@@ -70,7 +77,7 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
           {flip("Start in full screen", "fullscreen")}
         </Group>
         <Group name="Loading">
-          {flip("Faster drives", "fast_drives")}
+          {flip("Faster drives", "fast_drives", "Experimental. Games load a little sooner, but some may misbehave.")}
         </Group>
         <Group name="Region">
           <Row
@@ -79,7 +86,7 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
                 Console region
                 <p className="mt-0.5 font-normal text-pretty text-muted">
                   {prefs.update === null
-                    ? "Only for Microsoft's update. Your own console keeps its region."
+                    ? "Only if the source is Microsoft. A custom NAND keeps its own region."
                     : prefs.region === "free"
                       ? "Games from every region start."
                       : "Games made only for other regions say “Wrong Region” and do not start."}
@@ -152,7 +159,7 @@ export function SettingsPage({ prefs, running, change, tell, attempt }: PageProp
             <Row
               name={
                 <>
-                  My own console
+                  Custom NAND
                   <p className="mt-0.5 font-normal text-pretty text-muted">Go back to how it is in your NAND backup.</p>
                 </>
               }

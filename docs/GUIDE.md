@@ -2,16 +2,16 @@
 
 ## Two ways to start
 
-The console setup page has both. You can set up both and switch while the console is off. They share
-your drives, but [not your profiles](#changing-the-dashboard).
+The console setup page has both, under "Source". You can set up both and switch while the console is off.
+They share your drives, but [not your profiles](#changing-the-dashboard).
 
-- **Microsoft's update** is downloaded from Microsoft's own server and needs nothing else. Under "Other
+- **Microsoft:** its system update is downloaded from Microsoft's own server and needs nothing else. Under "Other
   versions" are the twelve that Microsoft still has. "Select a file I have" takes a system update for USB
   sticks that you downloaded yourself, as a ZIP file, or only the package in it (`su...`), which has little
   text without a [NAND backup](#known-issues). It has to be dashboard 16091 or newer: older updates
   [do not have all that is needed](CONSOLES.md#microsofts-updates). The console's serial number, which it
   wants before it formats a hard drive, is twelve zeros.
-- **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here. It
+- **Custom NAND** needs [the files of your own Xbox 360](KEYS.md), and does all that is described here. It
   runs as it is in your NAND backup, with the dashboard that is on it. xbox-eos does not update or change it.
   You can have several: each keeps its own dashboard, settings and quick saves. They share your drives. To
   go back to one you added before, add its NAND backup again. Unless you removed it, its keys are still there.
@@ -59,10 +59,10 @@ settings before you start the console:
 On Windows the guide button of a gamepad opens Game Bar as well. To stop that, turn it off in the
 Windows settings, under Gaming > Game Bar. The controller part of the launcher's settings opens them.
 
-A mouse can work the dashboard and the Guide too. Choose how in the launcher's settings before you
-start the console:
+A mouse works the dashboard and the Guide too. Choose how in the launcher's settings before you
+start the console, or turn it off there:
 
-- **Pointer:** what you point at is selected, and a click opens it. Tabs, the blades of the Guide and
+- **Pointer**, unless you change it: what you point at is selected, and a click opens it. Tabs, the blades of the Guide and
   the arrows below a list can be clicked as well. In dashboards up to 2.0.13604.0, a click on a channel
   or a card brings it to the front, and another click on the front card opens it.
 - **Stick:** click the picture, and the mouse is the left stick. Left is A. Esc gives the mouse back.
@@ -112,8 +112,8 @@ changed in the other. While the console is on, change them in its dashboard.
 - If your dump has the disc's security sector, put it next to the image under the same name, with
   `.security` or `.ss`. Without one, the emulator makes one up and has it accepted.
 - A game can stutter or miss an object for a few frames the first time it does something.
-- "Faster drives" in the settings makes loading a little shorter, from the next time the console
-  starts. No real console has such drives, so turn it off if a game misbehaves.
+- "Faster drives" in the settings is experimental. It makes loading a little shorter, from the next time the
+  console starts. No real console has such drives, so turn it off if a game misbehaves.
 - The names and pictures are the ones in the games themselves. New games get theirs after a moment, while
   the console is off. To choose a cover yourself, right-click the game.
 
@@ -155,7 +155,7 @@ These need an image made for a console with a glitch chip (RGH).
 
 Your NAND backup is never written to. What your console changes, such as its settings, is kept in your
 `user` folder in a `console-settings-….bin` for each backup. To have the console as it is in the backup
-again, choose "Go back" under "My own console" in the settings while it is off.
+again, choose "Go back" under "Custom NAND" in the settings while it is off.
 
 **System updates** that you accept on your own console last, as on a real one. A console with 16 MB of storage needs a hard drive
 or USB drive with room for one. If you turn it off in the middle, leave the drives in: it goes on at its

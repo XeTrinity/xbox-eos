@@ -46,7 +46,7 @@ Download `xbox-eos.exe` from [Releases](https://github.com/XeTrinity/xbox-eos/re
 and open it. Windows may warn about it, because the program is not signed. You can also [build it yourself](docs/DEVELOPMENT.md#build).
 
 1. **Set up your console** on the console setup page. Either press "Download from Microsoft", and you
-   are done. Or choose "My own console" and drop its files there. You need a
+   are done. Or choose "Custom NAND" and drop the files of your console there. You need a
    NAND backup, the CPU key and the 1BL key, and for games the security value:
    [where to get them](docs/KEYS.md). The page says if something is missing.
 2. **Press Turn on**, at the bottom left, to start the console. Plug in a gamepad, or use the keyboard:

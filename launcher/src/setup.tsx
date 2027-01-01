@@ -42,8 +42,8 @@ const needs = [
 type NeedOf = (typeof needs)[number];
 
 const ways = [
-  { value: "update", name: "Microsoft's update", what: "The dashboard as Microsoft offers it for download. You don't need an Xbox." },
-  { value: "nand", name: "My own console", what: "The files of an Xbox 360 you own." },
+  { value: "update", name: "Microsoft", what: "Downloads the dashboard from Microsoft. You don't need an Xbox." },
+  { value: "nand", name: "Custom NAND", what: "Uses the NAND files from your own Xbox 360." },
 ] as const satisfies { value: string; [more: string]: unknown }[];
 
 type Way = (typeof ways)[number]["value"];
@@ -168,9 +168,9 @@ export function SetupPage({ prefs, running, tell, attempt, updates }: PageProps 
     };
     return (
       <>
-        <Group name="Start the console from">
+        <Group name="Source">
           <Row name={<p className="font-normal text-pretty text-muted">{ways.find((w) => w.value === way)?.what}</p>}>
-            <Choice name="Start the console from" value={way} options={[...ways]} onChange={choose} />
+            <Choice name="Source" value={way} options={[...ways]} onChange={choose} />
           </Row>
         </Group>
         {way === "nand" ? body(setup) : <UpdateSetup updates={updates} now={now} over={over} off={off} />}
