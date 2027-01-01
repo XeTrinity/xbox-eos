@@ -42,7 +42,7 @@ const needs = [
 type NeedOf = (typeof needs)[number];
 
 const ways = [
-  { value: "update", name: "Microsoft", what: "Downloads the dashboard from Microsoft. You don't need an Xbox." },
+  { value: "update", name: "Microsoft", what: "Downloads the dashboard from Microsoft." },
   { value: "nand", name: "Custom NAND", what: "Uses the NAND files from your own Xbox 360." },
 ] as const satisfies { value: string; [more: string]: unknown }[];
 
