@@ -84,6 +84,8 @@ pub struct Settings {
     /// The dashboard of the system update that the console starts from. Without
     /// one it starts from the user's NAND dump.
     pub update: Option<u16>,
+    /// Which of the user's own consoles is in use, by its id in [`crate::consoles`].
+    pub console: String,
     /// Whose games such a console plays. The user's own keeps its region.
     pub region: Region,
     /// Folders with disc images, besides the user's own.
@@ -96,6 +98,8 @@ pub struct Settings {
     pub drives: Vec<PathBuf>,
     /// Drives that are in one of those and still not listed.
     pub unlinked: Vec<PathBuf>,
+    /// What the user calls their own consoles, by id.
+    pub names: BTreeMap<String, String>,
     /// Which keys, and which buttons of a gamepad, stand for each control, for
     /// those that were changed.
     pub keys: BTreeMap<String, Vec<String>>,
@@ -113,12 +117,14 @@ impl Default for Settings {
             fast_drives: false,
             mouse: Mouse::default(),
             update: None,
+            console: crate::consoles::HOME.into(),
             region: Region::default(),
             folders: Vec::new(),
             drive: None,
             usb: Vec::new(),
             drives: Vec::new(),
             unlinked: Vec::new(),
+            names: BTreeMap::new(),
             keys: BTreeMap::new(),
             buttons: BTreeMap::new(),
         }

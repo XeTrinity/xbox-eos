@@ -15,7 +15,7 @@ use xe_boot::drives::Refused;
 use xe_boot::region::Region;
 use xe_boot::settings::{self, Settings};
 use xe_boot::shelf::{self, Shelf};
-use xe_boot::{BootConfig, drives};
+use xe_boot::{BootConfig, consoles, drives};
 use xe_gpu::host::Card;
 use xe_machine::disc::Disc;
 use xe_machine::disk_image::DiskImage;
@@ -487,13 +487,14 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// One quick save for each disc, each system update and each region, since a
-    /// state only fits those it was made with.
+    /// One quick save for each disc, each system update, each region and each of the
+    /// user's own consoles, since a state only fits those it was made with.
     fn quick(&self) -> PathBuf {
         let disc = self.tray.as_deref().and_then(|p| self.shelf.entry(p)).and_then(|e| e.disc);
         let update = self.update();
         let update = update.as_deref().map(|u| (u, self.region()));
-        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc, update))
+        let stored = self.options.nand.is_none().then(|| consoles::current(&self.home, &self.settings)).filter(|c| *c != consoles::HOME);
+        self.home.join("states").join(state_name(self.disc_name().as_deref(), disc, update, stored))
     }
 
     fn disc_name(&self) -> Option<String> {
@@ -937,15 +938,17 @@ fn file_name(game: Option<&str>) -> String {
 
 /// What the quick save of a game is called. `disc` is which of its discs it is
 /// made with, and how many there are. `update` is what the console started from,
-/// if not from a NAND dump, and its region.
-fn state_name(game: Option<&str>, disc: Option<[u8; 2]>, update: Option<(&Path, Region)>) -> String {
+/// if not from a NAND dump, and its region. `stored` is which of the user's own it is,
+/// if not the first.
+fn state_name(game: Option<&str>, disc: Option<[u8; 2]>, update: Option<(&Path, Region)>, stored: Option<&str>) -> String {
     let name = file_name(game);
     let disc = disc.map_or(String::new(), |[n, _]| format!("-disc-{n}"));
     let update = update.and_then(|(u, region)| {
         let region = if region == Region::default() { String::new() } else { format!("-{region:?}") };
         Some(format!("-update-{}{region}", file_name(u.file_stem()?.to_str())))
     });
-    format!("{name}{disc}{}.state", update.unwrap_or_default())
+    let from = update.or_else(|| Some(format!("-{}", stored?)));
+    format!("{name}{disc}{}.state", from.unwrap_or_default())
 }
 
 /// Why a quick save or a disc was turned down.
@@ -1472,10 +1475,11 @@ mod tests {
 
     #[test]
     fn each_disc_of_a_game_has_a_quick_save_of_its_own() {
-        assert_eq!(state_name(None, None, None), "console.state");
-        assert_eq!(state_name(Some("Harbour: Lights"), None, None), "Harbour--Lights.state");
-        assert_ne!(state_name(Some("Far"), Some([1, 2]), None), state_name(Some("Far"), Some([2, 2]), None));
-        let update = |region| state_name(None, None, Some(("updates/17559.zip".as_ref(), region)));
+        assert_eq!(state_name(None, None, None, None), "console.state");
+        assert_eq!(state_name(Some("Harbour: Lights"), None, None, None), "Harbour--Lights.state");
+        assert_ne!(state_name(Some("Far"), Some([1, 2]), None, None), state_name(Some("Far"), Some([2, 2]), None, None));
+        assert_eq!(state_name(None, None, None, Some("00ff")), "console-00ff.state");
+        let update = |region| state_name(None, None, Some(("updates/17559.zip".as_ref(), region)), Some("00ff"));
         assert_eq!(update(Region::Free), "console-update-17559.state");
         assert_eq!(update(Region::Japan), "console-update-17559-Japan.state");
     }

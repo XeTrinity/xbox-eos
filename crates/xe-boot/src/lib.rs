@@ -7,6 +7,7 @@
 pub mod about;
 pub mod cache;
 pub mod console;
+pub mod consoles;
 pub mod controls;
 pub mod drives;
 pub mod flash;
@@ -144,8 +145,8 @@ impl BootConfig {
         Ok(Some(fuses::cpu_key(&fuses::parse(&listing).map_err(named)?)))
     }
 
-    /// The console the user has chosen to start: the one whose files are in
-    /// `home`, or one from a system update.
+    /// The console the user has chosen to start: one of their own, or one from
+    /// a system update.
     pub fn chosen(home: &Path, s: &settings::Settings) -> Self {
         BootConfig {
             update: s.update(home),
@@ -153,7 +154,7 @@ impl BootConfig {
             settings: Some(home.join("console-settings.bin")),
             home: Some(home.into()),
             skip_setup: true,
-            ..Self::in_folder(home)
+            ..Self::in_folder(&consoles::folder(home, s))
         }
     }
 
@@ -183,7 +184,7 @@ pub struct Prepared {
 
 /// `user/nand.bin` if present, else a `nanddump*.bin` (or other 16 MB+
 /// `.bin`) found under `user/`. Of several dumps it is the one that the CPU key
-/// in `user/keys.toml` opens.
+/// in `user/keys.toml` opens. Those in `user/consoles` are other consoles'.
 pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
     let direct = user.join("nand.bin");
     if direct.exists() {
@@ -197,7 +198,9 @@ pub fn find_default_nand(user: &Path) -> Option<PathBuf> {
         entries.sort();
         for p in entries {
             if p.is_dir() {
-                stack.push(p);
+                if p != consoles::store(user) {
+                    stack.push(p);
+                }
                 continue;
             }
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();

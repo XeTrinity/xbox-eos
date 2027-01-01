@@ -92,7 +92,8 @@ and there is no boot chain and no hypervisor: `crates/xe-kernel` does what the c
 and the update's programs run unchanged on the emulated processor.
 
 The launcher downloads an update and keeps it in `updates` in the user's folder. The dashboard to start
-is `update` in `settings.toml`, which `xe-view` follows too, unless `--nand` or `--update` is given.
+is `update` in `settings.toml`, which `xe-view` follows too, unless `--nand` or `--update` is given. Without
+one, `console` there is which of the user's own consoles starts (`crates/xe-boot/src/consoles.rs`).
 Where the updates are on Microsoft's server and their SHA-256 are in `crates/xe-boot/src/updates.rs`.
 
 - Programs on Microsoft's discs are encrypted with a key that is in no update. It is `DISCS` in

@@ -13,6 +13,8 @@ your drives, but [not your profiles](#changing-the-dashboard).
   wants before it formats a hard drive, is twelve zeros.
 - **My own console** needs [the files of your Xbox 360](KEYS.md), and does all that is described here. It
   runs as it is in your NAND backup, with the dashboard that is on it. xbox-eos does not update or change it.
+  You can have several: each keeps its own dashboard, settings and quick saves. They share your drives. To
+  go back to one you added before, add its NAND backup again. Unless you removed it, its keys are still there.
 
 ## Changing the dashboard
 

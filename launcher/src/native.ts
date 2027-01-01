@@ -204,7 +204,18 @@ export const consoleFiles = (afresh: boolean) => invoke<Setup>("console_files", 
 export const addFiles = (paths: string[]) => invoke<Taken>("add_files", { paths });
 export const pickFiles = () => invoke<string[]>("pick_files");
 export const typeKey = (text: string) => invoke<Taken>("type_key", { text });
-export const unlinkConsole = () => invoke<Setup>("unlink_console");
+/** One of the user's own. `about` is null if it cannot start, as without its keys. `chosen` is the one to start,
+ * if the console does not start from Microsoft's update. */
+export type Own = { id: string; name: string | null; about: About | null; chosen: boolean };
+export const ownConsoles = () => invoke<Own[]>("own_consoles");
+/** Tells what is wrong with the hard drive, if anything is. Only while the console is off. */
+export const useConsole = (id: string) => invoke<string | null>("use_console", { id });
+/** An empty name takes it away. */
+export const renameConsole = (id: string, name: string) => invoke<void>("rename_console", { id, name });
+/** Start on one more console: `addFiles` and `typeKey` are for it then, until it is whole or `consoleFiles(true)`. */
+export const newConsole = () => invoke<Setup>("new_console");
+/** Without an id it is the one in use. Another then takes its place, if there is one. */
+export const unlinkConsole = (id?: string) => invoke<Setup>("unlink_console", { id });
 export const resetConsole = () => invoke<void>("reset_console");
 
 /** A system update that is `here` or that Microsoft has for download, which is `offered`. */
@@ -229,6 +240,8 @@ export const isUpdate = (path: string) => invoke<boolean>("is_update", { path })
 export const addUpdate = (path: string) => invoke<number>("add_update", { path });
 /** Start from the user's NAND files with null. Tells what is wrong with the hard drive, if anything is. */
 export const useUpdate = (dashboard: number | null) => invoke<string | null>("use_update", { dashboard });
-/** What to tell the user about their drives before they start this one, or their own console with null. */
-export const updateWarnings = (dashboard: number | null) => invoke<string[]>("update_warnings", { dashboard });
+/** What to tell the user about their drives before they start this one, or with null `console` of their own,
+ * or the one in use. */
+export const updateWarnings = (dashboard: number | null, console?: string) =>
+  invoke<string[]>("update_warnings", { dashboard, console });
 export const deleteUpdate = (dashboard: number) => invoke<void>("delete_update", { dashboard });

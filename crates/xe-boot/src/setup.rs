@@ -8,8 +8,9 @@ use xe_crypto::parse_hex;
 use xe_machine::fuses;
 use xe_nand::{Keys, Nand, NandImage, boot};
 
-use crate::BootConfig;
 use crate::about::About;
+use crate::settings::Settings;
+use crate::{BootConfig, consoles};
 
 type Key = [u8; 16];
 
@@ -48,6 +49,8 @@ pub struct Collection {
     backups: Vec<Backup>,
     /// How many of the backups were the console's already, and not brought to replace it.
     settled: usize,
+    /// How many of the keys were here already, for this console or another.
+    settled_keys: usize,
     keys: Vec<(Label, Key)>,
     security_values: Vec<u64>,
     rom_pubkey: Option<Vec<u8>>,
@@ -132,11 +135,13 @@ fn hex_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
 impl Collection {
     /// Take in a file, or every file in a folder and the folders in it.
     pub fn add(&mut self, path: &Path) {
-        let mut left = MOST_FILES;
-        self.walk(path, &mut left, true);
+        // In a folder of ours it is the first console, not the others kept in there.
+        let ours = ["nand.bin", "settings.toml"].iter().any(|f| path.join(f).exists());
+        let others = ours.then(|| consoles::store(path));
+        self.walk(path, others.as_deref(), &mut { MOST_FILES }, true);
     }
 
-    fn walk(&mut self, path: &Path, left: &mut usize, asked_for: bool) {
+    fn walk(&mut self, path: &Path, except: Option<&Path>, left: &mut usize, asked_for: bool) {
         if !path.is_dir() {
             return self.file(path, asked_for);
         }
@@ -151,8 +156,8 @@ impl Collection {
             }
             *left -= 1;
             // A link may lead back to where it is.
-            if !p.is_symlink() && !set_aside(&p) {
-                self.walk(&p, left, false);
+            if !p.is_symlink() && !set_aside(&p) && Some(&*p) != except {
+                self.walk(&p, except, left, false);
             }
         }
     }
@@ -311,22 +316,35 @@ impl Collection {
         if self.backups.iter().any(|b| opens_loader(&b.nand, &key)) { Some("1BL key") } else { Some("key") }
     }
 
+    /// The user's own console in use, or what there is of one.
     pub fn of_home(home: &Path) -> Collection {
-        let mut c = Collection::default();
-        let has = BootConfig::in_folder(home);
+        let mut c = Collection::for_another(home);
+        let folder = consoles::folder(home, &Settings::load(home).0);
+        let has = BootConfig::in_folder(&folder);
         if has.complete() {
             [&has.nand, &has.keys, &has.fuses].into_iter().filter(|p| p.exists()).for_each(|p| c.add(p));
             c.settle();
-        } else if home.is_dir() {
-            c.add(home);
+        } else if folder.is_dir() {
+            c.walk(&folder, Some(&consoles::store(home)), &mut { MOST_FILES }, true);
         }
         c
     }
 
-    /// What is here so far is the console in use, and not news.
+    /// The start of one more console: the keys of those that are here, as some are the
+    /// same for all.
+    pub fn for_another(home: &Path) -> Collection {
+        let mut c = Collection::default();
+        for has in consoles::all(home) {
+            [&has.keys, &has.fuses].into_iter().filter(|p| p.exists()).for_each(|p| c.file(p, false));
+        }
+        c.settle();
+        c
+    }
+
+    /// What is here so far is not news.
     pub fn settle(&mut self) {
         self.found.clear();
-        self.settled = self.backups.len();
+        (self.settled, self.settled_keys) = (self.backups.len(), self.keys.len());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -372,9 +390,12 @@ impl Collection {
                 State::Good(format!("{} MB", b.megabytes))
             }
         };
+        // That the key of another console does not fit is no fault.
+        let brought = self.keys[self.settled_keys..].iter().any(|k| k.0 == Label::Cpu);
+        let in_use = backup.is_some_and(|i| i < self.settled);
         let cpu_key = match (b, cpu) {
-            _ if cpu_keys.is_empty() => State::Missing,
             (Some(_), Some(_)) => State::Good("It opens the NAND.".into()),
+            _ if cpu_keys.is_empty() || !brought && !in_use => State::Missing,
             (None, _) => State::Good("Not checked yet: that takes the NAND backup.".into()),
             (Some(_), None) => {
                 State::Bad("The CPU key does not open this NAND. They are from two different consoles, or a digit is wrong.".into())
@@ -405,6 +426,11 @@ impl Collection {
     pub fn about(&self, v: &Verdict) -> Option<About> {
         let nand = Nand::open(self.backups[v.backup?].raw.clone(), &v.keys).ok()?;
         Some(About::of(&nand))
+    }
+
+    /// The id of a console that is whole.
+    pub(crate) fn id(&self, v: &Verdict) -> Option<String> {
+        v.backup.filter(|_| v.ready()).map(|i| consoles::id(&self.backups[i].nand.image))
     }
 
     /// Keep a copy of what the console needs in `dir`, under the names
@@ -477,8 +503,10 @@ pub(crate) fn opens_keyvault(image: &NandImage, header: &xe_nand::NandHeader, cp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    const ONEBL: Key = [0x77; 16];
 
     #[test]
     fn one_wrong_digit_in_a_cpu_key_is_noticed() {
@@ -513,7 +541,7 @@ mod tests {
     }
 
     /// A backup with nothing in it but what tells one console from another.
-    fn backup(cpu: &Key, made: u8) -> Vec<u8> {
+    pub fn backup(cpu: &Key, made: u8) -> Vec<u8> {
         let mut img = vec![0; 0x4_0000];
         img[..4].copy_from_slice(&[0xFF, 0x4F, 7, made]);
         img[8..12].copy_from_slice(&0x8000u32.to_be_bytes());
@@ -524,16 +552,27 @@ mod tests {
         img[0x8000..0x8004].copy_from_slice(b"CB\x04\xD2");
         img[0x8008..0x800C].copy_from_slice(&0x40u32.to_be_bytes());
         img[0x800C..0x8010].copy_from_slice(&0x400u32.to_be_bytes());
+        // Instructions that do nothing.
+        img[0x8020..0x8400].copy_from_slice(&[0x60, 0, 0, 0].repeat(0x3E0 / 4));
+        // The cipher is its own inverse.
+        let sealed = boot::decrypt_with(&img[0x8000..0x8400], &boot::derive(&ONEBL, &[0; 16], None));
+        img[0x8000..0x8400].copy_from_slice(&sealed);
         img
+    }
+
+    /// The backup and keys of one console.
+    pub fn bring(c: &mut Collection, cpu: &Key, made: u8) {
+        bring_nand(c, cpu, made);
+        c.keys.extend([(Label::Cpu, *cpu), (Label::OneBl, ONEBL)]);
+    }
+
+    pub fn bring_nand(c: &mut Collection, cpu: &Key, made: u8) {
+        c.backup(Path::new("nand.bin"), backup(cpu, made)).unwrap();
     }
 
     #[test]
     fn another_console_takes_the_place_of_the_one_in_use() {
         let (old, new) = ([0x11; 16], [0x22; 16]);
-        let bring = |c: &mut Collection, cpu: &Key, made: u8| {
-            c.backup(Path::new("nand.bin"), backup(cpu, made)).unwrap();
-            c.keys.push((Label::Cpu, *cpu));
-        };
         let mut c = Collection::default();
         bring(&mut c, &old, 1);
         c.security_values.push(5);

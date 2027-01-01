@@ -1,6 +1,7 @@
 //! Turning the user's files into a console. The keys stay on this side: the
 //! page is only told what was found and whether it fits.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -11,14 +12,14 @@ use tauri_plugin_dialog::DialogExt;
 use xe_boot::about::About;
 use xe_boot::settings::Settings;
 use xe_boot::setup::{self, Collection};
-use xe_boot::{BootConfig, drives, flash};
+use xe_boot::{BootConfig, consoles, drives, flash};
 
 use crate::console::Console;
 use crate::{Home, lock};
 
 /// The console with a NAND dump, whether or not it is the one to start.
 pub fn own_console(home: &Path) -> BootConfig {
-    BootConfig::chosen(home, &Settings { update: None, ..Settings::default() })
+    BootConfig::chosen(home, &Settings { update: None, ..Settings::load(home).0 })
 }
 
 #[derive(Default)]
@@ -103,7 +104,7 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
     if !v.ready() {
         return Ok(Taken { setup: Setup::of(&b, home), saved: None, trouble: None });
     }
-    let news = console.while_off(|| b.all.store(&v, home))?;
+    let news = console.while_off(|| consoles::keep(home, &b.all, &v))?;
     if !BootConfig::chosen(home, &Settings::load(home).0).complete() {
         Settings::change(home, |s| s.update = None)?;
     }
@@ -113,29 +114,43 @@ fn take(home: &Path, console: &Console, files: &Files, bring: impl FnOnce(&mut C
     Ok(Taken { setup: Setup::of(&b, home), saved: Some(news), trouble: drives::make_first(home).err() })
 }
 
-type Stamps = [(PathBuf, Option<SystemTime>); 4];
+type Stamps = Vec<(PathBuf, Option<SystemTime>)>;
 
-/// The console the user has chosen. The files of one with a NAND dump are looked at
-/// once for as long as they stay the same. What it changes itself, as with a system
-/// update, is in a new file of the folder each time, which the folder's own time tells.
+/// What is known about the consoles, by their NAND dumps. The files of one are looked at
+/// once for as long as they stay the same, and so does what consoles change themselves,
+/// as with a system update.
 #[derive(Default)]
-pub struct Known(Mutex<Option<(Stamps, Option<About>)>>);
+pub struct Known(Mutex<HashMap<PathBuf, (Stamps, Option<About>)>>);
 
 impl Known {
+    /// The console the user has chosen.
     fn about(&self, home: &Path) -> Option<About> {
-        let s = Settings::load(home).0;
-        let b = BootConfig::chosen(home, &s);
+        self.about_one(home, &Settings::load(home).0)
+    }
+
+    fn about_one(&self, home: &Path, s: &Settings) -> Option<About> {
+        let b = BootConfig::chosen(home, s);
         if let Some(dashboard) = s.update {
             return b.complete().then(|| About::of_update(dashboard));
         }
-        let files = [&b.nand, &b.keys, &b.fuses, home].map(|p| {
-            let changed = p.metadata().and_then(|m| m.modified()).ok();
-            (p.to_path_buf(), changed)
-        });
+        let beside = std::fs::read_dir(home).into_iter().flatten().flatten().map(|e| e.path());
+        let kept = beside.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("console-settings-")));
+        let files: Stamps = [b.nand.clone(), b.keys.clone(), b.fuses.clone()]
+            .into_iter()
+            .chain(kept)
+            .map(|p| {
+                let changed = p.metadata().and_then(|m| m.modified()).ok();
+                (p, changed)
+            })
+            .collect();
         let mut known = lock(&self.0);
-        match &*known {
+        match known.get(&b.nand) {
             Some((then, about)) if *then == files => about.clone(),
-            _ => known.insert((files, About::of_files(&b))).1.clone(),
+            _ => {
+                let about = About::of_files(&b);
+                known.insert(b.nand, (files, about.clone()));
+                about
+            }
         }
     }
 
@@ -149,9 +164,67 @@ pub fn about_console(home: State<'_, Home>, known: State<'_, Known>) -> Option<A
     known.about(&home.0)
 }
 
+#[derive(Serialize)]
+pub struct Own {
+    id: String,
+    name: Option<String>,
+    about: Option<About>,
+    /// Whether it is the one to start, if the console does not start from an update.
+    chosen: bool,
+}
+
 #[tauri::command(async)]
-pub fn unlink_console(home: State<'_, Home>, console: State<'_, Console>, files: State<'_, Files>) -> Result<Setup, String> {
-    console.while_off(|| setup::unlink(&home.0))?;
+pub fn own_consoles(home: State<'_, Home>, known: State<'_, Known>) -> Vec<Own> {
+    let s = Settings::load(&home.0).0;
+    let now = consoles::current(&home.0, &s);
+    let all = consoles::list(&home.0, &s).into_iter().map(|o| {
+        let about = known.about_one(&home.0, &Settings { update: None, console: o.id.clone(), ..s.clone() });
+        Own { about, chosen: o.id == now, id: o.id, name: o.name }
+    });
+    all.collect()
+}
+
+/// Start from this one. Tells what is wrong with its hard drive, if anything is.
+#[tauri::command(async)]
+pub fn use_console(
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    files: State<'_, Files>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let mut b = lock(&files.0);
+    console.while_off(|| consoles::choose(&home.0, &id))?;
+    // What is brought next is for this one.
+    *b = Brought { all: Collection::of_home(&home.0), unsaved: false };
+    drop(b);
+    Ok(drives::make_first(&home.0).err())
+}
+
+#[tauri::command(async)]
+pub fn rename_console(home: State<'_, Home>, id: String, name: String) -> Result<(), String> {
+    consoles::rename(&home.0, &id, &name)
+}
+
+/// Bring the files of one more console, beside those that are here.
+#[tauri::command(async)]
+pub fn new_console(home: State<'_, Home>, files: State<'_, Files>) -> Setup {
+    let mut b = lock(&files.0);
+    *b = Brought { all: Collection::for_another(&home.0), unsaved: true };
+    Setup::of(&b, &home.0)
+}
+
+/// Without an id it is the one in use.
+#[tauri::command(async)]
+pub fn unlink_console(
+    home: State<'_, Home>,
+    console: State<'_, Console>,
+    files: State<'_, Files>,
+    id: Option<String>,
+) -> Result<Setup, String> {
+    console.while_off(|| {
+        let id = id.unwrap_or_else(|| consoles::current(&home.0, &Settings::load(&home.0).0).into());
+        consoles::remove(&home.0, &id)
+    })?;
     Ok(console_files(home, files, true))
 }
 

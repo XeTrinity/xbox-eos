@@ -4,6 +4,9 @@ The app finds out what your files are when you drop them on its console page, an
 writes the ones below itself. `xeos setup PATH... --to user` does the same. By hand,
 everything goes in `user/`, which git ignores.
 
+The app keeps each further console in a folder of its own in `user/consoles/`, with the same names. `xeos`
+uses the one in `user/`, unless you name another with `--nand` and `--keys`.
+
 | File | Needed for |
 |---|---|
 | `user/nand.bin` | Everything. A raw dump, with or without spare data, or an image made for the same console with a glitch chip (RGH). From a console with 4 GB inside, exactly the first 48 MB. |

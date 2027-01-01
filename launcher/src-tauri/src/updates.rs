@@ -46,10 +46,12 @@ pub fn updates(home: State<'_, Home>) -> Updates {
     Updates { versions: updates::list(&home.0), used: s.update, ready: BootConfig::chosen(&home.0, &s).complete() }
 }
 
-/// What to tell the user before they start this dashboard, or their own console with none.
+/// What to tell the user before they start this dashboard, or with none this console of
+/// their own, or the one in use.
 #[tauri::command(async)]
-pub fn update_warnings(home: State<'_, Home>, dashboard: Option<u16>) -> Vec<String> {
-    versions::warnings(&home.0, &Settings { update: dashboard, ..Settings::load(&home.0).0 })
+pub fn update_warnings(home: State<'_, Home>, dashboard: Option<u16>, console: Option<String>) -> Vec<String> {
+    let s = Settings::load(&home.0).0;
+    versions::warnings(&home.0, &Settings { update: dashboard, console: console.unwrap_or_else(|| s.console.clone()), ..s })
 }
 
 fn request(address: &str) -> Result<impl Read + use<>, String> {

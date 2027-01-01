@@ -13,7 +13,7 @@ use xe_nand::image::{PAGE, SPARE, edc_ok};
 use xe_nand::{Keys, Nand, NandHeader, NandImage};
 
 use crate::setup::{opens_keyvault, put_aside};
-use crate::{BootConfig, swap_in};
+use crate::{BootConfig, consoles, swap_in};
 
 /// Followed by the SHA-1 of the rest, which is the pages.
 const MAGIC: &[u8; 8] = b"xeosnan2";
@@ -76,7 +76,7 @@ impl Kept {
     /// What is kept beside `file` is for this dump alone.
     pub fn of(dump: NandImage, file: Option<&Path>) -> Kept {
         let file = file.map(|f| {
-            let id: String = sha1(&[&dump.data])[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let id = consoles::id(&dump);
             f.with_file_name(format!("{}-{id}.bin", f.file_stem().unwrap_or_default().to_string_lossy()))
         });
         Kept { dump, file }
