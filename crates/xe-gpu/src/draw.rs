@@ -1064,6 +1064,7 @@ impl Renderer {
             depth,
             float,
             format,
+            number,
             dest,
             scale,
             swap,
@@ -1104,7 +1105,7 @@ impl Renderer {
                         if swap {
                             v.swap(0, 2);
                         }
-                        match format::encode(format, v) {
+                        match format::export(format, number, v) {
                             Some(e) => e,
                             None => {
                                 unknown.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1169,6 +1170,8 @@ pub(crate) struct Resolve {
     pub depth: Surface,
     pub float: bool,
     pub format: u8,
+    /// See [`format::export`]. A raw copy can name a kind of number too, but it converts nothing.
+    pub number: u32,
     pub dest: Dest,
     pub scale: f32,
     pub swap: bool,
@@ -1199,6 +1202,7 @@ impl Resolve {
         let control = regs[reg::COPY_CONTROL];
         let info = regs[reg::COPY_DEST_INFO];
         let source = control & 7;
+        let command = bits(control, 20, 2);
         let mut scale = (sbits(info, 16, 6) as f32).exp2();
         let color = (source < 4).then(|| {
             let ci = regs[reg::COLOR_INFO[source as usize]];
@@ -1209,7 +1213,7 @@ impl Resolve {
         Some(Resolve {
             area,
             msaa,
-            command: bits(control, 20, 2),
+            command,
             picks: match bits(control, 4, 3) {
                 n @ 0..=3 => n..n + 1,
                 4 => 0..2,
@@ -1220,6 +1224,7 @@ impl Resolve {
             depth: Surface::new(regs[reg::DEPTH_INFO] & 0xFFF, pitch(regs) << msaa.0, 1, true),
             float: regs[reg::DEPTH_INFO] >> 16 & 1 != 0,
             format: bits(info, 7, 6) as u8,
+            number: if command == 1 { bits(info, 13, 3) } else { 0 },
             dest: Dest {
                 base: regs[reg::COPY_DEST_BASE],
                 pitch: regs[reg::COPY_DEST_PITCH] & 0x3FFF,

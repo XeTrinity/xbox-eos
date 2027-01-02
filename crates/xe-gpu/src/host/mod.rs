@@ -984,7 +984,7 @@ impl Host {
             }
             w.extend([x0, y0, x1, y1]);
             w.extend([d.base, d.pitch, d.height, d.volume as u32, d.slice, endian(d.endian), format, r.swap as u32]);
-            w.extend([r.picks.start, r.picks.len() as u32, r.scale.to_bits(), r.float as u32]);
+            w.extend([r.picks.start, r.picks.len() as u32, r.scale.to_bits(), r.float as u32, r.number, 0, 0, 0]);
             self.pages.resolved(at, end - at);
             let words = self.words(&w);
             let groups = ((x1 - (x0 & !7)).div_ceil(8), (y1 - (y0 & !7)).div_ceil(8));

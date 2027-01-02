@@ -24,6 +24,47 @@ fn encode(v: vec4f, format: u32) -> vec4u {
     }
 }
 
+// Bits per component. None for floats.
+fn widths(format: u32) -> vec4u {
+    switch format {
+        case 2u, 8u, 9u { return vec4u(8u, 0u, 0u, 0u); }
+        case 3u { return vec4u(5u, 5u, 5u, 1u); }
+        case 4u { return vec4u(5u, 6u, 5u, 0u); }
+        case 5u { return vec4u(5u, 5u, 6u, 0u); }
+        case 6u, 14u, 50u { return vec4u(8u); }
+        case 7u, 54u { return vec4u(10u, 10u, 10u, 2u); }
+        case 10u { return vec4u(8u, 8u, 0u, 0u); }
+        case 15u { return vec4u(4u); }
+        case 16u, 55u { return vec4u(11u, 11u, 10u, 0u); }
+        case 17u, 56u { return vec4u(10u, 11u, 11u, 0u); }
+        case 24u { return vec4u(16u, 0u, 0u, 0u); }
+        case 25u { return vec4u(16u, 16u, 0u, 0u); }
+        case 26u { return vec4u(16u); }
+        default { return vec4u(); }
+    }
+}
+
+fn encode_as(v: vec4f, format: u32, number: u32) -> vec4u {
+    let bits = widths(format);
+    if number < 1u || number > 3u || bits.x == 0u { return encode(v, format); }
+    var out = vec4u();
+    var at = 0u;
+    for (var c = 0u; c < 4u; c++) {
+        let n = bits[c];
+        if n == 0u { break; }
+        let most = f32((1u << (n - 1u)) - 1u);
+        // NaN is 0. By its bits, as a driver may take `x != x` for never true.
+        let x = select(v[c], 0.0, (bitcast<u32>(v[c]) & 0x7FFFFFFFu) > 0x7F800000u);
+        var t = clamp(x, -most - 1.0, most);
+        if number == 1u { t = clamp(x * most, -most, most); }
+        if number == 2u { t = clamp(x, 0.0, f32((1u << n) - 1u)); }
+        let whole = i32(sign(t) * floor(abs(t) + 0.5));
+        out[at / 32u] |= (bitcast<u32>(whole) & ((1u << n) - 1u)) << (at % 32u);
+        at += n;
+    }
+    return out;
+}
+
 fn log2_size(format: u32) -> u32 {
     switch format {
         case 2u, 8u, 9u { return 0u; }

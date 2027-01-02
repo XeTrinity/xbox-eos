@@ -377,9 +377,10 @@ pub fn encode(format: u8, v: [f32; 4]) -> Option<(u128, u32)> {
     Some((bits as u128, bytes))
 }
 
-/// Encode what a shader writes to memory, like [`encode`]. `number` says what
-/// becomes of components that are not floats: 0 fractions, 1 the same with a
-/// sign, 2 and 3 whole numbers without and with one.
+/// Encode what a shader writes to memory or a resolve copies there, like
+/// [`encode`]. `number` says what becomes of components that are not floats:
+/// 0 fractions, 1 the same with a sign, 2 and 3 whole numbers without and with
+/// one.
 pub fn export(format: u8, number: u32, v: [f32; 4]) -> Option<(u128, u32)> {
     let encoded = encode(format, v)?;
     let widths = widths(format);

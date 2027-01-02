@@ -236,6 +236,39 @@ fn compressed_channels_have_values_between_those_of_8_bits() {
     });
 }
 
+/// Call of Duty: Black Ops II keeps its glow as whole numbers, 2048 for a brightness of 1.
+#[test]
+fn a_copy_stores_the_kind_of_number_it_is_told_to() {
+    both(|new| {
+        // Fractions without and with a sign, then whole numbers without and with one.
+        let cases = [(0, 0, 0x0000_FFFF), (1, 0, 0x8001_7FFF), (2, 11, 0x0000_0C00), (3, 11, 0xF400_0C00)];
+        for (number, exponent, want) in cases {
+            let mut s = new(8, 8);
+            s.regs[0x2001] = 7 << 16;
+            s.draw(6, &quad(8.0, 8.0).map(|[x, y, ..]| [x, y, 1.5, -1.5]));
+            let got = s.copy(8, 8, 1 << 20, exponent << 9 | number << 6 | 25)[0];
+            assert_eq!(got, want, "number {number} gave {got:#010x}, software {}", s.software);
+
+            s.regs[0x2001] = 15 << 16;
+            s.draw(6, &quad(8.0, 8.0).map(|[x, y, ..]| [x, y, f32::NAN, f32::NAN]));
+            let got = s.copy(8, 8, 1 << 20, exponent << 9 | number << 6 | 25)[0];
+            assert_eq!(got, 0, "number {number} gave {got:#010x} for NaN, software {}", s.software);
+        }
+    });
+}
+
+#[test]
+fn a_raw_copy_converts_nothing_whatever_kind_of_number_it_names() {
+    both(|new| {
+        for number in 0..4 {
+            let mut s = new(8, 8);
+            s.draw(6, &quad(8.0, 8.0).map(|[x, y, ..]| [x, y, 1.0, 0.25]));
+            let got = s.copy(8, 8, 0, number << 6 | 6)[0] & 0xFFFF;
+            assert_eq!(got, 0x40FF, "number {number} gave {got:#06x}, software {}", s.software);
+        }
+    });
+}
+
 #[test]
 fn draws_keep_what_memory_held_when_they_were_made() {
     both(|new| {
