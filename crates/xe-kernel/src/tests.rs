@@ -698,9 +698,10 @@ fn a_wait_ends_with_the_event_or_when_its_time_is_over() {
     sets.call(&c.k, call::DELAY, &[Is(1), Is(0), Is(short)]);
     sets.call(&c.k, call::SET_EVENT, &[Is(event), Is(0), Is(0)]);
     c.start(5, 13, sets);
+    let began = c.k.now();
     c.run();
     assert_eq!(results.map(|at| c.k.r32(at)), [status::SUCCESS, status::TIMEOUT]);
-    let took = c.k.now() as i64;
+    let took = (c.k.now() - began) as i64;
     assert!((10 * MS..1000 * MS).contains(&took), "{took}");
 }
 
@@ -837,9 +838,10 @@ fn the_time_programs_ask_for_is_that_of_waits() {
         p.code.push(0xF86B_0000);
     }
     c.start(2, 13, p);
+    let began = c.k.now();
     c.run();
-    let [first, second] = times.map(|at| c.k.r64(at));
-    let now = c.k.now();
+    let [first, second] = times.map(|at| c.k.r64(at) - began);
+    let now = c.k.now() - began;
     for passed in [first, second - first] {
         assert!((WAIT..2 * WAIT).contains(&passed), "{first} {second}");
     }
@@ -1079,6 +1081,19 @@ fn objects_can_be_asked_what_they_are_like() {
     let left = c.k.r64(out + 0x40) as i64;
     assert!((0..=-DUE).contains(&left), "{left}");
     assert_eq!(c.k.r8(out + 0x48), 0);
+}
+
+#[test]
+fn a_console_has_been_on_for_a_while_when_its_system_starts() {
+    const SECOND: u64 = 10_000_000;
+    let mut c = Console::new();
+    let (at, on, date) = (c.room(8), c.k.now(), c.k.date());
+    assert!(on >= 5 * SECOND, "xam gives a drive for HD DVDs until then: {on}");
+    assert_eq!(date, 11_644_473_600 * SECOND, "1970, as it was told");
+    let got = answers(&mut c, &[(call::INTERRUPT_TIME, &[]), (call::SYSTEM_TIME, &[Is(at)])]);
+    for (start, told) in [(on, got[0] as u64), (date, c.k.r64(at))] {
+        assert!((start..start + SECOND / 10).contains(&told), "{start} {told}");
+    }
 }
 
 #[test]

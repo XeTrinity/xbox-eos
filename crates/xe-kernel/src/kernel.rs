@@ -138,6 +138,13 @@ const REGION: u32 = SHARED + 0x8602;
 /// Timestamps count from 1601 in units of 100 ns.
 const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 pub(crate) const TICKS_PER_UNIT: u64 = 5;
+/// How long a console has been on when this kernel starts. A real one shows the boot animation
+/// before its first title, and this one does not. What xam does by the clock was over by then:
+/// until five seconds after the start, a game waits for a drive for HD DVDs (observed).
+///
+/// The clock of kernel 17559 on a Trinity says 15.6 s at the first instruction of a game that is
+/// started at once (observed with Halo 3), and this kernel takes a second to get there.
+const ON_BEFORE: u64 = 146 * 1_000_000 * TICKS_PER_UNIT;
 
 /// The arguments in registers, whole or as the 32 bits most functions use.
 #[derive(Clone, Default)]
@@ -228,8 +235,8 @@ pub struct Kernel {
     /// An address that was used in the current call and is not mapped.
     pub fault: Option<u32>,
     pub(crate) turns: u64,
-    /// The machine's ticks start anew with each run. This is what had passed in
-    /// those before, less what this one had when it went on from their state.
+    /// The machine's ticks start anew with each run. This is [`ON_BEFORE`] and what had
+    /// passed in those before, less what this one had when it went on from their state.
     earlier: u64,
     /// Until when some processors are kept for the system, in
     /// [`Kernel::ticks`]; see [`Kernel::reserve`].
@@ -238,7 +245,7 @@ pub struct Kernel {
     pub(crate) apcs_due: Vec<u32>,
     /// Whom to tell that the title ends; see [`crate::title`].
     pub(crate) notices: Vec<u32>,
-    /// The time at the start.
+    /// The date when the console was turned on, [`ON_BEFORE`] this kernel started.
     pub(crate) epoch: u64,
     pub(crate) call_return: u32,
     pub(crate) thread_exit: u32,
@@ -283,6 +290,8 @@ impl Kernel {
         machine.soc.strict = false;
         machine.soc.gpu.untested = true;
         machine.trace_len = 0;
+        // Programs take the time from here, too.
+        machine.cpus.iter_mut().for_each(|c| c.tb = ON_BEFORE);
         // It looks for these to change the real ones, which are not here.
         machine.stages = vec![(0, Stage::Hypervisor), (0, Stage::Kernel)];
         let mut k = Kernel {
@@ -311,12 +320,12 @@ impl Kernel {
             playing: false,
             fault: None,
             turns: 0,
-            earlier: 0,
+            earlier: ON_BEFORE,
             reserved_until: None,
             next_id: 0,
             apcs_due: Vec::new(),
             notices: Vec::new(),
-            epoch: UNIX_EPOCH + time * 10_000,
+            epoch: UNIX_EPOCH + time * 10_000 - ON_BEFORE / TICKS_PER_UNIT,
             call_return: 0,
             thread_exit: 0,
             title_process: 0,
@@ -547,12 +556,12 @@ impl Kernel {
         Ok(all)
     }
 
-    /// The machine's ticks since the console started, over all runs.
+    /// Ticks since the console was turned on, over all runs.
     pub(crate) fn ticks(&self) -> u64 {
         self.earlier.wrapping_add(self.machine.ticks)
     }
 
-    /// Time since the start in units of 100 ns.
+    /// The same in units of 100 ns.
     pub fn now(&self) -> u64 {
         self.ticks() / TICKS_PER_UNIT
     }
