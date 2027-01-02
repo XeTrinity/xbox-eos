@@ -17,6 +17,7 @@ struct Copy {
     count: u32,
     scale: f32,
     float: u32,
+    number: u32,
 }
 @group(0) @binding(0) var<storage, read> edram: array<u32>;
 @group(0) @binding(1) var<uniform> c: Copy;
@@ -41,7 +42,7 @@ fn pixel(p: vec2u) -> vec4u {
     if c.surface.format == 1u { v = vec4f(to_gamma(v.x), to_gamma(v.y), to_gamma(v.z), v.w); }
     v *= c.scale;
     if c.swap != 0u { v = v.zyxw; }
-    return encode(v, c.format);
+    return encode_as(v, c.format, c.number);
 }
 
 @compute @workgroup_size(8, 8)

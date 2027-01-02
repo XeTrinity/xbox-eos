@@ -80,6 +80,11 @@ pipelines where about 500 do, and used up the computer's memory.
   many elements there are. Export 32 takes the constant with the number of an element added to y,
   exports 33 to 37 that element and the four after it. This comes from Xenia's description of memory
   export.
+- **Copies have a kind of number too,** in bits 13 to 15 of register 0x231B, as streams do. Call of Duty:
+  Black Ops II copies its glow with 2048 for a brightness of 1, as whole numbers. Stored as fractions, all
+  but black came back as white, and the picture was plain cream. Only copies that convert follow it: raw
+  ones (bits 20 and 21 of 0x2318 are 0) may name a kind as well, as the game does when it copies depth. The
+  places of the bits come from Xenia's register description, the rest from what the game expects.
 - A texture format with fewer than four components repeats its last one in those it lacks. This comes
   from Xenia's tables of formats.
 - **Rows that are not tiled.** The constant says how long the rows of a texture's first level are, and
