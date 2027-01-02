@@ -1017,6 +1017,28 @@ fn a_line_is_one_pixel_wide_and_ends_at_the_edge_of_clip_space() {
 }
 
 #[test]
+fn a_rectangle_covers_its_pixels_whichever_corners_it_is_given_by() {
+    both(|new| {
+        for (msaa, part) in [(0, 0.0), (0, 0.4), (0, -0.4), (1, 0.0), (2, 0.0)] {
+            for turn in 0..4 {
+                // The scissor stays open far below it, and it crosses a tile.
+                let mut s = new(160, 96);
+                s.regs[0x2000] |= msaa << 16;
+                let (x0, y0, x1, y1) = (77, 13, 99, 51);
+                let at = |x: i32, y: i32| [x as f32 - 0.5 + part, y as f32 - 0.5 - part, 1.0, 1.0];
+                let corners = [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)];
+                s.draw(8, &[0, 1, 2].map(|n| corners[(turn + n) % 4]));
+                for (n, v) in s.resolve(160, 96).into_iter().enumerate() {
+                    let (x, y) = (n as i32 % 160, n as i32 / 160);
+                    let inside = (x0..x1).contains(&x) && (y0..y1).contains(&y);
+                    assert_eq!(v != 0, inside, "pixel {x}, {y}, msaa {msaa}, {part}, turn {turn}, software {}", s.software);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn a_rectangle_with_w_zero_covers_everything() {
     both(|new| {
         let mut s = new(32, 32);

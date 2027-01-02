@@ -12,6 +12,11 @@ targets that act as caches of its 5 KB tiles. When a draw, a resolve or a clear 
 another base, pitch, sample count or format, the tile goes back to the buffer as bits and is read
 from there. Games look at the same tiles in several formats, and this gets every such case right.
 
+A draw takes all tiles in the rows it may touch. Halo 3 clears small parts of EDRAM with rectangles and
+leaves the scissor open, which took nearly all tiles from other surfaces, and putting those back was
+half of the card's work. So for a few rectangles with simple shaders, the corners are worked out first
+and only the rows between them are taken.
+
 **Tradeoff:** blending and depth tests in the pixel shader, straight in the buffer, would be exact.
 But that needs ordered access between pixels, which wgpu does not offer.
 

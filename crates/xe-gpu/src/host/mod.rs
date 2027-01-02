@@ -669,7 +669,45 @@ impl Host {
         Ok(())
     }
 
-    fn pixels(&mut self, regs: &[u32], code: &[Vec<u32>; 2], d: Drawing, [vertex, pixel]: [usize; 2], prims: &[[u32; 3]], ram: &mut [u8]) {
+    /// Left, top, right, bottom of what rectangles can touch. None if it would
+    /// take long to tell.
+    fn reach(&mut self, regs: &[u32], window: &Window, vertex: usize, prims: &[[u32; 3]], ram: &[u8]) -> Option<[i32; 4]> {
+        let code = self.programs[vertex].code(0);
+        let vs = &self.programs[vertex].shader;
+        if prims.len() > 4 || vs.stores || vs.textures().next().is_some() {
+            return None;
+        }
+        let pending = |&c: &u8| {
+            let (at, len) = texture::vertex_range(regs, c);
+            self.pages.pending(at, len)
+        };
+        if code.vertex_fetches.iter().any(pending) {
+            return None;
+        }
+        let verts = draw::shade_vertices(vs, &Env { regs, ram, textures: &[] }, prims.as_flattened(), None);
+        window.reach(prims, &verts)
+    }
+
+    fn pixels(
+        &mut self,
+        regs: &[u32],
+        code: &[Vec<u32>; 2],
+        mut d: Drawing,
+        [vertex, pixel]: [usize; 2],
+        prims: &[[u32; 3]],
+        ram: &mut [u8],
+    ) {
+        // Games clear part of a surface with a rectangle and leave the scissor
+        // open. All rows within it would pointlessly claim EDRAM tiles.
+        if d.shape == Shape::Rectangle
+            && let Some(r) = self.reach(regs, &d.window, vertex, prims, ram)
+        {
+            let [x0, y0, x1, y1] = r.map(|v| v.max(0) as u32);
+            d.clip = [d.clip[0].max(x0), d.clip[1].max(y0), d.clip[2].min(x1), d.clip[3].min(y1)];
+            if d.clip[0] >= d.clip[2] || d.clip[1] >= d.clip[3] {
+                return;
+            }
+        }
         let exports = [vertex, pixel].map(|n| self.programs[n].shader.exports);
         let colors = regs[reg::MODECONTROL] & 7 == 4;
         let (used, volumes) = self.programs[vertex].uses(regs);

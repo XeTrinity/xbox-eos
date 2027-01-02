@@ -1605,6 +1605,39 @@ impl Window {
         }
     }
 
+    /// The pixels rectangles with these corners can touch: left, top, right,
+    /// bottom. None if that is hard to tell.
+    pub fn reach(&self, prims: &[[u32; 3]], verts: &Vertices) -> Option<[i32; 4]> {
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(4 * prims.len());
+        for p in prims {
+            let mut v = [(0.0, 0.0); 3];
+            for (v, n) in v.iter_mut().zip(p) {
+                let pos = verts.get(*n)?.pos;
+                if !pos.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+                let s = self.place(&pos);
+                *v = (s.x, s.y);
+            }
+            let len = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);
+            let d = [len(v[1], v[2]), len(v[2], v[0]), len(v[0], v[1])];
+            let longest = d.into_iter().fold(0.0, f64::max);
+            points.extend(v);
+            // The fourth corner mirrors the one opposite the longest side.
+            // Which one that is may be a matter of rounding.
+            for k in (0..3).filter(|&k| d[k] >= 0.99 * longest) {
+                let (a, b) = (v[(k + 1) % 3], v[(k + 2) % 3]);
+                points.push((a.0 + b.0 - v[k].0, a.1 + b.1 - v[k].1));
+            }
+        }
+        // Samples are at least an eighth of a pixel away from its edges, and
+        // half of that is left for rounding.
+        const NEAR: f64 = 0.5 - 1.0 / 16.0;
+        let min = |f: fn(&(f64, f64)) -> f64| (points.iter().map(f).fold(f64::MAX, f64::min) - NEAR).ceil() as i32;
+        let max = |f: fn(&(f64, f64)) -> f64| (points.iter().map(f).fold(f64::MIN, f64::max) + NEAR).floor() as i32 + 1;
+        Some([min(|p| p.0), min(|p| p.1), max(|p| p.0), max(|p| p.1)])
+    }
+
     /// How far a position is inside of a plane: the view volume (and w > 0),
     /// then those the game has set.
     fn inside(&self, plane: usize, p: &[f32; 4], regs: &[u32]) -> f32 {
