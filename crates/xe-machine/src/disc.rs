@@ -2,9 +2,11 @@
 //! reading only.
 
 use crate::game_disc::Game;
+use crate::host_file::read_at;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Block size of every disc.
 pub const BLOCK: usize = 2048;
@@ -36,7 +38,7 @@ pub struct Disc {
     /// What READ DVD STRUCTURE returns, by format, from files next to the image
     /// as redumper names them. A game always has the first.
     pub structures: Vec<(u8, Vec<u8>)>,
-    file: File,
+    file: Arc<File>,
 }
 
 impl Disc {
@@ -72,13 +74,16 @@ impl Disc {
         if let Some(game) = game.as_ref().filter(|_| structures.iter().all(|s| s.0 != 0)) {
             structures.push((0, game.physical(blocks)));
         }
-        Ok(Disc { path: path.into(), blocks, id: xe_crypto::sha1(&[&len.to_le_bytes(), &start]), game, structures, file })
+        let id = xe_crypto::sha1(&[&len.to_le_bytes(), &start]);
+        Ok(Disc { path: path.into(), blocks, id, game, structures, file: Arc::new(file) })
     }
 
-    pub fn read(&mut self, block: u32, count: u32) -> Result<Vec<u8>> {
-        let mut data = vec![0; count as usize * BLOCK];
-        self.file.seek(SeekFrom::Start(block as u64 * BLOCK as u64))?;
-        self.file.read_exact(&mut data)?;
-        Ok(data)
+    pub fn read(&self, block: u32, count: u32) -> impl FnOnce() -> Result<Vec<u8>> + Send + use<> {
+        let file = self.file.clone();
+        move || {
+            let mut data = vec![0; count as usize * BLOCK];
+            read_at(&file, block as u64 * BLOCK as u64, &mut data)?;
+            Ok(data)
+        }
     }
 }

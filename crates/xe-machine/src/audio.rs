@@ -132,7 +132,7 @@ impl Channel {
     }
 
     /// Play `frames` sample frames, silence where there is nothing to play.
-    fn play(&mut self, mut frames: u64, ram: &mut dyn Dma, mut out: Option<&mut Vec<[i16; 2]>>) {
+    fn play(&mut self, mut frames: u64, ram: &mut dyn Dma, mut out: Option<&mut Vec<[i16; 2]>>) -> u64 {
         while frames > 0 && self.playing() {
             if !self.loaded {
                 self.load(ram);
@@ -164,6 +164,7 @@ impl Channel {
         if let Some(out) = out {
             out.extend(std::iter::repeat_n([0; 2], frames as usize));
         }
+        if self.control & control::RUN != 0 { frames } else { 0 }
     }
 }
 
@@ -177,6 +178,9 @@ pub struct Audio {
     /// Collects the analog output, one entry per sample frame of machine
     /// time, when someone wants it.
     pub out: Option<Vec<[i16; 2]>>,
+    /// Sample frames that were silent with the sound on: the console was late, or
+    /// had played all it wanted to.
+    pub missed: u64,
 }
 
 impl Audio {
@@ -222,14 +226,14 @@ impl Audio {
             return;
         }
         let [analog, digital] = &mut self.channels;
-        analog.play(frames, ram, self.out.as_mut());
+        self.missed += analog.play(frames, ram, self.out.as_mut());
         digital.play(frames, ram, None);
         self.update();
     }
 }
 
 xe_state::state!(Channel { ring, index, last, control, status, format, starved, loaded, at, left, notify });
-xe_state::state!(Audio { channels, acc, line, irq_request } skip { out });
+xe_state::state!(Audio { channels, acc, line, irq_request } skip { out, missed });
 
 #[cfg(test)]
 mod tests {
@@ -295,6 +299,10 @@ mod tests {
         assert_eq!(a.next_event(), None);
         a.write(LAST, 0);
         assert_eq!(frames(&mut a, &mut ram, 2), [200, 201], "goes on with the next one");
+        assert_eq!(a.missed, 2);
+        a.write(CONTROL, control::IRQS);
+        frames(&mut a, &mut ram, 2);
+        assert_eq!(a.missed, 2, "it was told to stop");
     }
 
     #[test]
