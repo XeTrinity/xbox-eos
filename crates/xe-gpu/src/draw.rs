@@ -604,7 +604,7 @@ impl Renderer {
             self.resolve(regs, &Window::new(regs), &verts, ram);
             return;
         }
-        if assemble(prim, &[], None).is_none() {
+        if !draws(prim) {
             self.note(format!("primitive type {prim}"));
             return;
         }
@@ -1497,6 +1497,12 @@ pub(crate) fn assemble(prim: u32, list: &[u32], reset: Option<u32>) -> Option<Ve
         }
     }
     Some(out)
+}
+
+/// Whether there is anything to see of a primitive type. Not of patches, which
+/// have factors to divide them by where others have indices.
+pub fn draws(prim: u32) -> bool {
+    assemble(prim, &[], None).is_some()
 }
 
 /// Clip space to window space.

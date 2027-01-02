@@ -683,6 +683,27 @@ fn a_draw_may_have_the_same_surface_twice() {
 }
 
 #[test]
+fn the_card_adds_two_colors_of_a_draw_to_the_same_surface() {
+    both(|new| {
+        let mut s = new(32, 32);
+        s.regs[0x2104] = 0xFF;
+        s.regs[0x2201] = 0x0101_0101;
+        s.regs[0x2209] = 0x0101_0101;
+        // A colour below 0 takes nothing away from the other one.
+        for (n, v) in [0x11, 0x22, -0x33, 0x44, 0x11, 0x22, 0x33, 0x88].into_iter().enumerate() {
+            s.regs[0x4400 + n] = (v as f32 / 255.0).to_bits();
+        }
+        s.ps = [cf(exec_end(1, 2, 0), 0), alu(2, 0, 15, true, 0, [0; 3]), alu(2, 1, 15, true, 0, [1, 1, 0])].concat();
+        for _ in 0..2 {
+            s.draw(6, &quad(32.0, 32.0));
+        }
+        let got = s.resolve(32, 32);
+        assert!(got.iter().all(|&v| v == 0xFF66_8844), "{:08x}, software {}", got[0], s.software);
+        assert_eq!(s.r.notes().collect::<Vec<_>>(), [""; 0]);
+    });
+}
+
+#[test]
 fn a_draw_without_a_surface_pitch_changes_nothing() {
     both(|new| {
         let mut s = new(32, 32);
