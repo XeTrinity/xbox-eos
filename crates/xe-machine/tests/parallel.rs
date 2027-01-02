@@ -179,6 +179,80 @@ fn time_is_skipped_while_everyone_waits_for_it() {
 }
 
 #[test]
+fn a_program_can_wait_for_the_next_picture_on_the_display() {
+    const DISPLAY: u64 = 0x200_EC80_6000;
+    // As Direct3D's raster status does it: from the 720th line on, none is shown.
+    let prog = [
+        lwz(7, 9, 0x530),
+        cmpwi(0, 7, 720),
+        blt(0, -8),
+        lwz(7, 9, 0x530),
+        cmpwi(0, 7, 720),
+        bc(4, 0, -8),
+        lwz(7, 9, 0x530),
+        cmpwi(0, 7, 720),
+        blt(0, -8),
+        li(31, 1),
+        b(0),
+    ];
+    for real_time in [false, true] {
+        let mut m = machine(1, &prog);
+        m.real_time = real_time;
+        m.cpus[0].gpr[9] = 1 << 63 | DISPLAY;
+        for (at, v) in [(0x10, 749u32), (0x14, 25 << 16 | 745)] {
+            m.soc.write(DISPLAY + at, &v.to_be_bytes()).unwrap();
+        }
+        let m = run_machine(m, 1, |m| m.soc.gpu.display.frames > 3);
+        assert_eq!(m.cpus[0].gpr[31], 1, "it still waits at {:#x}", m.cpus[0].pc);
+    }
+}
+
+#[test]
+fn graphics_commands_see_no_line_from_before_one_that_was_read() {
+    const GPU: u64 = 0x200_EC80_0000;
+    const RING: u32 = 0x2_0000;
+    let prog = [
+        li(6, 2000),
+        mtctr(6),
+        li(10, 0),
+        li(8, -1),
+        stw(8, 4, 0),
+        lwz(7, 9, 0x6530),
+        // Have the graphics card store the line too, and wait for that.
+        addi(10, 10, 4),
+        andi_(10, 10, 127),
+        stw(10, 9, 0x714),
+        lwz(8, 4, 0),
+        cmpwi(0, 8, -1),
+        beq(0, -8),
+        // It may be from the next picture, but not a little less.
+        subf(12, 8, 7),
+        cmpwi(0, 12, 0),
+        bc(4, 1, 16),
+        cmpwi(0, 12, 375),
+        bc(4, 0, 8),
+        addi(30, 30, 1),
+        bdnz(-60),
+        li(31, 1),
+        b(0),
+    ];
+    for real_time in [false, true] {
+        let mut m = machine(1, &prog);
+        m.real_time = real_time;
+        m.cpus[0].gpr[9] = 1 << 63 | GPU;
+        for (at, v) in [(0x6010, 749u32), (0x6014, 25 << 16 | 745), (0x704, 6), (0x700, RING)] {
+            m.soc.write(GPU + at, &v.to_be_bytes()).unwrap();
+        }
+        // REG_TO_MEM, and a packet that does nothing.
+        for (n, v) in [0xC001_3E00, 0x6530 / 4, COUNT as u32 | 2, 0x8000_0000].into_iter().cycle().take(128).enumerate() {
+            m.soc.write(RING as u64 + 4 * n as u64, &u32::to_be_bytes(v)).unwrap();
+        }
+        let m = run_machine(m, 1, |_| false);
+        assert_eq!(m.cpus[0].gpr[30], 0, "lines that were over, in real time: {real_time}");
+    }
+}
+
+#[test]
 fn a_clock_is_never_behind_what_another_thread_has_read() {
     let prog = [
         li(6, EACH),

@@ -43,8 +43,9 @@ Dashboard 2.0.17559.0, the newest, has full support. For older ones we make sure
 | Halo: Reach | First mission, on foot | 30, its limit | Green bands in dark areas for a moment after some cuts |
 | Halo 4 | First mission, on foot | About 16 | Too slow, and a few patches of floor stay dark |
 | Skate 3 | In the open world | 59 | Its sound was not checked |
+| SpongeBob's Truth or Square | First level, on foot | 60 | |
 
-Measured over 12 seconds in one place in each game, on a GeForce RTX 2080.
+Measured over 10 to 12 seconds in one place in each game, on a GeForce RTX 2080.
 
 Expect other games to have problems. There is no network and no Kinect.
 

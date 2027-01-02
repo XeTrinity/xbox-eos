@@ -8,6 +8,8 @@
 pub const V_TOTAL: u32 = 0x6010 / 4;
 /// First blanked line in the low half, first visible line in the high half.
 pub const V_BLANK: u32 = 0x6014 / 4;
+/// The line on screen. The Xenia project calls it D1MODE_V_COUNTER.
+pub const V_COUNTER: u32 = 0x6530 / 4;
 pub const VBLANK_ACK: u32 = 0x6534 / 4;
 pub const VLINE_POS: u32 = 0x6538 / 4;
 pub const VLINE_ACK: u32 = 0x653C / 4;
@@ -33,6 +35,9 @@ pub struct Display {
     /// The interrupt line's level.
     line: bool,
     pub frames: u64,
+    /// Ticks that have passed but are not counted yet: threads that run in
+    /// real time look at the display in between.
+    pub ahead: u64,
 }
 
 impl Display {
@@ -80,6 +85,21 @@ impl Display {
         self.update(regs)
     }
 
+    /// What [`V_COUNTER`] reads: lines since the first one shown, the dark ones
+    /// after the last one and before the next picture included. Direct3D's
+    /// raster status, which is part of the games, takes a picture to be over
+    /// once this is the height of the screen, and until it is less again.
+    pub fn shown(&self, regs: &[u32]) -> u32 {
+        let total = regs[V_TOTAL as usize] as u64 + 1;
+        if total == 1 {
+            return 0;
+        }
+        // The last line that began by now, where `events` has them begin.
+        let line = (((self.pos + self.ahead) % FRAME + 1) * total - 1) / FRAME;
+        let first = (regs[V_BLANK as usize] >> 16 & 0x1FFF) as u64 % total;
+        ((line + total - first) % total) as u32
+    }
+
     /// Ticks since scan-out began.
     pub fn now(&self) -> u64 {
         self.frames * FRAME + self.pos
@@ -98,7 +118,7 @@ impl Display {
     }
 }
 
-xe_state::state!(Display { pos, status, line, frames });
+xe_state::state!(Display { pos, status, line, frames } skip { ahead });
 
 #[cfg(test)]
 mod tests {
@@ -145,10 +165,31 @@ mod tests {
     }
 
     #[test]
+    fn lines_count_from_the_first_one_shown_to_the_end_of_the_dark_ones() {
+        let r = vga();
+        let mut d = Display::default();
+        let mut seen = vec![d.shown(&r)];
+        for _ in 0..FRAME {
+            d.tick(&r, 1);
+            let line = d.shown(&r);
+            if line != seen[seen.len() - 1] {
+                seen.push(line);
+            }
+            if d.status() & VBLANK != 0 {
+                assert_eq!(line, 480, "the interrupt comes with the first dark line");
+                d.write(&r, VBLANK_ACK, 0x10);
+            }
+        }
+        let whole: Vec<u32> = (487..525).chain(0..525).collect();
+        assert_eq!(seen, whole[..=525]);
+    }
+
+    #[test]
     fn no_timing_no_interrupts() {
         let mut d = Display::default();
         let r = vec![0; 0x8000];
         assert_eq!(d.next_event(&r), None);
         assert!(!d.tick(&r, 10 * FRAME));
+        assert_eq!(d.shown(&r), 0);
     }
 }
