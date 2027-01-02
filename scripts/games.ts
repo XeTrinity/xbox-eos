@@ -6,7 +6,8 @@
 // and the sound are in target/games/NAME. They are compared with those that were kept.
 //   --keep       compare with what it is like now from here on
 //   --speed      measure frame times and sound in a window instead, one game at a time and as fast
-//                as the console was. Leave the computer alone meanwhile
+//                as the console was. Leave the computer alone meanwhile. If docs/compatibility.toml
+//                says what the game does on a real console, it tells whether the scene keeps up
 //   --against DIR  and those of another checkout in turn, for before and after, and tell what got
 //                worse. That fails too
 //   --rounds N   with --against, how often to measure each, by default 4. More tell smaller
@@ -28,20 +29,22 @@
 //   start = 45000                # in millions of instructions; the scene is saved here
 //   press = "100:b"              # what to press in the check, counted from there
 //   length = 4000
+//   play = true                  # the disc starts at once, so the way needs no dashboard
 //   wrong = "The sky is black."  # what is known to be wrong in what was kept
 // A scene is only good for the drive's contents and the format of saved states it was made
-// with. If the format, its way or its start changes it is made again without asking, and has to
-// be looked at once.
+// with. If the format, its way, its start or `play` changes it is made again without asking, and
+// has to be looked at once.
 import { existsSync } from "node:fs";
 import { cp, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { deflateSync } from "node:zlib";
 import { $ } from "bun";
+import { type Data, meets } from "./compatibility";
 import { type Picture, read, turn } from "./shared";
-import { compare } from "./speed";
+import { compare, measured } from "./speed";
 
-type Scene = { disc: string; way: string; start: number; press?: string; length: number; wrong?: string };
+type Scene = { disc: string; way: string; start: number; press?: string; length: number; play?: boolean; wrong?: string };
 
 const root = join(import.meta.dir, "..");
 const { values: options, positionals } = parseArgs({
@@ -71,15 +74,16 @@ const git = (await $`git rev-parse --path-format=absolute --git-common-dir`.cwd(
 const home = resolve(options.home ?? join(dirname(git), "user/test"));
 const user = join(dirname(git), "user");
 const drive = join(home, "Test drive.img");
-const list = join(home, "scenes.toml");
+const paths = join(home, "scenes.toml");
 const program = (name: string, checkout = root) =>
   join(checkout, "target/release", process.platform === "win32" ? `${name}.exe` : name);
 const checkouts = options.against === undefined ? [root] : [root, resolve(options.against)];
 const nand = join(user, "nand.bin");
 const programs = [program("xeos"), ...(speed ? checkouts.map((c) => program("xe-view", c)) : [])];
-for (const needed of [list, drive, ...programs, ...(speed ? [nand] : [])]) if (!existsSync(needed)) fail(`${needed} is missing.`);
+for (const needed of [paths, drive, ...programs, ...(speed ? [nand] : [])]) if (!existsSync(needed)) fail(`${needed} is missing.`);
 
-const scenes = Bun.TOML.parse(await Bun.file(list).text()) as Record<string, Scene>;
+const scenes = Bun.TOML.parse(await Bun.file(paths).text()) as Record<string, Scene>;
+const { game: list } = Bun.TOML.parse(await Bun.file(join(root, "docs/compatibility.toml")).text()) as Data;
 const unknown = positionals.filter((name) => !scenes[name]);
 if (unknown.length) fail(`No scene is called ${unknown.join(", ")}. There are: ${Object.keys(scenes).join(", ")}.`);
 const names = positionals.length ? [...new Set(positionals)] : Object.keys(scenes);
@@ -127,13 +131,13 @@ async function make(name: string) {
   const scene = scenes[name];
   const state = join(states, `${name}.state`);
   const from = join(states, `${name}.json`);
-  const wanted = JSON.stringify({ way: scene.way, start: scene.start });
+  const wanted = JSON.stringify({ way: scene.way, start: scene.start, play: scene.play });
   if (!options.make && existsSync(state) && existsSync(from) && (await Bun.file(from).text()) === wanted) return;
   // With --fast the presses come at other moments, and some games end up elsewhere.
   if (options.fast) throw new Error("there is no scene yet. Make it without --fast");
   console.log(`${name}: starting it from power-on`);
   const part = `${state}.new`;
-  const way = ["--rtc", "2010-11-04T12:00", "--steps", million(scene.start), "--save", part];
+  const way = ["--rtc", "2010-11-04T12:00", "--steps", million(scene.start), "--save", part, ...(scene.play ? ["--play"] : [])];
   await play(name, [...way, ...pad(scene.way, 0)], join(out, `${name}-start.txt`), 1200);
   // What was kept goes with the old scene: the new one can be some frames off.
   await Promise.all([from, join(states, name)].map((f) => rm(f, { recursive: true, force: true })));
@@ -235,6 +239,13 @@ async function measure(name: string, lines: string[]) {
     const { lines: changes, slower } = compare(reports[1], reports[0]);
     if (slower) bad++;
     lines.push(`${slower ? "SLOWER" : "not slower"} than ${checkouts[1]}, by ${rounds} runs of each`, ...changes);
+  }
+  const target = list.find((g) => g.speed?.scene === name)?.target;
+  const now = measured(reports[0]);
+  if (target && now) {
+    const slow = meets(now, target);
+    const low = target.low ?? target.fps;
+    lines.push(`${slow.length ? `TOO SLOW (${slow.join(", ")})` : "keeps up"}: a real console shows ${target.fps} a second, at least ${low}`);
   }
   lines.push("fps of the pictures that were shown, that the game made, and by the console's own clock");
   for (const [n, checkout] of checkouts.entries()) {

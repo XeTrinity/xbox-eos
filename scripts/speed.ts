@@ -21,6 +21,16 @@ const CHANCE = [9.92, 4.6, 3.71, 3.36, 3.17, 3.05, 2.98];
 const mean = (all: number[]) => all.reduce((sum, n) => sum + n, 0) / all.length;
 const variance = (all: number[]) => all.reduce((sum, n) => sum + (n - mean(all)) ** 2, 0) / (all.length - 1);
 
+export function measured(reports: string[]): { fps: number; low: number; gaps: number } | undefined {
+  const middle = (name: string) => {
+    const from = MEASURES.find((m) => m.name === name)!.from;
+    const all = reports.map((r) => Number(r.match(from)?.[1])).sort((a, b) => a - b);
+    return all.length ? mean([all[(all.length - 1) >> 1], all[all.length >> 1]]) : Number.NaN;
+  };
+  const [fps, low, gaps] = ["fps shown", "1% low, fps", "sound ran out"].map(middle);
+  return [fps, low, gaps].some(Number.isNaN) ? undefined : { fps, low, gaps };
+}
+
 /** Runs of the same program differ, some games by a lot, so it takes two of each at least. */
 export function compare(before: string[], now: string[]): { lines: string[]; slower: boolean } {
   const lines: string[] = [];

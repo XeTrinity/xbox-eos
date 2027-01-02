@@ -19,6 +19,23 @@ Search the issues first. If yours is there, add what you saw to it. Otherwise op
 state holds your keys. Read logs before you post them. Do not ask for or link to keys, system
 files or games.
 
+## Report a game
+
+[The list of games](docs/COMPATIBILITY.md) needs no long session: 15 minutes with a game that is not in it, or
+with a report that is old, help.
+
+1. Start the disc and go as far as you like. Note how long it ran.
+2. Find [the highest state](docs/COMPATIBILITY.md#how-far-they-get) whose test the game passed while you
+   looked. How fast it runs and what looks wrong do not change the state: they go beside it.
+3. Write it in [docs/compatibility.toml](docs/compatibility.toml), which begins with what each line means.
+   Replace the report that is there, even if you got less far than somebody did before.
+4. Run `bun scripts/compatibility.ts`, which writes the page and tells you if something is missing.
+
+No Bun? Open an issue with the same facts. No pictures of games in the repository, please: put them
+in the issue or the pull request.
+
+`bun scripts/compatibility.ts --old 90` lists the reports that are older than 90 days.
+
 ## Rules for a pull request
 
 These apply to drafts too.
