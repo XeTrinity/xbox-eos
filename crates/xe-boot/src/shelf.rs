@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::games::{self, Entry};
+use crate::seen::Seen;
 use crate::swap_in;
 
 const FOLDERS_DEEP: usize = 4;
@@ -53,13 +55,11 @@ fn names(home: &Path) -> BTreeMap<String, String> {
     names.ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn read(home: &Path, folders: &[PathBuf], path: &Path) -> Entry {
-    let mut e = Entry::read(path).unwrap_or_else(|e| games::unreadable(path, &e));
-    // What the folder with all games is called says nothing about one.
-    if path.parent().is_some_and(|d| d != home && folders.iter().all(|f| f != d)) {
+/// What the folder with all games is called says nothing about one.
+fn name_by_folder(home: &Path, folders: &[PathBuf], e: &mut Entry) {
+    if e.path.parent().is_some_and(|d| d != home && folders.iter().all(|f| f != d)) {
         e.name_by_folder();
     }
-    e
 }
 
 impl Shelf {
@@ -68,13 +68,17 @@ impl Shelf {
         Shelf { entries: Vec::new(), names: names(home) }
     }
 
-    /// Everything in the user's own folder and in `folders`.
+    /// Everything in the user's own folder and in `folders`. Only what is new or has changed
+    /// is read.
     pub fn look(home: &Path, folders: &[PathBuf]) -> Shelf {
-        let all = std::iter::once(home).chain(folders.iter().map(PathBuf::as_path));
-        let mut paths: Vec<PathBuf> = all.flat_map(|f| games::images(f, FOLDERS_DEEP)).collect();
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let all: Vec<&Path> = std::iter::once(home).chain(folders.iter().map(PathBuf::as_path)).collect();
+        let mut paths: Vec<PathBuf> = all.iter().flat_map(|f| games::images(f, FOLDERS_DEEP)).collect();
         paths.sort();
         paths.dedup();
-        let entries = paths.iter().map(|p| read(home, folders, p)).collect();
+        let mut entries = Seen::load(home).read(home, &all, &paths);
+        entries.iter_mut().for_each(|e| name_by_folder(home, folders, e));
         let mut shelf = Shelf { entries, ..Shelf::empty(home) };
         shelf.name();
         shelf.entries.sort_by_key(|e| (!e.playable(), e.title.to_lowercase()));
@@ -84,7 +88,9 @@ impl Shelf {
     /// Take in a game from wherever it is, if it is new here.
     pub fn add(&mut self, home: &Path, folders: &[PathBuf], path: &Path) {
         if self.entry(path).is_none() {
-            self.entries.push(read(home, folders, path));
+            let mut e = Entry::read(path).unwrap_or_else(|e| games::unreadable(path, &e));
+            name_by_folder(home, folders, &mut e);
+            self.entries.push(e);
             self.name();
         }
     }
@@ -174,6 +180,125 @@ pub fn reveal(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
+
+    /// A folder with games in it, and the one of the user.
+    struct Games {
+        all: PathBuf,
+        folder: PathBuf,
+        home: PathBuf,
+    }
+
+    impl Games {
+        fn new(name: &str) -> Games {
+            let all = std::env::temp_dir().join(format!("xe-boot-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&all);
+            let g = Games { folder: all.join("games"), home: all.join("home"), all };
+            std::fs::create_dir_all(&g.folder).unwrap();
+            std::fs::create_dir_all(&g.home).unwrap();
+            g
+        }
+
+        /// Put a disc called `title`, of one letter, in the folder, last changed `ago` seconds ago.
+        fn put(&self, file: &str, title: u8, ago: u64) {
+            let mut image = games::tests::image(0, false);
+            let at = image.windows(4).position(|w| w == b"\0A\0 ").unwrap();
+            image[at..][..2].copy_from_slice(&[0, title]);
+            self.write(file, &image, ago);
+        }
+
+        fn write(&self, file: &str, data: &[u8], ago: u64) {
+            // The same hour for all, so that only `ago` makes a difference.
+            static NOW: std::sync::LazyLock<SystemTime> = std::sync::LazyLock::new(SystemTime::now);
+            let path = self.folder.join(file);
+            std::fs::write(&path, data).unwrap();
+            let f = std::fs::File::options().write(true).open(path).unwrap();
+            f.set_modified(*NOW - Duration::from_secs(ago)).unwrap();
+        }
+
+        fn look(&self) -> Vec<String> {
+            Shelf::look(&self.home, std::slice::from_ref(&self.folder)).entries.into_iter().map(|e| e.title).collect()
+        }
+    }
+
+    impl Drop for Games {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.all);
+        }
+    }
+
+    #[test]
+    fn only_new_and_changed_discs_are_read() {
+        let g = Games::new("only-new");
+        g.put("one.iso", b'A', 900);
+        assert_eq!(g.look(), ["A Game"]);
+        // What is in it is another game now, which nobody can know without reading it.
+        g.put("one.iso", b'B', 900);
+        g.put("two.iso", b'C', 900);
+        assert_eq!(g.look(), ["A Game", "C Game"]);
+        g.put("one.iso", b'B', 800);
+        assert_eq!(g.look(), ["B Game", "C Game"]);
+    }
+
+    #[test]
+    fn a_damaged_disc_shows_as_one_until_it_is_whole() {
+        let g = Games::new("damaged");
+        let trouble = || Shelf::look(&g.home, std::slice::from_ref(&g.folder)).entries.iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+        g.write("one.iso", &games::tests::image(0, false)[..34 * 2048], 900);
+        let cut = trouble();
+        assert!(matches!(&cut[..], [games::Kind::Unplayable(why)] if why.contains("cut off")), "{cut:?}");
+        assert_eq!(trouble(), cut);
+        g.put("one.iso", b'A', 900);
+        assert_eq!(trouble(), [games::Kind::Game]);
+    }
+
+    #[test]
+    fn games_come_back_with_their_drive_and_are_forgotten_without_their_file() {
+        let g = Games::new("come-back");
+        g.put("one.iso", b'A', 900);
+        assert_eq!(g.look(), ["A Game"]);
+        let away = g.all.join("away");
+        std::fs::rename(&g.folder, &away).unwrap();
+        assert_eq!(g.look(), [""; 0]);
+        // Linux keeps an empty folder where a drive goes.
+        std::fs::create_dir(&g.folder).unwrap();
+        assert_eq!(g.look(), [""; 0]);
+        std::fs::remove_dir(&g.folder).unwrap();
+        std::fs::rename(&away, &g.folder).unwrap();
+        g.put("one.iso", b'B', 900);
+        assert_eq!(g.look(), ["A Game"], "not read again");
+
+        g.put("two.iso", b'C', 900);
+        std::fs::remove_file(g.folder.join("one.iso")).unwrap();
+        assert_eq!(g.look(), ["C Game"]);
+        g.put("one.iso", b'B', 900);
+        assert_eq!(g.look(), ["B Game", "C Game"]);
+    }
+
+    #[test]
+    fn a_list_that_is_damaged_or_from_another_version_is_made_again() {
+        let g = Games::new("bad-list");
+        g.put("one.iso", b'A', 900);
+        let list = g.home.join("covers/discs.toml");
+        g.look();
+        let whole = std::fs::read_to_string(&list).unwrap();
+        let other = whole.replace(env!("CARGO_PKG_VERSION"), "0.0.0");
+        for (bad, title) in [(&whole[..whole.len() / 2], b'B'), (&other, b'C')] {
+            std::fs::write(&list, bad).unwrap();
+            g.put("one.iso", title, 900);
+            assert_eq!(g.look(), [format!("{} Game", title as char)]);
+        }
+    }
+
+    #[test]
+    fn a_game_keeps_all_that_was_found_on_its_disc() {
+        let g = Games::new("keeps-all");
+        g.put("one.iso", b'A', 900);
+        let look = || Shelf::look(&g.home, std::slice::from_ref(&g.folder)).entries;
+        let read = look();
+        assert!(read[0].picture.is_some() && read[0].disc.is_some());
+        assert_eq!(look(), read);
+    }
 
     #[test]
     fn a_chosen_cover_goes_before_the_games_own_picture_until_it_is_taken_away() {
