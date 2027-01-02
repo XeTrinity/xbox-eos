@@ -4,11 +4,12 @@
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use xe_kernel::xex::{Xex, header};
 use xe_machine::disc::Disc;
 use xe_machine::disc_volume::Volume;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     /// It can be started.
     Game,
@@ -19,7 +20,7 @@ pub enum Kind {
 }
 
 /// A disc image in the library.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub path: PathBuf,
     pub bytes: u64,
@@ -32,11 +33,19 @@ pub struct Entry {
     pub disc: Option<[u8; 2]>,
     pub download: bool,
     /// A PNG the disc carries for itself.
+    #[serde(with = "crate::seen::picture")]
     pub picture: Option<Vec<u8>>,
+    /// Whether the same file would give this again. Not if its drive failed.
+    pub certain: bool,
 }
 
 fn invalid(why: &str) -> Error {
     Error::new(ErrorKind::InvalidData, why)
+}
+
+/// Whether an error is about what is in a file, and not about getting at it.
+fn in_the_file(e: &Error) -> bool {
+    matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof)
 }
 
 fn be(b: &[u8], at: usize) -> Option<u32> {
@@ -176,6 +185,7 @@ impl Entry {
             disc: None,
             download: false,
             picture: None,
+            certain: true,
         };
         // Whatever the machine would refuse, in its own words.
         let disc = Disc::open(path);
@@ -202,6 +212,7 @@ impl Entry {
             }
             e.picture = picture;
         }
+        e.certain = disc.as_ref().err().is_none_or(in_the_file);
         e.kind = match disc {
             Ok(d) if d.game.is_some() => Kind::Game,
             Ok(_) => Kind::Unplayable("There is no Xbox 360 program on this disc, or it is damaged.".into()),
@@ -264,11 +275,12 @@ pub fn unreadable(path: &Path, e: &Error) -> Entry {
         disc: None,
         download: false,
         picture: None,
+        certain: in_the_file(e),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use xe_machine::disc::BLOCK;
     use xe_machine::disc_volume::MAGIC;
@@ -285,7 +297,7 @@ mod tests {
         (at / 4) as u16
     }
 
-    fn image(base: usize, looped: bool) -> Vec<u8> {
+    pub(crate) fn image(base: usize, looped: bool) -> Vec<u8> {
         let mut folder = Vec::new();
         entry(&mut folder, 7, if looped { 0 } else { 14 }, 0, 0, "movie.bik");
         folder.resize(28, 0);
@@ -329,6 +341,13 @@ mod tests {
         assert_eq!((e.title.as_str(), e.title_id, e.disc), ("A Game", Some(0x1234_5678), Some([1, 2])));
         assert_eq!(e.picture.unwrap().len(), 8);
         assert_eq!(e.kind, Kind::Game);
+    }
+
+    #[test]
+    fn a_drive_that_fails_says_nothing_certain_about_a_disc() {
+        let certain = |kind: ErrorKind| unreadable(Path::new("x.iso"), &kind.into()).certain;
+        assert!(certain(ErrorKind::UnexpectedEof) && certain(ErrorKind::InvalidData));
+        assert!(!certain(ErrorKind::NotFound) && !certain(ErrorKind::PermissionDenied) && !certain(ErrorKind::Other));
     }
 
     #[test]

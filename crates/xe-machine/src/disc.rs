@@ -13,6 +13,17 @@ pub const BLOCK: usize = 2048;
 /// two bytes.
 pub const STRUCTURE_HEADER: [u8; 4] = [8, 2, 0, 0];
 
+/// The endings of files next to an image that say more about the disc: the security
+/// sector, and what READ DVD STRUCTURE returns for formats 0 and 4.
+const SECURITY: [&str; 2] = ["security", "ss"];
+const STRUCTURES: [(u8, [&str; 2]); 2] = [(0, ["physical", "pfi"]), (4, ["manufacturer", "dmi"])];
+
+/// Where those of an image can be.
+pub fn beside(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let endings = SECURITY.into_iter().chain(STRUCTURES.into_iter().flat_map(|s| s.1));
+    endings.map(|ending| path.with_extension(ending))
+}
+
 pub struct Disc {
     pub path: PathBuf,
     pub blocks: u32,
@@ -47,7 +58,7 @@ impl Disc {
             }
             Ok(None)
         };
-        let game = match beside(["security", "ss"])?.map(|sector| Game::new(&sector, blocks)) {
+        let game = match beside(SECURITY)?.map(|sector| Game::new(&sector, blocks)) {
             Some(Ok(game)) => Some(game),
             unusable => match Game::stand_in(path, blocks)? {
                 Some(game) => Some(game),
@@ -55,7 +66,7 @@ impl Disc {
             },
         };
         let mut structures = Vec::new();
-        for (kind, endings) in [(0, ["physical", "pfi"]), (4, ["manufacturer", "dmi"])] {
+        for (kind, endings) in STRUCTURES {
             structures.extend(beside(endings)?.map(|data| (kind, data)));
         }
         if let Some(game) = game.as_ref().filter(|_| structures.iter().all(|s| s.0 != 0)) {

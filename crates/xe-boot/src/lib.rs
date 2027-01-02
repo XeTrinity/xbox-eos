@@ -14,6 +14,7 @@ pub mod flash;
 pub mod games;
 pub mod options;
 pub mod region;
+mod seen;
 pub mod settings;
 pub mod setup;
 pub mod shelf;
