@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 
 use crate::hle::CHIP_READY;
+use crate::screen;
 
 pub const BASE: u64 = 0x200_EA00_1000;
 pub const TX_DATA: u64 = BASE + 0x80;
@@ -138,6 +139,7 @@ pub struct Smc {
     pub video: u32,
     pins_out: u32,
     pins_high: u32,
+    pub(crate) screen: screen::Reader,
 }
 
 /// Where the clock counts from: 2001-11-15 00:00 UTC, in Unix milliseconds.
@@ -295,6 +297,7 @@ impl Smc {
                 r[4..].copy_from_slice(&self.video.to_le_bytes());
                 self.reply(&r)
             }
+            0x11 if msg[3] == screen::CHIP => self.ask_screen(msg),
             0x11 => self.reply(&[0x11, 0x00]),
             0x12 => self.reply(&[0x12, 0x41, 0x02, 0x03]),
             0x16 => self.reply(&[0x16, 0x0F]),
@@ -320,6 +323,22 @@ impl Smc {
             id => self.reply(&[id]),
         }
     }
+
+    /// Registers of the HDMI chip (libxenon's `xenon_smc_i2c_read` and `xenon_smc_i2c_write`).
+    /// The high digit says what to do, the low one that it is about the wires to the screen.
+    fn ask_screen(&mut self, msg: [u8; 16]) {
+        let mut r = [0x11; 16];
+        r[1..].fill(0);
+        let register = |i: usize| screen::next(msg[6], i as u8);
+        match msg[1] >> 4 {
+            1 => (0..13.min(msg[2] as usize)).for_each(|i| r[3 + i] = self.screen.read(register(i))),
+            2 => self.screen.write(register(0), msg[7]),
+            // The seven registers that start a reading (observed).
+            8 => (0..7).for_each(|i| self.screen.write(register(i), msg[7 + i])),
+            _ => {}
+        }
+        self.reply(&r)
+    }
 }
 
 xe_state::state!(SmcMessage { to_smc, bytes });
@@ -339,8 +358,8 @@ xe_state::state!(Smc {
     cause,
     video,
     pins_out,
-    pins_high
-});
+    pins_high,
+} skip { screen });
 
 #[cfg(test)]
 mod tests {
@@ -398,6 +417,29 @@ mod tests {
             send(&mut s, [0x11, 0x10, 5, 0xF0, 0, 0xF0, register, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             assert_eq!(recv(&mut s).unwrap()[..8], [[0x11, 0, 0, 0], answer].concat());
         }
+    }
+
+    #[test]
+    fn a_console_reads_what_its_screen_says_about_itself() {
+        let mut s = Smc::default();
+        let ask = |s: &mut Smc, bytes: &[u8]| {
+            let mut q = [0; 16];
+            q[..bytes.len()].copy_from_slice(bytes);
+            send(s, q);
+            recv(s).unwrap()
+        };
+        let register = |s: &mut Smc, r: u8| ask(s, &[0x11, 0x11, 1, 0xB9, 0, 0xB9, r])[3];
+        // As the kernel does: forget what was before, then address, place, count, state and command.
+        ask(&mut s, &[0x11, 0x03]);
+        ask(&mut s, &[0x11, 0x21, 0, 0xB9, 0, 0, 0xF3, 9]);
+        assert_eq!(ask(&mut s, &[0x11, 0x81, 0, 0xB9, 0, 0, 0xED, 0xA0, 0, 0, 0x80, 0, 0, 2])[..2], [0x11, 0]);
+        assert_eq!(register(&mut s, 0xF5), 16);
+        let mut got = Vec::new();
+        while register(&mut s, 0xF5) > 0 {
+            got.extend_from_slice(&ask(&mut s, &[0x11, 0x11, 8, 0xB9, 0, 0xB9, 0xF4])[3..11]);
+        }
+        assert_eq!((got.len(), &got[..8]), (128, &[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0][..]));
+        assert_eq!(got.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
     }
 
     #[test]
