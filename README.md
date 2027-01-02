@@ -33,24 +33,18 @@ Dashboard 2.0.17559.0, the newest, has full support. For older ones we make sure
   We tried ten dashboard versions on a Trinity with 16 MB, a Corona with 16 MB and a Corona
   with 4 GB. [Which ones worked and which ones still need testing](docs/CONSOLES.md).
 - The dashboard from any of the twelve system updates Microsoft still offers.
-- These games, from dumps of their discs and with the files of a console. Nobody has played any of them for long.
+- Games, from dumps of their discs. [How far each one gets, how fast it is and what is wrong with it](docs/COMPATIBILITY.md):
 
-| Game | How far | Pictures per second | Known problems |
-|---|---|---|---|
-| Call of Duty 4 | First mission | 60 | Multiplayer matches were too slow when last tried |
-| Call of Duty: Modern Warfare 3 | First mission, on foot | 57 | Short stutters the first time something is drawn |
-| Call of Duty: Black Ops II | First mission, on foot | 59 | Short stutters, mostly where something is drawn for the first time |
-| Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 26 to 40 | Dips to about 20 |
-| Halo 3 | First mission, on foot | 30, its limit | Short stutters the first time something is drawn |
-| Halo 3: ODST | In the drop pod, first mission | 30, its limit | Nobody has walked around in it yet |
-| Halo: Reach | First mission, on foot | 30, its limit, but 24 in the flight there | Green bands in dark areas for a moment after some cuts |
-| Halo 4 | First mission, on foot | About 18 | Too slow, and a few patches of floor stay dark |
-| Skate 3 | In the open world | 59 | Its sound was measured, but nobody has listened to it yet |
-| SpongeBob's Truth or Square | First level, on foot | 60 | |
+<!-- games: made by scripts/compatibility.ts -->
+| Gets at least this far | What that means | Games we tried |
+| --- | --- | --- |
+| In game | Somebody was in control of the game itself and moved something in it. | 19 of 36 |
+| Menus | A button moved or chose something in its menu. | 27 of 36 |
+| Intro | It showed a picture of its own, such as a logo, a film or a loading screen. | 31 of 36 |
+| Does not start | The disc was started and the game never showed a picture of its own. | 5 of 36 |
+<!-- /games -->
 
-Measured over 10 to 12 seconds in one place in each game, on a GeForce RTX 2080.
-
-Expect other games to have problems. There is no network and no Kinect.
+Nobody has played any of them for long. There is no network and no Kinect.
 
 ## Get started
 

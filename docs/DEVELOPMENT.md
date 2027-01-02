@@ -176,6 +176,9 @@ was. The start of the file has all options and tells how to describe a scene.
   `--against DIR` measures another checkout in turn, and tells what got worse by more than chance.
   "Same, give or take 5%" means that it cannot see less: add `--rounds`. The same code built in
   another folder can differ by 2%. The other runs say nothing about speed.
+- `--speed` also tells whether a scene keeps up with a real console, if [the list of games](COMPATIBILITY.md#speed)
+  has a target for it. To measure a game for that list, run its scene with `--speed` and put the numbers in
+  `docs/compatibility.toml`.
 - A change to timing moves what is in the pictures and the sound without being wrong. Look at both,
   then approve the new ones with `--keep`.
 - It runs `target/release/xeos`, and `xe-view` for `--speed`: build them first.

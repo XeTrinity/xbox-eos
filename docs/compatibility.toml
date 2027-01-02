@@ -1,0 +1,1013 @@
+# What we know about each game. docs/COMPATIBILITY.md and the table in README.md are made from this:
+# change it, then run `bun scripts/compatibility.ts`. The script tells you what is missing.
+#
+# [[game]] is a game, with the title ID that the launcher shows or that is in other lists of games.
+#   needs = "Kinect"             only if the game cannot be played without it
+#
+# [[game.report]] is one session with it. Each game has one report at most for each kernel: replace
+# the old one with yours, even if yours got less far. Git keeps the old one.
+#   state                        the highest one below whose test it passed while you looked
+#   kernel = "nand" or "update"  the files of a real console, or Microsoft's update with our own kernel
+#   console = "Trinity 17559"    board and dashboard, or only the update's number
+#   renderer = "card" or "software"   what drew it. Only "card" says something about how it looks for players
+#   date, version                the day, and the release or the commit
+#   computer                     one of those below. Add yours
+#   reached                      where you were when you stopped
+#   minutes                      how long it ran from the start of the disc, in the console's time
+#   scripted = true              if a script pressed the buttons and somebody only looked at pictures
+#   problems = ["..."]           everything that was wrong. Leave it out if you saw nothing wrong
+#   again = "..."                how to get to the problem
+#
+# [game.target] is what a real console does, with the address of who measured it.
+#   fps, low                     the usual pictures a second, and the lowest that were measured
+# [game.speed] is a measurement: `bun scripts/games.ts --speed SCENE`.
+#   scene, where                 its name in scenes.toml, and what happens in it
+#   fps, low, gaps, seconds      pictures shown a second, 1% low, how often the sound ran out, for how long
+
+[state.nothing]
+name = "Does not start"
+test = "The disc was started and the game never showed a picture of its own."
+
+[state.intro]
+name = "Intro"
+test = "It showed a picture of its own, such as a logo, a film or a loading screen."
+
+[state.menus]
+name = "Menus"
+test = "A button moved or chose something in its menu."
+
+[state.in-game]
+name = "In game"
+test = "Somebody was in control of the game itself and moved something in it."
+
+[state.held-up]
+name = "Held up"
+test = "Somebody played for 30 minutes or more, saved, turned the console off and went on from there. Nothing kept them from playing on."
+
+[state.finished]
+name = "Finished"
+test = "Somebody played to its end, and says so."
+
+[computer]
+rtx2080 = "a Core i9-13900K, a GeForce RTX 2080 and Windows 11"
+i7-8700k = "a Core i7-8700K without a graphics card and Ubuntu"
+uhd630 = "a Core i7-8700K, its own UHD Graphics 630 and Ubuntu"
+
+[[game]]
+title = "Aliens vs Predator"
+id = "5345082A"
+[game.speed]
+scene = "avpmarine"
+where = "The marine's first mission, turning around in the hangar"
+fps = 24.6
+low = 14.8
+gaps = 0
+seconds = 10
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "The marine's first mission: woke up in the hangar, looked around and got the pistol. All words are there."
+minutes = 2
+scripted = true
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "i7-8700k"
+reached = "Signed in and went through the menu to the choice of a campaign. Nobody tried to start one."
+minutes = 1
+scripted = true
+problems = ["All words are missing from its menus, and messages only say \"!Missing text!\". Their frames and pictures are drawn."]
+again = "start the disc with our own kernel and press Start. The first menu already has no words between its arrows."
+
+[[game]]
+title = "Battlefield 3"
+id = "45410950"
+[game.target]
+fps = 30
+source = "https://attackofthefanboy.com/news/battlefield-3-30-fps-on-ps3-and-xbox-360/"
+note = "Said by its makers before it came out, not measured."
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "Both discs. A new campaign, and its first mission, Semper Fidelis. It runs, but nobody could see whether the player moves."
+minutes = 18
+scripted = true
+problems = [
+  "In the first mission the screen stays black but for a few faint lines. Its sound goes on. Loading screens are right.",
+  "The picture behind the main menu is flat white, cyan and blue instead of its real colors, drawn in software as well as by a graphics card. The title screen before it is right.",
+]
+again = "start the disc with the campaign with our own kernel, press Start at the title, B when it wants to install something, and A until the main menu. Then start a new campaign."
+
+[[game]]
+title = "Borderlands 2"
+id = "5454087C"
+[game.target]
+fps = 30
+source = "http://www.gamebanshee.com/k96u"
+note = "Measured by Digital Foundry, quoted there. It tears when much is going on."
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "A new game: its whole opening film, then the choice of a character."
+minutes = 6
+scripted = true
+problems = ["The landscape behind the main menu is very dark and has thin red specks all over it. The choice of a character is almost black too. The film is right."]
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "Without a profile, through the opening film and the choice of a character, to the ice where the game begins: looked around next to Claptrap."
+minutes = 9
+scripted = true
+problems = ["The game itself is almost unreadable: everything is deep blue, with thin red lines and specks. The landscape behind the main menu and the choice of a character are almost black. The films and all words are right."]
+again = "start the disc and look at the landscape behind the main menu."
+
+[[game]]
+title = "Call of Duty 4: Modern Warfare"
+id = "415607E6"
+[game.target]
+fps = 60
+low = 50
+source = "https://gamrconnect.vgchartz.com/post.php?id=1813149"
+note = "Measured in 13 clips, by whom is not said there."
+[game.speed]
+scene = "cod4shed"
+where = "The first mission, turning around in the shed"
+fps = 59.9
+low = 54.3
+gaps = 0
+seconds = 10
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "update"
+console = "17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "i7-8700k"
+reached = "A new profile, then the first mission, F.N.G.: walked to the table with the rifle and looked around."
+minutes = 1
+scripted = true
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "Without a profile, to the first mission, F.N.G.: walked and turned around in the shed."
+minutes = 3
+scripted = true
+problems = ["Multiplayer matches were too slow in an earlier look. They were not tried in this one."]
+
+[[game]]
+title = "Call of Duty: Black Ops"
+id = "41560855"
+[game.target]
+fps = 60
+source = "https://www.thesixthaxis.com/2010/11/10/black-ops-gets-digital-foundry-face-off/"
+note = "Measured by Digital Foundry, for one scene without play."
+[game.speed]
+scene = "blackopschair"
+where = "Looking around from the chair in the interrogation at the start"
+fps = 50.6
+low = 27.4
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "Signed in, went through the settings for a new player and started a campaign, whose opening film cannot be seen."
+minutes = 1
+scripted = true
+problems = [
+  "What is behind its settings and messages is plain cream, drawn in software as well as by a graphics card. Probably a room belongs there.",
+  "The film before the first mission is plain cream as well. Only the words on top of it show.",
+]
+again = "press Start at the title. The background turns cream as soon as the first message is up."
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+reached = "A new campaign: looked around from the chair in the interrogation at its start. The plain cream of the other report is gone here."
+minutes = 1
+scripted = true
+
+[[game]]
+title = "Call of Duty: Black Ops II"
+id = "415608C3"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472 with #81 and #82"
+computer = "rtx2080"
+reached = "The first mission: walked, looked around and fired, and the rounds on the screen went from 20 to 11. From a state saved shortly before: the minutes count from there."
+minutes = 0.2
+scripted = true
+problems = [
+  "Short stutters, mostly where something is drawn for the first time. The longest took 0.18 seconds.",
+  "A few pieces of its sound were damaged. That was before #79, and nobody has looked for it in the mission since.",
+]
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472 with #81 and #82"
+computer = "uhd630"
+reached = "A new campaign, its films, and the fighting in the first mission. Nobody pressed anything there, so the player died and began again at the checkpoint. The minutes count the last part only. This build had its own fix for what #75 repairs."
+minutes = 2
+scripted = true
+problems = ["None seen. It was not tried whether the player has control."]
+
+[[game]]
+title = "Call of Duty: Modern Warfare 2"
+id = "41560817"
+[game.speed]
+scene = "mw2camp"
+where = "The training camp, turning around at the table"
+fps = 51.3
+low = 21.8
+gaps = 2
+seconds = 10
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The training camp of a new campaign: picked up the rifle, fired it, walked and aimed."
+minutes = 5
+scripted = true
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "The training camp of a new campaign: looked around at the table with the rifle."
+minutes = 5
+scripted = true
+
+[[game]]
+title = "Call of Duty: Modern Warfare 3"
+id = "415608CB"
+[game.speed]
+scene = "mw3street"
+where = "The first steps in New York, walking and firing"
+fps = 55.1
+low = 25.4
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "A new campaign: its opening film, then the prologue, where the player is carried and only looks on."
+minutes = 5
+scripted = true
+problems = ["None seen. The look ended before the player gets control."]
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+reached = "A new campaign: its film, the prologue, then the first steps in New York."
+minutes = 6
+scripted = true
+problems = ["Short stutters, mostly where something is drawn for the first time."]
+
+[[game]]
+title = "Call of Duty: World at War"
+id = "4156081C"
+[game.target]
+fps = 60
+source = "https://www.gamespot.com/articles/call-of-duty-world-at-war-runs-at-60-fps-more-ofte/1100-6444014/"
+note = "Under 30 at times in films between the missions."
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "A new campaign, to its opening film."
+minutes = 1
+scripted = true
+problems = ["None seen. The look ended in the opening film."]
+
+[[game]]
+title = "Dance Central 2"
+id = "373307D2"
+needs = "Kinect"
+[[game.report]]
+state = "nothing"
+kernel = "update"
+console = "17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "i7-8700k"
+reached = "The dashboard's own check for a Kinect, which comes before the game. The console stopped there, after 5 seconds."
+minutes = 1
+scripted = true
+problems = ["The dashboard's Kinect check (dash.natalpregame.xex) asks for a module by the address 0xffffffff, and our XexGetModuleHandle stops the console."]
+again = "start the disc with our own kernel. Nothing has to be pressed."
+
+[[game]]
+title = "Dead Island"
+id = "4B4D07DF"
+[[game.report]]
+state = "in-game"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "A new game with Logan: walked through the dark hotel room in the prologue. New Game asks for a network until the game is set to play alone."
+minutes = 3
+scripted = true
+
+[[game]]
+title = "Dreamcast Collection"
+id = "5345085A"
+[[game.report]]
+state = "in-game"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The first stage of Space Channel 5 Part 2: danced with the buttons until the rescue failed. Its other three games were not tried."
+minutes = 7
+scripted = true
+
+[[game]]
+title = "Forza Motorsport 3"
+id = "4D53084D"
+[game.target]
+fps = 60
+source = "https://gematsu.com/2009/09/forza-dev-weve-not-yet-maxed-out-the-xbox-360"
+note = "Said by its makers, not measured."
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "Skipped the second disc and was shown the first car, and the first race was loading."
+minutes = 4
+scripted = true
+problems = ["The first race was still loading after 10 seconds, when the look ended. Whether it ever gets there is not known."]
+again = "sign in, answer No to the second disc, choose Casual, and press A after the car was shown."
+
+[[game]]
+title = "Forza Motorsport 4"
+id = "4D530910"
+[game.target]
+fps = 60
+source = "https://primagames.com/news/tech-analysis-forza-motorsport-4-1411180"
+note = "Measured: it never drops a picture in a race."
+[[game.report]]
+state = "intro"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "Its legal notice, then a black screen for good."
+minutes = 1
+scripted = true
+problems = ["It stands still after the legal notice: it waits for the sound decoder to say that it is at work, and ours always says that it is idle."]
+
+[[game]]
+title = "Grand Theft Auto IV"
+id = "545407F2"
+[game.speed]
+scene = "gta4taxi"
+where = "At the docks at the start, in Roman's taxi"
+fps = 31.6
+low = 16.2
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "intro"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "Its loading screens."
+minutes = 1
+scripted = true
+problems = ["None seen. The look ended while it was loading."]
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "b51cbf2"
+computer = "rtx2080"
+reached = "A new game: at the docks, driving off in Roman's taxi."
+minutes = 2
+scripted = true
+
+[[game]]
+title = "Grand Theft Auto V"
+id = "545408A7"
+[game.target]
+fps = 30
+low = 20
+source = "https://gamrconnect.vgchartz.com/thread/168704/df-face-off-gta-v-ps3-vs-360/1"
+note = "Measured by Digital Foundry, quoted there."
+[game.speed]
+scene = "gta5guard"
+where = "The robbery at the start, next to the guard"
+fps = 28.0
+low = 13.3
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "intro"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The second disc was started, and the game asked for the first one to install itself."
+minutes = 8
+scripted = true
+problems = ["None seen. It was not installed from its first disc, and does not go on without that."]
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "b51cbf2"
+computer = "rtx2080"
+reached = "A new story, installed from its first disc before: the robbery at its start, where he walked to the guard."
+minutes = 4
+scripted = true
+
+[[game]]
+title = "Grand Theft Auto: Episodes from Liberty City"
+id = "545407F2"
+[game.speed]
+scene = "eflcbike"
+where = "The Lost and Damned, riding through the city with the other bikers"
+fps = 29.3
+low = 10.7
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "i7-8700k"
+reached = "The Lost and Damned: a new game, and the first scene of its opening film."
+minutes = 1
+scripted = true
+problems = ["None seen. The look ended in the film, before the player gets control."]
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+reached = "The Lost and Damned: a new game, its opening film, then off through the city on a motorbike. The other episode was not tried."
+minutes = 2
+scripted = true
+
+[[game]]
+title = "Halo 3"
+id = "4D5307E6"
+[game.target]
+fps = 30
+source = "https://gamrconnect.vgchartz.com/post.php?id=6824689"
+note = "Measured by Digital Foundry, quoted there. The pictures do not come evenly."
+[game.speed]
+scene = "halo3"
+where = "The jungle of the first mission"
+fps = 29.4
+low = 19.3
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+reached = "The jungle of the first mission: looked around, shot and walked to the wreck. From a state saved shortly before: the minutes count from there."
+minutes = 0.1
+scripted = true
+problems = ["Short stutters the first time something is drawn."]
+
+[[game]]
+title = "Halo 3: ODST"
+id = "4D530877"
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "Signed in and started a solo game, to the choice of its difficulty."
+minutes = 1
+scripted = true
+problems = ["The menus were silent for the 13 seconds somebody was in them. With the files of a console and a later version they have sound."]
+[[game.report]]
+state = "menus"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+reached = "A new solo game: the start of its opening film, then the first mission was loading."
+minutes = 2
+scripted = true
+problems = ["The first mission was not loaded after about a minute, when the look ended. Its bar was still moving. Another look, without a report here, got to the drop pod at its start, at 30 pictures a second."]
+
+[[game]]
+title = "Halo 4"
+id = "4D530919"
+[game.target]
+fps = 30
+source = "https://gamerheadquarters.com/articles/halo-4-xbox-series-x-vs-xbox-360-comparison.html"
+note = "From a table, not measured."
+[game.speed]
+scene = "halo4tube"
+where = "The first mission, in the cryo tube"
+fps = 18.6
+low = 10.5
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "A new campaign: its whole opening film, then the first mission, where the Chief looked around in the cryo tube."
+minutes = 7
+scripted = true
+problems = ["Further on in the first mission, a few patches of the floor stay dark. From an earlier look, not seen in this one."]
+
+[[game]]
+title = "Halo: Reach"
+id = "4D53085B"
+[game.target]
+fps = 30
+low = 20
+source = "https://imagequalitymatters.blogspot.com/2010/09/tech-analysis-halo-reach-final-game.html"
+note = "Measured: under 20 for a moment in the first fight."
+[game.speed]
+scene = "reachfalcon"
+where = "The flight at the start of the first mission"
+fps = 22.2
+low = 14.1
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "The first mission, after its film: looked around from the aircraft on the flight to the distress beacon."
+minutes = 4
+scripted = true
+problems = [
+  "In the armory, letters that just appeared are dark red blocks for up to a second. Seen when drawn in software, from the start to the armory; the card drew the rest.",
+  "Green bands in dark areas for a moment after some cuts. From an earlier look, not seen in this one.",
+]
+again = "in the armory, press A to go from Helmet to Mark V [B] and look at the description and the line of buttons."
+
+[[game]]
+title = "Homefront"
+id = "54510846"
+[game.target]
+fps = 30
+source = "https://imagequalitymatters.blogspot.com/2011/03/tech-analysis-homefront-360-vs-ps3.html"
+note = "Measured: it often misses 30, and tears all the time."
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-02"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "A new campaign, to its opening film."
+minutes = 2
+scripted = true
+problems = [
+  "The films are plain green, or green with only shapes to see. So are the ones with the logos at the start.",
+  "The street behind the menu is almost white, with shades of red and cyan. Supposed to be far too bright.",
+]
+again = "start the disc: the first film with a logo is green already."
+
+[[game]]
+title = "Just Dance 3"
+id = "55530888"
+needs = "Kinect"
+[[game.report]]
+state = "nothing"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The dashboard's own check for a Kinect, which comes before the game. The console stopped there, after 5 seconds."
+minutes = 1
+scripted = true
+problems = ["The same as with Dance Central 2: our kernel stops in the dashboard's Kinect check."]
+
+[[game]]
+title = "Just Dance 4"
+id = "555308B5"
+needs = "Kinect"
+[[game.report]]
+state = "nothing"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The dashboard's own check for a Kinect, which comes before the game. The console stopped there, after 5 seconds."
+minutes = 1
+scripted = true
+problems = ["The same as with Dance Central 2: our kernel stops in the dashboard's Kinect check."]
+
+[[game]]
+title = "LEGO Harry Potter: Years 1-4"
+id = "575207E6"
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "A new game, and its opening film up to the boat in the storm."
+minutes = 2
+scripted = true
+problems = ["None seen. The look ended in the film, before the player gets control."]
+
+[[game]]
+title = "Medal of Honor"
+id = "454108F7"
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "A new campaign, to the drive through the night at the start of the first mission."
+minutes = 1
+scripted = true
+problems = ["None seen. The look ended in the car, before it was tried whether the player has control."]
+
+[[game]]
+title = "Minute to Win It"
+id = "5A5007D1"
+needs = "Kinect"
+[[game.report]]
+state = "nothing"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The dashboard's own check for a Kinect, which comes before the game. The console stopped there, after 5 seconds."
+minutes = 1
+scripted = true
+problems = ["The same as with Dance Central 2: our kernel stops in the dashboard's Kinect check."]
+
+[[game]]
+title = "NASCAR 08"
+id = "45410814"
+[[game.report]]
+state = "intro"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The film with the logo of EA Sports, which stays at its last picture for good."
+minutes = 1
+scripted = true
+problems = ["It stands still at the end of its first film. There is no sound, and no button helps."]
+
+[[game]]
+title = "NASCAR 09"
+id = "45410845"
+[[game.report]]
+state = "intro"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-02"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "Its title, asking for Start."
+minutes = 1
+scripted = true
+problems = ["None seen. The script only pressed A at the title, so nobody knows yet what comes after it."]
+
+[[game]]
+title = "NASCAR Unleashed"
+id = "415608BB"
+[game.speed]
+scene = "nascarunleashed"
+where = "The first race, at full throttle at Daytona"
+fps = 30.0
+low = 28.8
+gaps = 0
+seconds = 10
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "Drove in the first race of the championship, at Daytona, and crashed."
+minutes = 2
+scripted = true
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "Without a profile, to the first race of the championship, at Daytona: gas and steering worked."
+minutes = 2
+scripted = true
+
+[[game]]
+title = "Need for Speed: Hot Pursuit"
+id = "45410903"
+[game.target]
+fps = 30
+source = "https://imagequalitymatters.blogspot.com/2010/11/tech-analysis-need-for-speed-hot.html"
+note = "Measured: it never drops a picture while you drive."
+[[game.report]]
+state = "intro"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-02"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "Its title, asking for Start."
+minutes = 1
+scripted = true
+problems = ["None seen. The script only pressed A at the title, so nobody knows yet what comes after it."]
+
+[[game]]
+title = "Portal 2"
+id = "45410912"
+[game.target]
+fps = 30
+source = "https://nintendoeverything.com/?p=758574"
+note = "What the Portal games aimed for on consoles then, not measured."
+[[game.report]]
+state = "menus"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-02"
+version = "b51cbf2"
+computer = "uhd630"
+reached = "A new single player game, to the end of its loading screen."
+minutes = 1
+scripted = true
+problems = ["None seen. The look ended just as it had loaded."]
+
+[[game]]
+title = "Skate 3"
+id = "454108E6"
+[game.speed]
+scene = "skate3walk"
+where = "On foot in Aletown"
+fps = 59.8
+low = 51.8
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "The open world: from the PCU library by its map to Aletown, and a few steps on foot there."
+minutes = 1
+scripted = true
+
+[[game]]
+title = "Sonic Generations"
+id = "53450848"
+[game.target]
+fps = 30
+source = "https://www.nintendolife.com/news/2024/11/video-digital-foundrys-technical-analysis-of-sonic-x-shadow-generations"
+note = "Measured by Digital Foundry, quoted there for both consoles."
+[game.speed]
+scene = "sonicgreenhill"
+where = "The first stage, Green Hill, running to the right"
+fps = 29.6
+low = 28.0
+gaps = 0
+seconds = 10
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The first stage, Green Hill, where Sonic jumped."
+minutes = 1
+scripted = true
+problems = ["A strip of wrong colours runs along the top of the title screen and of the brightness setting, and a white band along the top of the black pauses between the logos. A GeForce RTX 2080 shows both too. Drawn in software they are not there."]
+again = "start the disc and look at the pauses before and after the logos, then go to the title screen and choose New Game."
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "software"
+date = "2027-01-01"
+version = "51b9472"
+computer = "rtx2080"
+reached = "The first stage, Green Hill, where Sonic ran, jumped and got a ring."
+minutes = 1
+scripted = true
+
+[[game]]
+title = "SpongeBob's Truth or Square"
+id = "54510850"
+[game.speed]
+scene = "spongebob"
+where = "The first level, walking off to the right and jumping"
+fps = 59.9
+low = 55.6
+gaps = 0
+seconds = 10
+date = "2027-01-02"
+version = "41be404"
+computer = "rtx2080"
+[[game.report]]
+state = "in-game"
+kernel = "nand"
+console = "Trinity 17559"
+renderer = "card"
+date = "2027-01-01"
+version = "b51cbf2"
+computer = "rtx2080"
+reached = "A new game: walking around in SpongeBob's house."
+minutes = 7
+scripted = true
+
+[[game]]
+title = "Wipeout in the Zone"
+id = "415608AE"
+needs = "Kinect"
+[[game.report]]
+state = "nothing"
+kernel = "update"
+console = "17559"
+renderer = "card"
+date = "2027-01-01"
+version = "51b9472"
+computer = "uhd630"
+reached = "The dashboard's own check for a Kinect, which comes before the game. The console stopped there, after 5 seconds."
+minutes = 1
+scripted = true
+problems = ["The same as with Dance Central 2: our kernel stops in the dashboard's Kinect check."]

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { compare } from "./speed";
+import { compare, measured } from "./speed";
 
 const report = (fps: number, console: number, more = "") =>
   `          frames     fps   median   1% low 0.1% low    worst  hitches
@@ -29,6 +29,15 @@ test("a few uneven runs do not make it slower", () => {
   const { lines, slower } = compare(runs([48, 21], [47.8, 21], [47.3, 21]), runs([44.4, 21], [46.3, 21], [43.5, 21]));
   expect(slower).toBe(false);
   expect(line(lines, "fps shown")).toContain("same");
+});
+
+test("the middle run is what gets into the list", () => {
+  expect(measured(runs([58, 10], [30, 10], [60, 10]))).toEqual({ fps: 58, low: 28.5, gaps: 0 });
+  expect(measured(["it broke down"])).toBeUndefined();
+});
+
+test("with an even number of runs the middle is between two of them", () => {
+  expect(measured(runs([30, 10], [27, 10], [28, 10], [30, 10]))?.fps).toBe(29);
 });
 
 test("what only one of them reports is left out", () => {
