@@ -191,7 +191,8 @@ was. The start of the file has all options and tells how to describe a scene.
 - **Kernel and devices:** digital audio, network, Kinect, and page protection (a store to a
   read-only page succeeds). A console that is turned off from the dashboard is off at once, without the
   mode in which it still downloads.
-- **Graphics:** anisotropic filtering, and the gamma ramp and the reference levels on scan-out.
+- **Graphics:** anisotropic filtering, patches (tessellation), and the gamma ramp and the reference levels
+  on scan-out.
 - **Mouse:** the menus are found by what they draw. That was checked with dashboards 9199, 12416, 12625,
   13599, 13604, 14719, 15574, 16202, 17511 and 17559. Pages with a layout of their own only have the
   buttons, such as the tabs in the network settings.

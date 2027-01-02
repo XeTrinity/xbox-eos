@@ -998,12 +998,17 @@ impl Gpu {
                 if self.blind {
                     return true;
                 }
-                if init >> 6 & 3 == 0 {
+                // Halo 3 has the card compute the factors of its patches.
+                // Waiting for them would be of no use. A copy needs its
+                // corners, whatever its primitive type.
+                let copies = self.regs[reg::RB_MODECONTROL as usize] & 7 == 6;
+                let unused = !copies && !xe_gpu::draw::draws(init & 0x3F) && !xe_gpu::shader::stores(&self.shaders[0]);
+                if init >> 6 & 3 == 0 && !unused {
                     let base = args.get(1).copied().unwrap_or(0);
                     let halves = (init >> 16) << (init >> 11 & 1);
                     self.before_read(base, halves.div_ceil(2) + 1, ram);
                 }
-                let indices = draw_indices(args, ram);
+                let indices = if unused { Indices::Auto(0) } else { draw_indices(args, ram) };
                 self.renderer.exact = self.testing();
                 self.renderer.draw(&self.regs, &self.shaders, init & 0x3F, indices, ram);
                 if self.capture_images
@@ -1075,6 +1080,39 @@ mod tests {
         assert_eq!(size(&g), Some((852, 480, 864)));
         g.write(BASE + 4 * reg::D1MODE_VIEWPORT_SIZE as u64, 1280 << 16 | 720, &mut []);
         assert_eq!(size(&g), Some((864, 480, 864)));
+    }
+
+    #[test]
+    fn a_copy_from_edram_works_with_any_primitive_type() {
+        const VERTS: u32 = 0x4000;
+        const DEST: u32 = 0x8000;
+        for prim in [8, 17] {
+            let mut ram = vec![0u8; 0x10000];
+            ram[DEST as usize..][..0x1000].fill(0xFF);
+            for (n, v) in [-0.5f32, -0.5, 31.5, -0.5, 31.5, 31.5].into_iter().enumerate() {
+                wr(&mut ram, VERTS + 4 * n as u32, v.to_bits());
+            }
+            let mut g = ring(&mut ram, 6);
+            // Fetch x and y, and export them as the position.
+            g.shaders[0] = vec![0x0001_2001, 0x2000, 0, 0x0008_1000, 0x0025_0B08, 2, 0xC80F_803E, 0, 0xE201_0100];
+            for (r, v) in [
+                (0x2000, 80),
+                (0x2082, 32 << 16 | 32),
+                (0x2204, 0x9_0000),
+                (0x2206, 0x300),
+                (0x2208, 6),
+                (0x2318, 1 << 20 | 6 << 4),
+                (0x2319, DEST),
+                (0x231A, 32 << 16 | 32),
+                (0x231B, 6 << 7),
+                (0x4800, VERTS | 3),
+                (0x4801, 6 << 2 | 2),
+            ] {
+                g.regs[r] = v;
+            }
+            submit(&mut g, &mut ram, 0, &[0xC000_0000 | (op::DRAW_INDX_2 as u32) << 8, 3 << 16 | 2 << 6 | prim]);
+            assert!(ram[DEST as usize..][..0x1000].iter().all(|&b| b == 0), "primitive type {prim}");
+        }
     }
 
     #[test]
