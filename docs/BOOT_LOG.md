@@ -259,6 +259,11 @@ only use the mapped window at 0xC800_0000 and do not notice the difference.
   With HDMI (0x1C, 0x1E, 0x1F) it does not start: 17559 stops at POST 0x6A,
   before it draws. What it waits for there is not known; it has not asked for an
   HDMI chip by then.
+- **The screen's description.** On a VGA cable too, the kernel reads the 128 bytes
+  that a screen tells about itself (EDID), through the HDMI chip at 0xB9 and SMC
+  message 0x11. Without an answer it tries for more than three seconds before it
+  draws, and again when the dashboard starts. `xe-machine/src/screen.rs` answers
+  for a screen that takes every size.
 - **Where it goes.** The dump stays as it is, and `xe-boot/src/flash.rs` keeps what
   is different for the next start.
 - An image made for a glitch chip writes a file and a new list of files at its

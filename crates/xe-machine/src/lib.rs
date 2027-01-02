@@ -34,6 +34,7 @@ mod parallel;
 pub mod pci;
 mod pool;
 pub mod sata;
+pub mod screen;
 pub mod sfcx;
 pub mod smc;
 pub mod soc;
@@ -1013,6 +1014,8 @@ impl Machine {
         self.load(r)?;
         // Whether others wrote there since is not in the file.
         self.cpus.iter_mut().for_each(|c| c.reservation = None);
+        // Nor is how far it was with reading from its screen. It asks again.
+        self.soc.smc.screen = Default::default();
         Ok(())
     }
 
