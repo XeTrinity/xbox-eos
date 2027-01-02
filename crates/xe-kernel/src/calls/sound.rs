@@ -231,9 +231,6 @@ pub(super) const TABLE: Table = &[
         same.into()
     }),
     (0x224, "XMACreateContext", |k, a| {
-        if k.devices.sound.contexts.is_empty() && !start_decoder(k) {
-            return status::NO_MEMORY.into();
-        }
         let titles = !k.me().system;
         let Some(c) = k.devices.sound.contexts.iter_mut().find(|c| c.1.is_none()) else { return status::NO_MEMORY.into() };
         c.1 = Some(titles);
@@ -371,9 +368,14 @@ fn set_loop(k: &mut Kernel, at: u32, from: u32) -> Out {
     set(k, at, field::LOOP_START_PART, rest >> 8)
 }
 
-/// Give the sound decoder memory for its streams, which programs fill in.
-fn start_decoder(k: &mut Kernel) -> bool {
+/// Give the sound decoder memory for its streams, which programs fill in. It is
+/// there before the first program (observed with kernel 17559): the sound library
+/// in games reads the address from the decoder before it opens a stream.
+pub(crate) fn start_decoder(k: &mut Kernel) -> bool {
     const VIEW: u32 = 0xE000_0000;
+    if !k.devices.sound.contexts.is_empty() {
+        return true;
+    }
     let memory = k.memory.allocate_physical(CONTEXTS * CONTEXT, protect::READ_WRITE, 0, u32::MAX, PAGE, true);
     let Some(physical) = memory else { return false };
     k.tidy();

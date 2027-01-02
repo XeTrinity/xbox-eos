@@ -37,7 +37,7 @@ pub(crate) use input::turn as input_turn;
 pub(crate) use nt::take_message;
 pub(crate) use short::place as place_short;
 pub(crate) use short::posted::{handle, waits};
-pub(crate) use sound::{ask_for_sound, tell_listeners, turn as sound_turn};
+pub(crate) use sound::{ask_for_sound, start_decoder, tell_listeners, turn as sound_turn};
 #[cfg(test)]
 pub(crate) use threads::new_section;
 pub(crate) use video::{keep_picture, picture_over, start_display, title_leaves_screen, told_of_mode};

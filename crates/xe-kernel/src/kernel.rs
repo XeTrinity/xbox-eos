@@ -358,6 +358,9 @@ impl Kernel {
         k.set_region(k.region);
         k.start_cpus();
         k.start_interrupts();
+        if !calls::start_decoder(&mut k) {
+            return Err("no memory".into());
+        }
         match k.fault {
             Some(at) => Err(format!("the kernel used {at:#x} before it was there")),
             None => Ok(k),
@@ -530,6 +533,8 @@ impl Kernel {
             return Err(bad("made with another disc"));
         }
         self.earlier = ticks.wrapping_sub(self.machine.ticks);
+        // States of version 0.1.0 can be without it.
+        calls::start_decoder(self);
         // Those that were kept last can be from after the state.
         self.devices.unkept = true;
         if self.reopen_files() { Ok(()) } else { Err(bad("the hard drive has other volumes now")) }

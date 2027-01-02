@@ -219,7 +219,9 @@ These registers follow the Cell PPE layout: 946 index hint, 947 index,
   refills them from their completion interrupt. Without that interrupt it
   waits silently: nothing reports an error. Programs drive the XMA decoder's
   registers themselves, with a library of their own; the kernel only hands
-  out contexts and acknowledges the interrupt.
+  out contexts and acknowledges the interrupt. It writes the address of the
+  contexts to 0xEA00_1800 before the first program starts. The library reads
+  it once, before it asks for a context, and numbers its contexts by it.
 
 ## Flash on an eMMC chip (Corona 4GB, kernel 17511)
 
