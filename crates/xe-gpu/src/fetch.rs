@@ -433,9 +433,16 @@ impl Texture {
             let d = |n: u32| (n.next_power_of_two() >> l).max(1);
             (d(self.size[0]).div_ceil(b.w), d(self.size[1]).div_ceil(b.h))
         };
+        // Rows that are not tiled take 256 bytes or a multiple, unless the constant says how
+        // long they are, which it only does for the first level. The films of Call of Duty:
+        // Black Ops II have rows of 1920 bytes, and Xenia describes the same rule.
+        let aligned = |(p, h): (u32, u32), stated: bool| {
+            let row = if self.tiled || stated { 32 } else { (256 / b.bytes).max(32) };
+            (p.next_multiple_of(row), h.next_multiple_of(32))
+        };
         if level == 0 {
-            let (p, h) = blocks(0);
-            return (self.base, p.next_multiple_of(32), h.next_multiple_of(32), self.tail(0));
+            let (p, h) = aligned(blocks(0), self.pitch != 0);
+            return (self.base, p, h, self.tail(0));
         }
         let log = |n: u32| n.next_power_of_two().trailing_zeros();
         let small = log(self.size[0]).min(log(self.size[1]));
@@ -443,13 +450,13 @@ impl Texture {
         let stored = if self.packed { level.min(first.max(1)) } else { level };
         let mut at = self.mips;
         for l in 1..stored {
-            let (p, h) = blocks(l);
+            let (p, h) = aligned(blocks(l), false);
             let depth = if self.dimension == 2 { (self.size[2] >> l).max(1).next_multiple_of(4) } else { 1 };
-            let slice = (p.next_multiple_of(32) * h.next_multiple_of(32) * depth * b.bytes).next_multiple_of(4096);
+            let slice = (p * h * depth * b.bytes).next_multiple_of(4096);
             at += slice * if self.dimension == 2 { 1 } else { slices };
         }
-        let (p, h) = blocks(stored);
-        (at, p.next_multiple_of(32), h.next_multiple_of(32), self.tail(level))
+        let (p, h) = aligned(blocks(stored), false);
+        (at, p, h, self.tail(level))
     }
 
     /// Texel position of a level inside the packed mip tail.
@@ -475,8 +482,8 @@ impl Texture {
         let b = &self.block;
         let log2 = b.bytes.trailing_zeros();
         let n = b.bytes as usize;
-        let row = (pitch * b.bytes).next_multiple_of(256);
-        let slice = z * if self.tiled { pitch * height * b.bytes } else { row * height }.next_multiple_of(4096);
+        let row = pitch * b.bytes;
+        let slice = z * self.slice(place);
         let inner = tile_offsets(log2);
         // Texel positions in memory: a packed tail may start inside a block.
         let (left, top) = (x0 + tail.0, y0 + tail.1);
@@ -586,16 +593,21 @@ impl Texture {
         if self.mip_range.1 == 0 || self.mips == 0 { 1 } else { self.size[0].max(self.size[1]).ilog2().min(self.mip_range.1) + 1 }
     }
 
+    /// Bytes from one slice of a level to the next. Those of a volume have no
+    /// gaps between them, which comes from Xenia's texture layout.
+    pub(crate) fn slice(&self, &(_, pitch, height, _): &Place) -> u32 {
+        let size = pitch * height * self.block.bytes;
+        if self.dimension == 2 && !self.tiled { size } else { size.next_multiple_of(4096) }
+    }
+
     /// Bytes from a level's base address to its end.
     pub(crate) fn span(&self, place: &Place) -> usize {
-        let (_, pitch, height, _) = *place;
-        let (row, slices) = match (self.tiled, self.dimension) {
-            (_, 3) => (pitch * self.block.bytes, 6),
-            (true, 2) => (pitch * self.block.bytes, self.size[2].next_multiple_of(4)),
-            _ => (pitch * self.block.bytes, self.size[2]),
+        let slices = match (self.tiled, self.dimension) {
+            (_, 3) => 6,
+            (true, 2) => self.size[2].next_multiple_of(4),
+            _ => self.size[2],
         };
-        let row = if self.tiled { row } else { row.next_multiple_of(256) };
-        (row as usize * height as usize).next_multiple_of(4096) * slices as usize
+        self.slice(place) as usize * slices as usize
     }
 }
 

@@ -209,7 +209,7 @@ impl Context {
             last = self.after(ram, last).map_err(|_| Dry::Cut)?;
             data.extend_from_slice(self.payload(ram, last));
         }
-        let top = data.iter().take(4).fold(0u32, |v, b| v << 8 | *b as u32);
+        let top = data.iter().chain(&[0; 4]).take(4).fold(0u32, |v, b| v << 8 | *b as u32);
         let len = (top << start >> (32 - LENGTH_BITS)) as usize;
         if len <= LENGTH_BITS || len == (1 << LENGTH_BITS) - 1 {
             return Ok(None);
@@ -592,6 +592,27 @@ mod tests {
         p.kick();
         let c = p.context();
         assert_eq!((c.get(field::VALID[0]), c.get(field::BUFFER)), (0, 1));
+    }
+
+    #[test]
+    fn a_frame_can_begin_at_any_of_a_packets_last_bits() {
+        let (format, frames) = stream(1, 1, 40.0);
+        let (frame, want) = (&frames[0], parts(format, &frames, &mut Tail::default()).concat());
+        for at in PACKET_BITS - 40..PACKET_BITS {
+            let mut data = vec![0; 2 * PACKET_BYTES];
+            data[..4].copy_from_slice(&(1u32 << 26 | ((at - HEADER_BITS) as u32) << 11).to_be_bytes());
+            data[PACKET_BYTES..][..4].copy_from_slice(&(0x7FFFu32 << 11).to_be_bytes());
+            for i in 0..frame.len {
+                let to = if at + i < PACKET_BITS { at + i } else { at + i + HEADER_BITS };
+                data[to / 8] |= (frame.data[i / 8] >> (7 - i % 8) & 1) << (7 - to % 8);
+            }
+            let mut p = Player::new(format, 8);
+            p.feed(0, &data[..PACKET_BYTES]);
+            p.feed(1, &data[PACKET_BYTES..]);
+            p.kick();
+            assert_eq!((p.xma.frames, p.xma.damaged), (1, 0), "from bit {at}");
+            assert!(p.take(8) == want, "from bit {at}");
+        }
     }
 
     #[test]

@@ -13,10 +13,13 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use xe_state::State;
+
+use crate::host_file::{read_at, write_at};
 
 pub const SECTOR: usize = 512;
 const CHUNK: u64 = 4096;
@@ -32,7 +35,7 @@ pub enum Kind {
 }
 
 pub struct DiskImage {
-    file: File,
+    file: Arc<File>,
     pub path: PathBuf,
     pub kind: Kind,
     pub sectors: u64,
@@ -126,6 +129,7 @@ impl DiskImage {
         file.set_len(sectors * SECTOR as u64 + TRAILER)?;
         let serial = format!("EOS{id:017x}").into_bytes().try_into().unwrap();
         let (path, generation, sealed) = (path.to_owned(), unique(), Cell::new(true));
+        let file = Arc::new(file);
         let mut d = DiskImage { file, path, kind, sectors, serial, id, generation, sealed, scratch: None };
         d.mark()?;
         if kind == Kind::Hard {
@@ -138,7 +142,7 @@ impl DiskImage {
     /// Open a drive made by [`DiskImage::create`]. With `scratch`, writes
     /// are kept in memory and the file stays as it is.
     pub fn open(path: &Path, scratch: bool) -> Result<Self> {
-        let mut file = OpenOptions::new().read(true).write(!scratch).open(path)?;
+        let file = OpenOptions::new().read(true).write(!scratch).open(path)?;
         // First, since on Windows a file that is locked cannot be read either.
         let locked = if scratch { file.try_lock_shared() } else { file.try_lock() };
         locked.map_err(|_| Error::new(ErrorKind::WouldBlock, "the drive image is in use by another emulator"))?;
@@ -146,8 +150,7 @@ impl DiskImage {
         let not_ours = || invalid("not a drive made by xbox-eos; refusing to use it");
         let sectors = len.checked_sub(TRAILER).filter(|n| n.is_multiple_of(CHUNK)).ok_or_else(not_ours)? / SECTOR as u64;
         let mut t = [0u8; 61];
-        file.seek(SeekFrom::Start(len - TRAILER))?;
-        file.read_exact(&mut t)?;
+        read_at(&file, len - TRAILER, &mut t)?;
         let word = |at: usize| u64::from_le_bytes(t[at..at + 8].try_into().unwrap());
         if &t[..16] != MAGIC || word(16) != sectors {
             return Err(not_ours());
@@ -166,7 +169,7 @@ impl DiskImage {
             generation: word(32),
             sealed: Cell::new(true),
             scratch: scratch.then(BTreeMap::new),
-            file,
+            file: Arc::new(file),
         })
     }
 
@@ -184,8 +187,7 @@ impl DiskImage {
         }
         t[40..60].copy_from_slice(&self.serial);
         t[60] = self.kind as u8;
-        self.file.seek(SeekFrom::Start(self.sectors * SECTOR as u64))?;
-        self.file.write_all(&t)
+        write_at(&self.file, self.sectors * SECTOR as u64, &t)
     }
 
     fn check(&self, lba: u64, len: usize) -> Result<()> {
@@ -196,18 +198,27 @@ impl DiskImage {
     }
 
     pub fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
-        self.check(lba, out.len())?;
-        let from = lba * SECTOR as u64;
-        self.file.seek(SeekFrom::Start(from))?;
-        self.file.read_exact(out)?;
-        if let Some(kept) = &self.scratch {
-            for (chunk, at, n, o) in pieces(from, out.len()) {
-                if let Some(c) = kept.get(&chunk) {
-                    out[o..o + n].copy_from_slice(&c[at..at + n]);
-                }
-            }
-        }
+        out.copy_from_slice(&self.reader(lba, out.len())()?);
         Ok(())
+    }
+
+    /// What reads that many bytes, on whichever thread. It finds what was there
+    /// when this was called, unless the file is written to before.
+    pub fn reader(&self, lba: u64, len: usize) -> impl FnOnce() -> Result<Vec<u8>> + Send + use<> {
+        let fine = self.check(lba, len);
+        let from = lba.saturating_mul(SECTOR as u64);
+        let kept = self.scratch.iter().flat_map(|kept| {
+            let written = |(chunk, at, n, o)| kept.get(&chunk).map(|c: &Vec<u8>| (o, c[at..at + n].to_vec()));
+            pieces(from, len).filter_map(written)
+        });
+        let (kept, file): (Vec<_>, _) = (kept.collect(), self.file.clone());
+        move || {
+            fine?;
+            let mut out = vec![0; len];
+            read_at(&file, from, &mut out)?;
+            kept.iter().for_each(|(at, part)| out[*at..at + part.len()].copy_from_slice(part));
+            Ok(out)
+        }
     }
 
     pub fn write(&mut self, lba: u64, data: &[u8]) -> Result<()> {
@@ -217,8 +228,7 @@ impl DiskImage {
             for (chunk, at, n, o) in pieces(from, data.len()) {
                 if let std::collections::btree_map::Entry::Vacant(e) = kept.entry(chunk) {
                     let mut c = vec![0; CHUNK as usize];
-                    self.file.seek(SeekFrom::Start(chunk * CHUNK))?;
-                    self.file.read_exact(&mut c)?;
+                    read_at(&self.file, chunk * CHUNK, &mut c)?;
                     e.insert(c);
                 }
                 kept.get_mut(&chunk).unwrap()[at..at + n].copy_from_slice(&data[o..o + n]);
@@ -230,12 +240,16 @@ impl DiskImage {
             self.mark()?;
             self.sealed.set(false);
         }
-        self.file.seek(SeekFrom::Start(from))?;
-        self.file.write_all(data)
+        write_at(&self.file, from, data)
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        if self.scratch.is_some() { Ok(()) } else { self.file.sync_data() }
+        self.flusher()()
+    }
+
+    pub fn flusher(&self) -> impl FnOnce() -> Result<()> + Send + use<> {
+        let file = self.scratch.is_none().then(|| self.file.clone());
+        move || file.map_or(Ok(()), |f| f.sync_data())
     }
 
     /// Exchange what was written to a scratch drive with `kept`. Before a

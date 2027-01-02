@@ -4,6 +4,7 @@ use crate::ata::{MICROSECOND, Reply, Task, Unit, fast};
 use crate::disc::{BLOCK, Disc, STRUCTURE_HEADER};
 use crate::dvd_auth;
 use crate::game_disc;
+use crate::host_file::Work;
 use xe_state::State;
 
 /// Ticks before the drive starts to answer, and bytes moved in each after
@@ -143,7 +144,7 @@ impl Dvd {
         self.disc.as_mut().ok_or(NO_DISC)
     }
 
-    fn read(&mut self, block: u32, count: u32) -> Result<Vec<u8>, Sense> {
+    fn read(&mut self, block: u32, count: u32) -> Result<Work, Sense> {
         if block as u64 + count as u64 > self.blocks()? as u64 {
             return Err(BAD_ADDRESS);
         }
@@ -152,25 +153,26 @@ impl Dvd {
         }
         let playing = self.playing;
         let disc = self.ready()?;
-        let data = match &disc.game {
+        let path = disc.path.clone();
+        let trouble = move |e: std::io::Error| format!("{}: block {block:#x}: {e}", path.display());
+        Ok(match &disc.game {
             Some(g) if playing => {
                 let (at, made) = (g.start + block, g.made(block, count).to_vec());
-                disc.read(at, count - (made.len() / BLOCK) as u32).map(|data| [data, made].concat())
+                let read = disc.read(at, count - (made.len() / BLOCK) as u32);
+                Box::new(move || Ok([read().map_err(trouble)?, made].concat()))
             }
             Some(g) => {
-                let places: Vec<_> = (block..block + count).map(|b| g.outside(b)).collect();
                 // With nothing around the game there are empty blocks.
-                let mut one = |b| if b < disc.blocks { disc.read(b, 1) } else { Ok(vec![0; BLOCK]) };
-                places.iter().map(|&b| one(b)).collect::<std::io::Result<Vec<_>>>().map(|v| v.concat())
+                let one = |b| (b < disc.blocks).then(|| disc.read(b, 1));
+                let all: Vec<_> = (block..block + count).map(|b| one(g.outside(b))).collect();
+                let all = all.into_iter().map(|read| read.map_or_else(|| Ok(vec![0; BLOCK]), |read| read()));
+                Box::new(move || Ok(all.collect::<std::io::Result<Vec<_>>>().map_err(trouble)?.concat()))
             }
-            None => disc.read(block, count),
-        };
-        let trouble = match data {
-            Ok(data) => return Ok(data),
-            Err(e) => format!("{}: block {block:#x}: {e}", disc.path.display()),
-        };
-        self.trouble.push(trouble);
-        Err(UNREADABLE)
+            None => {
+                let read = disc.read(block, count);
+                Box::new(move || read().map_err(trouble))
+            }
+        })
     }
 
     fn mode_sense(&mut self, code: u8) -> Result<Vec<u8>, Sense> {
@@ -251,7 +253,6 @@ impl Dvd {
 
     fn run(&mut self, cdb: &[u8; 12]) -> Result<Vec<u8>, Sense> {
         let long = |at: usize| u16::from_be_bytes([cdb[at], cdb[at + 1]]) as usize;
-        let word = |at: usize| u32::from_be_bytes(cdb[at..at + 4].try_into().unwrap());
         let cut = |mut v: Vec<u8>, n: usize| {
             v.truncate(n);
             v
@@ -264,8 +265,6 @@ impl Dvd {
                 let last = self.blocks()? - 1;
                 Ok([last.to_be_bytes(), (BLOCK as u32).to_be_bytes()].concat())
             }
-            0x28 => self.read(word(2), long(7) as u32),
-            0xA8 => self.read(word(2), word(6)),
             0x5A => Ok(cut(self.mode_sense(cdb[2] & 0x3F)?, long(7))),
             // The security sector of a game.
             0xAD if cdb[1..7] == [0, 0xFF, 2, 0xFD, 0xFF, 0xFE] => {
@@ -305,19 +304,36 @@ impl Unit for Dvd {
             self.note(cdb);
             return (Reply::Out { len: u16::from_be_bytes([cdb[7], cdb[8]]) as usize, dma }, LATENCY);
         }
-        let result = self.run(cdb);
+        let word = |at: usize| u32::from_be_bytes(cdb[at..at + 4].try_into().unwrap());
+        let count = match cdb[0] {
+            0x28 => Some(u16::from_be_bytes([cdb[7], cdb[8]]) as u32),
+            0xA8 => Some(word(6)),
+            _ => None,
+        };
+        let result = match count {
+            Some(count) => self.read(word(2), count).map(|work| {
+                let bytes = count as usize * BLOCK;
+                (Reply::Later { work, dma }, if self.fast { fast(bytes) } else { LATENCY + bytes as u64 / BYTES_PER_TICK })
+            }),
+            None => self.run(cdb).map(|data| {
+                let ticks = LATENCY + data.len() as u64 / BYTES_PER_TICK;
+                (Reply::In { data, dma }, ticks)
+            }),
+        };
         if cdb[0] != 0x03 {
             self.sense = result.as_ref().err().copied().unwrap_or(NOTHING);
         }
         self.note(cdb);
-        match result {
-            Ok(data) => {
-                let read = matches!(cdb[0], 0x28 | 0xA8);
-                let ticks = if self.fast && read { fast(data.len()) } else { LATENCY + data.len() as u64 / BYTES_PER_TICK };
-                (Reply::In { data, dma }, ticks)
-            }
-            Err([key, ..]) => (Reply::Fail(key << 4), LATENCY),
+        result.unwrap_or_else(|[key, ..]| (Reply::Fail(key << 4), LATENCY))
+    }
+
+    fn failed(&mut self, trouble: String) -> u8 {
+        self.trouble.push(trouble);
+        self.sense = UNREADABLE;
+        if let Some(last) = self.log.last_mut() {
+            last.1 = self.sense[0];
         }
+        self.sense[0] << 4
     }
 
     fn written(&mut self, data: &[u8]) -> (Reply, u64) {

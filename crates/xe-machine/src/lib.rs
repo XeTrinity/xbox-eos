@@ -25,6 +25,7 @@ pub mod fuses;
 pub mod game_disc;
 pub mod gpu;
 pub mod hle;
+pub mod host_file;
 pub mod iic;
 pub mod menu;
 pub mod pace;
@@ -954,7 +955,8 @@ impl Machine {
                 return true;
             }
         }
-        false
+        // A drive whose answer is late interrupts at some later event.
+        self.soc.hdd.waits_for_host() || self.soc.dvd.waits_for_host()
     }
 
     pub fn note_stage(&mut self, t: usize) {
@@ -999,6 +1001,8 @@ impl Machine {
             c.mmu_changed();
             c.insn = 0;
         }
+        self.soc.hdd.settle();
+        self.soc.dvd.settle();
         self.soc.sync();
     }
 

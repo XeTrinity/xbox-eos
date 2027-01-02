@@ -41,6 +41,8 @@ pub struct Queue {
     /// When the sound card last asked for more.
     asked: Option<Instant>,
     pub gaps: u32,
+    wait: Duration,
+    pause: Duration,
 }
 
 impl Queue {
@@ -59,7 +61,16 @@ impl Queue {
             volume,
             asked: None,
             gaps: 0,
+            wait: Duration::ZERO,
+            pause: Duration::ZERO,
         }
+    }
+
+    /// How long the sound card takes to play what it is given, and the longest
+    /// it went without asking since the last call, in milliseconds.
+    pub fn card(&mut self) -> (f32, f32) {
+        let pause = std::mem::take(&mut self.pause);
+        (self.wait.as_secs_f32() * 1e3, pause.as_secs_f32() * 1e3)
     }
 
     /// Whether a sound card is taking the sound.
@@ -188,6 +199,7 @@ impl Sound {
         let lost = self.lost.lock().unwrap().take();
         if lost.is_some() {
             (self.stream, self.trouble) = (None, lost);
+            self.queue.lock().unwrap().asked = None;
         }
         if self.stream.is_none() && self.tried.elapsed() > Duration::from_secs(2) {
             self.open();
@@ -210,9 +222,13 @@ fn play(queue: Arc<Mutex<Queue>>, lost: Arc<Mutex<Option<String>>>) -> Result<cp
     let config = config.config();
     let channels = config.channels as usize;
     let step = RATE as f32 / config.sample_rate as f32;
-    let fill = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+    let fill = move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
         let mut q = queue.lock().unwrap();
-        q.asked = Some(Instant::now());
+        let now = Instant::now();
+        let before = q.asked.replace(now);
+        q.pause = q.pause.max(before.map_or(Duration::ZERO, |t| now - t));
+        let t = info.timestamp();
+        q.wait = t.playback.saturating_duration_since(t.callback);
         for out in out.chunks_exact_mut(channels) {
             let v = q.pull(step);
             out.fill(0.0);
