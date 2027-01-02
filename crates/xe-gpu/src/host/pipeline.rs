@@ -44,6 +44,9 @@ pub struct Pixels {
     pub alpha_to_mask: bool,
     /// Float depth is kept at half its value.
     pub half_depth: bool,
+    /// A bit for each other colour that is added to this one.
+    #[serde(default)]
+    pub sums: [u8; 4],
 }
 
 /// Everything a pipeline is built from.
@@ -311,6 +314,16 @@ pub fn text(key: &Key, vs: &Code, ps: &Code, vs_exports: u64, ps_exports: u64) -
     }
     for n in (0..4).filter(|&n| bound(n)) {
         let _ = writeln!(s, "o.c{n} = po{n} * u.cscale[{n}];");
+        // The host would limit each to what the surface can hold.
+        let unit = key.targets[n]
+            .is_some_and(|t| matches!(t.0, TextureFormat::Rgba8Unorm | TextureFormat::Rgba16Unorm | TextureFormat::Rgb10a2Unorm));
+        let limited = |v: String| if unit { format!("saturate({v})") } else { v };
+        if p.sums[n] != 0 {
+            let _ = writeln!(s, "o.c{n} = {};", limited(format!("o.c{n}")));
+        }
+        for k in (0..4).filter(|k| p.sums[n] >> k & 1 != 0) {
+            let _ = writeln!(s, "o.c{n} += {};", limited(format!("po{k} * u.cscale[{k}]")));
+        }
     }
     if depth {
         s += if p.half_depth { "o.depth = 0.5 * max(p_depth.x, 0.0);\n" } else { "o.depth = clamp(p_depth.x, 0.0, 1.0);\n" };
