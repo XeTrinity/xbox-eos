@@ -27,14 +27,18 @@ pub enum Track {
     /// One of the console's threads, whichever host thread runs it.
     Cpu(usize),
     Commands,
+    /// What holds the console up for a drive. What goes on beside it has a track
+    /// of its own for each.
     Drives,
+    HardDrive,
+    Disc,
     Drawing,
     Submitting,
     Card,
     Builder(usize),
 }
 
-const TRACKS: usize = 7 + THREADS + BUILDERS;
+const TRACKS: usize = 9 + THREADS + BUILDERS;
 
 impl Track {
     pub fn all() -> impl Iterator<Item = Track> {
@@ -42,7 +46,7 @@ impl Track {
         [Pictures, Console]
             .into_iter()
             .chain((0..THREADS).map(Cpu))
-            .chain([Drives, Commands, Drawing, Submitting, Card])
+            .chain([Drives, HardDrive, Disc, Commands, Drawing, Submitting, Card])
             .chain((0..BUILDERS).map(Builder))
     }
 
@@ -55,8 +59,10 @@ impl Track {
             Track::Drawing => 4,
             Track::Submitting => 5,
             Track::Card => 6,
-            Track::Cpu(n) => 7 + n % THREADS,
-            Track::Builder(n) => 7 + THREADS + n % BUILDERS,
+            Track::HardDrive => 7,
+            Track::Disc => 8,
+            Track::Cpu(n) => 9 + n % THREADS,
+            Track::Builder(n) => 9 + THREADS + n % BUILDERS,
         }
     }
 
@@ -67,6 +73,8 @@ impl Track {
             Track::Cpu(n) => format!("CPU thread {n}"),
             Track::Commands => "Graphics commands".into(),
             Track::Drives => "Drives".into(),
+            Track::HardDrive => "Hard drive, beside the console".into(),
+            Track::Disc => "Disc, beside the console".into(),
             Track::Drawing => "Drawing".into(),
             Track::Submitting => "Submitting".into(),
             Track::Card => "Graphics card".into(),

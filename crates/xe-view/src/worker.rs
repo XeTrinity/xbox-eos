@@ -270,6 +270,7 @@ fn start(cfg: &Config) -> Result<Session, String> {
     p.machine.soc.plug_pad(true);
     p.machine.parallel = cfg.parallel;
     p.machine.real_time = true;
+    (p.machine.soc.hdd.patient, p.machine.soc.dvd.patient) = (cfg.parallel, cfg.parallel);
     p.machine.soc.gpu.menu = cfg.menu.clone().map(menu::Watch::new);
     if let Some(c) = card {
         p.machine.soc.gpu.renderer.use_card(c);
@@ -512,7 +513,8 @@ fn run(
             let heard = {
                 let mut q = sound.lock().unwrap();
                 q.push(&s.m.soc.audio.out.take().unwrap_or_default());
-                SoundState { delay: q.delay(), gaps: q.gaps }
+                let (card, pause) = q.card();
+                SoundState { delay: q.delay(), gaps: q.gaps, card, pause, missed: s.m.soc.audio.missed }
             };
             {
                 let mut m = meter.lock().unwrap();

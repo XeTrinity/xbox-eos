@@ -13,6 +13,7 @@
 use std::time::Instant;
 
 use crate::dma::Dma;
+use crate::host_file::{Coming, Reader, Work};
 use xe_probe::Track;
 use xe_state::State;
 
@@ -45,6 +46,13 @@ const LINK_UP: u32 = 0x113;
 /// Time base ticks in a microsecond.
 pub const MICROSECOND: u64 = 50;
 
+const AGAIN: u64 = 200 * MICROSECOND;
+/// A drive that is late by this many, 8 s, holds the console up after all. A
+/// disk of the host may have to start turning first. Dashboard 17559 was seen
+/// to reset a disc drive after 11 s without an answer, and to wait for a hard
+/// drive for 13 s at least.
+const LATEST: u64 = 8_000_000 * MICROSECOND;
+
 /// Ticks to move this many bytes at the speed a user can choose over that of
 /// the drives: 20 µs, then 800 MB/s. A tradeoff: no real drive is that quick,
 /// but the console gets to its own work sooner. Quicker still gained nothing.
@@ -74,6 +82,12 @@ pub enum Reply {
         data: Vec<u8>,
         dma: bool,
     },
+    /// The same once `work` has got the data from the host. Without any it is
+    /// only done then.
+    Later {
+        work: Work,
+        dma: bool,
+    },
     Out {
         len: usize,
         dma: bool,
@@ -91,6 +105,9 @@ pub trait Unit: State {
     fn packet(&mut self, _cdb: &[u8; 12], _task: &mut Task) -> (Reply, u64) {
         (Reply::Fail(ABORT), 0)
     }
+    /// What was to come [later](Reply::Later) did not. Returns the error
+    /// register.
+    fn failed(&mut self, trouble: String) -> u8;
     /// The data of an `Out` has arrived. Also returns how many ticks the drive
     /// takes.
     fn written(&mut self, data: &[u8]) -> (Reply, u64);
@@ -137,16 +154,22 @@ pub struct Port<U> {
     pos: usize,
     /// Where the block now being moved through the data register ends.
     block: usize,
+    reader: Reader,
+    coming: Option<Coming>,
+    late: u64,
+    /// Be busy for longer if the host is slow. Otherwise the console stands
+    /// still until the host is done, so that runs repeat.
+    pub patient: bool,
     /// Set when the port wants to interrupt the CPU.
     pub irq_request: bool,
     /// Commands run, and bytes moved each way, for reports.
     pub commands: u64,
     pub read_bytes: u64,
     pub written_bytes: u64,
-    /// Host time the commands took, which is mostly reading the file behind
-    /// the drive. Whoever wants to know takes it from here.
+    /// Host time the console stood still for the file behind the drive. Whoever
+    /// wants to know takes it from here.
     pub host_nanos: u64,
-    /// The same for the longest of them.
+    /// The longest that the host was at one command, also beside the console.
     pub host_longest: u64,
 }
 
@@ -167,6 +190,10 @@ impl<U: Unit> Port<U> {
             data: Vec::new(),
             pos: 0,
             block: 0,
+            reader: Reader::new(if U::PACKET { Track::Disc } else { Track::HardDrive }),
+            coming: None,
+            late: 0,
+            patient: false,
             irq_request: false,
             commands: 0,
             read_bytes: 0,
@@ -195,7 +222,37 @@ impl<U: Unit> Port<U> {
         self.status = if U::PACKET { 0 } else { READY | SEEK };
         self.phase = Phase::Idle;
         self.wait = 0;
+        self.coming = None;
         self.data.clear();
+    }
+
+    /// Have everything the host was asked for, as before a state is saved.
+    pub fn settle(&mut self) {
+        self.arrive(true);
+    }
+
+    pub fn waits_for_host(&self) -> bool {
+        self.coming.is_some()
+    }
+
+    fn arrive(&mut self, wait: bool) -> bool {
+        let Some(coming) = &self.coming else { return true };
+        let began = Instant::now();
+        let Some(done) = coming.take(wait) else { return false };
+        self.host_nanos += began.elapsed().as_nanos() as u64;
+        self.host_longest = self.host_longest.max(done.took.as_nanos() as u64);
+        self.coming = None;
+        match done.data {
+            Ok(data) => self.data = data,
+            Err(trouble) => {
+                self.task.error = self.unit.failed(trouble);
+                self.status |= ERR;
+            }
+        }
+        if self.data.is_empty() {
+            self.phase = Phase::Idle;
+        }
+        true
     }
 
     pub fn read(&mut self, off: u64, buf: &mut [u8]) {
@@ -315,7 +372,13 @@ impl<U: Unit> Port<U> {
         self.pos = 0;
         self.data.clear();
         self.status = READY | SEEK;
+        self.coming = None;
+        self.late = 0;
         self.phase = match reply {
+            Reply::Later { work, dma } => {
+                self.coming = Some(self.reader.start(work));
+                if dma { Phase::DmaIn } else { Phase::In }
+            }
             Reply::Done => Phase::Idle,
             Reply::Fail(error) => {
                 self.task.error = error;
@@ -435,6 +498,11 @@ impl<U: Unit> Port<U> {
         if self.wait > 0 {
             return;
         }
+        if !self.arrive(!self.patient || self.late >= LATEST) {
+            self.wait = AGAIN;
+            self.late += AGAIN;
+            return;
+        }
         self.status &= !BUSY;
         match self.phase {
             Phase::In | Phase::Out => {
@@ -526,9 +594,16 @@ impl<U: Unit> State for Port<U> {
             commands,
             read_bytes,
             written_bytes,
+            reader: _,
+            coming,
+            late: _,
+            patient: _,
             host_nanos: _,
             host_longest: _,
         } = self;
+        if coming.is_some() {
+            return Err(std::io::Error::other("a drive is still being read"));
+        }
         unit.save(w)?;
         task.save(w)?;
         phase.save(w)?;
@@ -547,6 +622,7 @@ impl<U: Unit> State for Port<U> {
         irq_request.save(w)
     }
     fn load(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
+        self.coming = None;
         self.unit.load(r)?;
         self.task.load(r)?;
         self.phase.load(r)?;
@@ -563,5 +639,146 @@ impl<U: Unit> State for Port<U> {
         self.pos.load(r)?;
         self.block.load(r)?;
         self.irq_request.load(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    const TABLE: usize = 0x100;
+    const BUFFER: usize = 0x200;
+    const TOOK: u64 = 1000;
+
+    type Got = Result<Vec<u8>, String>;
+
+    struct Slow(Option<Receiver<Got>>);
+
+    impl State for Slow {
+        fn save(&self, _: &mut dyn std::io::Write) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn load(&mut self, _: &mut dyn std::io::Read) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Unit for Slow {
+        const SIGNATURE: [u8; 4] = [1, 1, 0, 0];
+        const PACKET: bool = false;
+        fn present(&self) -> bool {
+            true
+        }
+        fn command(&mut self, _: u8, _: &mut Task) -> (Reply, u64) {
+            let host = self.0.take().unwrap();
+            (Reply::Later { work: Box::new(move || host.recv().unwrap()), dma: true }, TOOK)
+        }
+        fn failed(&mut self, _: String) -> u8 {
+            0x40
+        }
+        fn written(&mut self, _: &[u8]) -> (Reply, u64) {
+            (Reply::Done, 1)
+        }
+    }
+
+    fn reading(patient: bool) -> (Port<Slow>, Vec<u8>, Sender<Got>) {
+        let (host, its) = channel();
+        let mut p = Port::new(Slow(Some(its)));
+        p.patient = patient;
+        let mut ram = vec![0; 0x1000];
+        ram[TABLE..][..4].copy_from_slice(&(BUFFER as u32).to_le_bytes());
+        ram[TABLE + 4..][..4].copy_from_slice(&(0x8000_0000 | 4u32).to_le_bytes());
+        p.write(0x24, &(TABLE as u32).to_le_bytes(), &mut ram);
+        p.write(7, &[0xC8], &mut ram);
+        p.write(0x20, &[BM_START | BM_TO_MEMORY], &mut ram);
+        (p, ram, host)
+    }
+
+    fn finish(p: &mut Port<Slow>, ram: &mut Vec<u8>) {
+        while let Some(n) = p.next_event() {
+            p.tick(n, ram);
+        }
+    }
+
+    #[test]
+    fn a_drive_is_busy_while_the_host_is_slow_and_the_console_goes_on() {
+        let (mut p, mut ram, host) = reading(true);
+        for _ in 0..100 {
+            p.tick(TOOK, &mut ram);
+        }
+        assert_eq!((p.read8(7) & (BUSY | DRQ), p.irq_request), (BUSY, false));
+        host.send(Ok(vec![1, 2, 3, 4])).unwrap();
+        finish(&mut p, &mut ram);
+        assert_eq!((&ram[BUFFER..][..4], p.read8(7) & (BUSY | ERR), p.irq_request), (&[1, 2, 3, 4][..], 0, true));
+    }
+
+    #[test]
+    fn a_console_that_sleeps_until_a_slow_drive_answers_has_not_stopped() {
+        let mut m = crate::Machine::new(crate::Soc::new(vec![], [0; 12]));
+        m.cpus.iter_mut().for_each(|c| c.running = false);
+        let (host, its) = channel::<Got>();
+        let hdd = &mut m.soc.hdd;
+        hdd.patient = true;
+        hdd.answer(Reply::Later { work: Box::new(move || its.recv().unwrap()), dma: false }, TOOK);
+        assert!(m.idle());
+        host.send(Ok(vec![0; 512])).unwrap();
+        m.soc.hdd.settle();
+        assert!(!m.idle());
+    }
+
+    #[test]
+    fn a_file_is_no_longer_in_use_once_its_drive_is_gone() {
+        let (mut p, _, host) = reading(true);
+        let file = std::sync::Arc::new(());
+        let used = file.clone();
+        let work = move || {
+            let _used = used;
+            Ok(Vec::new())
+        };
+        p.answer(Reply::Later { work: Box::new(work), dma: false }, TOOK);
+        host.send(Ok(Vec::new())).unwrap();
+        drop(p);
+        assert_eq!(std::sync::Arc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn a_drive_that_is_not_patient_takes_as_long_each_time() {
+        let (mut p, mut ram, host) = reading(false);
+        host.send(Ok(vec![1, 2, 3, 4])).unwrap();
+        p.tick(TOOK, &mut ram);
+        assert_eq!(ram[BUFFER..][..4], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error_of_the_drive() {
+        let (mut p, mut ram, host) = reading(true);
+        host.send(Err("gone".into())).unwrap();
+        finish(&mut p, &mut ram);
+        assert_eq!((p.read8(1), p.read8(7) & (BUSY | ERR), p.irq_request), (0x40, ERR, true));
+    }
+
+    #[test]
+    fn what_was_read_before_a_reset_does_not_turn_up_after_it() {
+        let (mut p, mut ram, host) = reading(true);
+        p.write(0x0A, &[CONTROL_RESET], &mut ram);
+        host.send(Ok(vec![1, 2, 3, 4])).unwrap();
+        finish(&mut p, &mut ram);
+        assert_eq!((ram[BUFFER], p.irq_request), (0, false));
+    }
+
+    #[test]
+    fn a_state_has_what_the_host_was_still_reading() {
+        let (mut p, mut ram, host) = reading(true);
+        let mut state = Vec::new();
+        assert!(p.save(&mut state).is_err());
+        host.send(Ok(vec![1, 2, 3, 4])).unwrap();
+        p.settle();
+        state.clear();
+        p.save(&mut state).unwrap();
+        let mut later = Port::new(Slow(None));
+        later.load(&mut &state[..]).unwrap();
+        finish(&mut later, &mut ram);
+        assert_eq!(ram[BUFFER..][..4], [1, 2, 3, 4]);
     }
 }

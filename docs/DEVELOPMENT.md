@@ -70,9 +70,10 @@ What is easy to get wrong:
 - `xe-view --bench SECONDS --warm SECONDS --out FILE` measures frame times. Add `--load` and `--pad`
   to play the same scene each time. It also tells how long the console, the threads that draw and
   submit and the graphics card worked for a frame: they work side by side, so the longest is the
-  limit. Reading the drives' files is part of the console's time, and holds it up. Games that wait for
-  the display show 60, 30 or 20 pictures a second, so compare these times, not only the rate. F3 shows
-  the same while you play.
+  limit. With several host threads, the disc and the hard drive are read beside the console. With one, in
+  `xeos`, for writing, for USB drives and for all files with our own kernel, they hold it up. Games that
+  wait for the display show 60, 30 or 20 pictures a second, so compare these times, not only the rate. F3
+  shows the same while you play.
 - Shift+F3 writes the last 10 seconds to `recordings` in the `user/` folder, and `--record SECONDS` does
   so after that time. The Timeline page of the developer view (F12) shows what each thread did around a
   hitch, and [ui.perfetto.dev](https://ui.perfetto.dev) opens the file too. Start with the `.txt` beside it:
