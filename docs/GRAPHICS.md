@@ -109,4 +109,7 @@ pipelines where about 500 do, and used up the computer's memory.
 - In half float targets, values with the highest exponent are not kept.
 
 A draw that blends with both the constant colour and the constant alpha, or whose front and back
-stencil masks or references differ, is drawn in software, which is slow.
+stencil masks or references differ, is drawn in software, which is slow. So is one with two colours
+for the same surface, unless the second replaces the first or both are added to what is there. Halo 3
+adds two for faces. The pixel shader sums those, because a card takes a surface only once. They are
+rounded together then, where the console rounds after each.

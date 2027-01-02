@@ -691,6 +691,7 @@ impl Host {
                 alpha_test: d.alpha.is_some(),
                 alpha_to_mask: regs[reg::COLORCONTROL] & 16 != 0,
                 half_depth: d.depth.is_some_and(|k| k.format != target::DEPTH),
+                sums: d.sums,
             }),
             volumes,
             shape: d.shape,
@@ -1047,6 +1048,7 @@ struct Drawing {
     constant: Color,
     /// Added to depth.
     offset: Offset,
+    sums: [u8; 4],
     /// The parts of the pipeline key that do not depend on shaders.
     key: pipeline::Key,
 }
@@ -1076,6 +1078,7 @@ impl Drawing {
 
         let mut colors = [None; 4];
         let mut targets = [None; 4];
+        let mut sums = [0; 4];
         let mut blends = Constants::default();
         for n in 0..4 {
             let mask = regs[reg::COLOR_MASK] >> (4 * n) & 15;
@@ -1089,10 +1092,14 @@ impl Drawing {
             let blend = blend(regs[reg::BLENDCONTROL[n]], &mut blends);
             // The host takes a surface only once. The last colour stays.
             if let Some(twice) = colors.iter().position(|c| *c == Some(key)) {
-                if mask & has != has || blend.is_some() {
+                let adds = |n: usize| regs[reg::BLENDCONTROL[n]] & 0x1FFF_1FFF == 0x0101_0101;
+                let other = regs[reg::COLOR_MASK] >> (4 * twice) & 15;
+                if adds(n) && adds(twice) && mask == other {
+                    sums[n] = sums[twice] | 1 << twice;
+                } else if mask & has != has || blend.is_some() {
                     return Err(Unable);
                 }
-                (colors[twice], targets[twice]) = (None, None);
+                (colors[twice], targets[twice], sums[twice]) = (None, None, 0);
             }
             colors[n] = Some(key);
             targets[n] = Some((key.host(), blend, ColorWrites::from_bits_truncate(mask)));
@@ -1211,6 +1218,7 @@ impl Drawing {
             alpha: (pixels && cc & 8 != 0 && cc & 7 != 7).then_some(cc & 7),
             constant: Color { r: k[0], g: k[1], b: k[2], a: k[3] },
             offset,
+            sums,
             key,
         }))
     }
