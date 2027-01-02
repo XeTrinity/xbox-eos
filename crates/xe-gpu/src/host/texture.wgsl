@@ -143,8 +143,7 @@ fn level(@builtin(global_invocation_id) id: vec3u) {
     let b = p >> l.block.xy;
     var at = 0u;
     if l.tiled == 0u {
-        let row = ((l.pitch << l.block.z) + 255u) & ~255u;
-        at = b.y * row + (b.x << l.block.z) + id.z * l.slice;
+        at = ((b.y * l.pitch + b.x) << l.block.z) + id.z * l.slice;
     } else if l.volume != 0u {
         at = tiled_3d(b.x, b.y, id.z, l.pitch, l.height, l.block.z);
     } else {

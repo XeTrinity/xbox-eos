@@ -163,14 +163,13 @@ impl Textures {
         image.ranges.iter().for_each(|&(at, len)| f.using(at, len));
         let late = shared || image.ranges.iter().any(|&(at, len)| f.resolved.iter().any(|r| r.start < at + len && at < r.end));
         for n in 0..image.texture.mip_level_count() {
-            let (base, pitch, height, tail) = t.level(n);
+            let place = t.level(n);
+            let (base, pitch, height, tail) = place;
             let mut size = t.extent(n);
             if t.dimension == 3 {
                 size[2] = 6;
             }
-            let row = (pitch * b.bytes).next_multiple_of(256);
-            let slice = if t.tiled { pitch * height * b.bytes } else { row * height }.next_multiple_of(4096);
-            let mut w = vec![base, pitch, height, slice, tail.0, tail.1, t.tiled as u32, volume as u32];
+            let mut w = vec![base, pitch, height, t.slice(&place), tail.0, tail.1, t.tiled as u32, volume as u32];
             w.extend([size[0], size[1], size[2], t.format as u32]);
             w.extend([b.w.ilog2(), b.h.ilog2(), b.bytes.ilog2(), t.endian as u32]);
             w.extend(t.signs.map(|s| s as u32));

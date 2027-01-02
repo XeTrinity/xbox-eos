@@ -1446,6 +1446,68 @@ fn small_texels_are_swapped_in_whole_dwords() {
     });
 }
 
+/// Draws a level of a texture with 8 bits a texel whose rows follow each other, and returns
+/// its first wrong texel. `rows` has each level's place in memory and the bytes from row to row.
+fn first_wrong_texel(new: &dyn Fn(u32, u32) -> Scene, [w, h]: [u32; 2], pitch: u32, rows: &[(u32, u32)], level: u32) -> Option<(u32, u32)> {
+    const MIPS: u32 = 0x2_0000;
+    let value = |level: u32, x: u32, y: u32| (x * 3 + y * 5 + level * 50) as u8;
+    let (across, down) = (w >> level, h >> level);
+    let mut s = new(across, down);
+    for (n, &(at, row)) in (0..).zip(rows) {
+        for y in 0..h >> n {
+            let texels: Vec<u8> = (0..w >> n).map(|x| value(n, x, y)).collect();
+            s.write(if n == 0 { TEX } else { MIPS } + at + y * row, &texels);
+        }
+    }
+    let last = rows.len() as u32 - 1;
+    let k = [(pitch / 32) << 22 | 2, TEX | 2, (h - 1) << 13 | (w - 1), 0, level << 2 | last << 6, MIPS | 1 << 9];
+    s.regs[0x4806..0x480C].copy_from_slice(&k);
+    s.ps = [cf(exec_end(1, 2, 1), 0), tfetch(0, 0, 1), mov(0, 0)].concat();
+    s.draw(6, &quad(across as f32, down as f32));
+    let out = s.resolve(across, down);
+    (0..across * down).map(|n| (n % across, n / across)).find(|&(x, y)| out[(y * across + x) as usize] as u8 != value(level, x, y))
+}
+
+/// The films of Call of Duty: Black Ops II are 1920 bytes wide, and so are their rows.
+#[test]
+fn rows_of_a_picture_are_as_long_as_its_constant_says() {
+    both(|new| {
+        for pitch in [96, 128, 256] {
+            assert_eq!(first_wrong_texel(new, [96, 32], pitch, &[(0, pitch)], 0), None, "pitch {pitch}");
+        }
+    });
+}
+
+#[test]
+fn rows_of_smaller_levels_take_256_bytes_or_more() {
+    both(|new| {
+        // The second level has 64 rows, and the third begins behind them.
+        let rows = [(0, 256), (0, 256), (64 * 256, 256)];
+        for level in 0..3 {
+            assert_eq!(first_wrong_texel(new, [128, 128], 256, &rows, level), None, "level {level}");
+        }
+    });
+}
+
+#[test]
+fn slices_of_a_volume_follow_each_other() {
+    both(|new| {
+        let value = |x: u32, y: u32, z: u32| (x * 3 + y * 5 + z * 7) as u8;
+        let mut s = new(32, 32);
+        s.write(TEX, &(0..32 * 32 * 32).map(|n| value(n % 32, n / 32 % 32, n / 1024)).collect::<Vec<_>>());
+        s.regs[0x4806..0x480C].copy_from_slice(&[1 << 22 | 2, TEX | 2, 31 << 22 | 31 << 11 | 31, 0, 0, 2 << 9]);
+        // Each column of the picture is from the slice with its number.
+        let mut fetch = tfetch(0, 0, 1);
+        fetch[0] = fetch[0] & !(0b11_11_11 << 26) | 0b00_01_00 << 26;
+        fetch[2] = 2 << 14;
+        s.ps = [cf(exec_end(1, 2, 1), 0), fetch, mov(0, 0)].concat();
+        s.draw(6, &quad(32.0, 32.0));
+        let out = s.resolve(32, 32);
+        let wrong = (0..32 * 32).find(|&n| out[n as usize] as u8 != value(n % 32, n / 32, n % 32));
+        assert_eq!(wrong.map(|n| (n % 32, n / 32)), None, "software {}", s.software);
+    });
+}
+
 #[test]
 fn texels_are_picked_by_their_number() {
     both(|new| {
