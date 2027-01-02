@@ -41,7 +41,7 @@ pub struct Work {
     pub drawing_ms: f32,
     pub submitting_ms: f32,
     pub card_ms: f32,
-    /// Running the drives' commands, which reads their files.
+    /// Standing still for the drives' files. Most reading goes on beside it.
     pub files_ms: f32,
     /// Pieces of program code recompiled.
     pub compiled: u32,
@@ -245,6 +245,11 @@ pub struct SoundState {
     pub delay: f32,
     /// Times the sound ran out.
     pub gaps: u32,
+    /// Milliseconds the sound card adds, and the longest it went without asking.
+    pub card: f32,
+    pub pause: f32,
+    /// Sample frames the console had nothing to play for.
+    pub missed: u64,
 }
 
 #[derive(Default)]
@@ -454,6 +459,18 @@ impl Meter {
             let _ = write!(s, ": {still} as the console stood still, {} as it was too slow", gaps - still);
         }
         s.push('\n');
+        let card = Summary::of(self.sound.iter().map(|x| x.1.card));
+        let pause = self.sound.iter().map(|x| x.1.pause).fold(0.0, f32::max);
+        let _ = writeln!(
+            s,
+            "the sound card adds {:.0} ms (worst {:.0}), and went {pause:.0} ms without asking at most",
+            card.median, card.worst
+        );
+        let missed = |x: Option<&(Instant, SoundState)>| x.map_or(0, |x| x.1.missed);
+        let missed = missed(self.sound.back()).saturating_sub(missed(self.sound.front()));
+        if missed > 0 {
+            let _ = writeln!(s, "the console itself had nothing to play for {:.1} ms: late, or done with its sound", missed as f32 / 48.0);
+        }
         let w = Work::mean(self.shown.iter());
         let _ = writeln!(
             s,
@@ -676,7 +693,7 @@ mod tests {
     #[test]
     fn sound_that_runs_out_tells_a_stall_from_a_slow_console() {
         let mut m = Meter::default();
-        let heard = |gaps| SoundState { delay: 0.0, gaps };
+        let heard = |gaps| SoundState { gaps, ..Default::default() };
         m.sound(heard(4));
         m.sound(heard(5));
         m.ran(Ran { took: Duration::from_millis(60), ..Default::default() });

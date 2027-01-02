@@ -95,11 +95,10 @@ impl Disk {
         }
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
+}
 
-    fn failed(&mut self, what: &str, lba: u64, e: std::io::Error) -> Reply {
-        self.trouble.push(format!("hard drive: {what} sector {lba:#x}: {e}"));
-        Reply::Fail(UNCORRECTABLE)
-    }
+fn trouble(what: &str, lba: u64, e: std::io::Error) -> String {
+    format!("hard drive: {what} sector {lba:#x}: {e}")
 }
 
 impl Unit for Disk {
@@ -145,19 +144,17 @@ impl Unit for Disk {
                         (Reply::Out { len: sectors * SECTOR, dma }, ticks)
                     }
                     _ => {
-                        let mut data = vec![0; sectors * SECTOR];
-                        match image.read(lba, &mut data) {
-                            Ok(()) => (Reply::In { data, dma }, ticks),
-                            Err(e) => (self.failed("reading", lba, e), ticks),
-                        }
+                        let read = image.reader(lba, bytes);
+                        (Reply::Later { work: Box::new(move || read().map_err(|e| trouble("reading", lba, e))), dma }, ticks)
                     }
                 }
             }
             0xEC => (Reply::In { data: Self::identify(image), dma: false }, LATENCY),
-            0xE7 | 0xEA => match image.flush() {
-                Ok(()) => (Reply::Done, LATENCY),
-                Err(e) => (self.failed("flushing", 0, e), LATENCY),
-            },
+            0xE7 | 0xEA => {
+                let flush = image.flusher();
+                let work = move || flush().map(|()| Vec::new()).map_err(|e| trouble("flushing", 0, e));
+                (Reply::Later { work: Box::new(work), dma: false }, LATENCY)
+            }
             // SET FEATURES: accept transfer modes and the write cache.
             0xEF if matches!(task.feature[0], 0x02 | 0x03 | 0x82) => (Reply::Done, LATENCY),
             // SEEK, INITIALIZE PARAMETERS, RECALIBRATE, SET MULTIPLE off.
@@ -173,11 +170,16 @@ impl Unit for Disk {
         }
     }
 
+    fn failed(&mut self, trouble: String) -> u8 {
+        self.trouble.push(trouble);
+        UNCORRECTABLE
+    }
+
     fn written(&mut self, data: &[u8]) -> (Reply, u64) {
         let Some(image) = &mut self.image else { return (Reply::Fail(ABORT), 1) };
         let reply = match image.write(self.target, data) {
             Ok(()) => Reply::Done,
-            Err(e) => self.failed("writing", self.target, e),
+            Err(e) => Reply::Fail(self.failed(trouble("writing", self.target, e))),
         };
         (reply, 1)
     }

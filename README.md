@@ -38,12 +38,12 @@ Dashboard 2.0.17559.0, the newest, has full support. For older ones we make sure
 | Game | How far | Pictures per second | Known problems |
 |---|---|---|---|
 | Call of Duty 4 | First mission | 60 | Multiplayer matches were too slow when last tried |
-| Call of Duty: Modern Warfare 3 | First mission, on foot | 57 | Short stutters |
+| Call of Duty: Modern Warfare 3 | First mission, on foot | 57 | Short stutters the first time something is drawn |
 | Call of Duty: Black Ops II | First mission, on foot | 59 | Short stutters, mostly where something is drawn for the first time |
 | Grand Theft Auto: Episodes from Liberty City | In the open world in both episodes | 26 to 40 | Dips to about 20 |
 | Halo: Reach | First mission, on foot | 30, its limit | Green bands in dark areas for a moment after some cuts |
 | Halo 4 | First mission, on foot | About 16 | Too slow, and a few patches of floor stay dark |
-| Skate 3 | In the open world | 59 | Its sound was not checked |
+| Skate 3 | In the open world | 59 | Its sound was measured, but nobody has listened to it yet |
 | SpongeBob's Truth or Square | First level, on foot | 60 | |
 
 Measured over 10 to 12 seconds in one place in each game, on a GeForce RTX 2080.

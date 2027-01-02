@@ -87,6 +87,11 @@ pipelines where about 500 do, and used up the computer's memory.
   places of the bits come from Xenia's register description, the rest from what the game expects.
 - A texture format with fewer than four components repeats its last one in those it lacks. This comes
   from Xenia's tables of formats.
+- **Rows that are not tiled.** The constant says how long the rows of a texture's first level are, and
+  they can be any multiple of 32 blocks: Call of Duty: Black Ops II keeps its films in rows of 1920 bytes.
+  Those of smaller levels are as long as the level is wide, rounded up to a multiple of 256 bytes. The slices
+  of a volume follow each other without gaps. This comes from Xenia's texture layout, and the films bear
+  out the first part.
 - **Counting samples.** The driver fills a place in memory with 0xFFFF_FFED, names it in register
   0x2325, and sends packet 0x5B before and after the draws. It then waits without end for the first
   number to change. There are eight, little endian: total, failed depth, passed, failed stencil, each
